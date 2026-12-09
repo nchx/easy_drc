@@ -1,0 +1,13 @@
+# ============================================================================
+# KLayoutConfigVersion.cmake — 版本匹配（供 find_package(KLayout <ver>)）
+# ============================================================================
+set(PACKAGE_VERSION "0.30.12")
+
+if(PACKAGE_VERSION VERSION_LESS PACKAGE_FIND_VERSION)
+    set(PACKAGE_VERSION_COMPATIBLE FALSE)
+else()
+    set(PACKAGE_VERSION_COMPATIBLE TRUE)
+    if(PACKAGE_FIND_VERSION STREQUAL PACKAGE_VERSION)
+        set(PACKAGE_VERSION_EXACT TRUE)
+    endif()
+endif()

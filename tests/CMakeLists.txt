@@ -1,0 +1,26 @@
+find_package(GTest CONFIG REQUIRED)
+find_package(LibArchive REQUIRED)
+
+add_executable(db_tests
+    test_pool.cpp
+    test_transaction.cpp
+    test_geometry.cpp
+    test_importer.cpp
+    test_builder.cpp
+)
+target_link_libraries(db_tests PRIVATE
+    easydrc_db
+    GTest::gtest
+    GTest::gtest_main
+    LibArchive::LibArchive
+)
+target_include_directories(db_tests PRIVATE
+    "${CMAKE_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    ${LIBARCHIVE_INCLUDE_DIRS}
+)
+if(MSVC)
+    target_compile_options(db_tests PRIVATE /bigobj)
+endif()
+
+add_test(NAME db_tests COMMAND db_tests)

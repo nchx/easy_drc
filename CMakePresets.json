@@ -1,0 +1,64 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "msvc-base",
+      "hidden": true,
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_TARGET_TRIPLET": "x64-windows",
+        "VCPKG_INSTALLED_DIR": "${sourceDir}/vcpkg_installed",
+        "CMAKE_GENERATOR_INSTANCE": "$env{VS_INSTANCE}",
+        "CMAKE_CONFIGURATION_TYPES": "Debug;Release",
+        "EASYDRC_BUILD_TESTS": "ON",
+        "EASYDRC_BUILD_TOOLS": "ON"
+      }
+    },
+    {
+      "name": "msvc-debug",
+      "displayName": "MSVC 2022 Debug",
+      "inherits": "msvc-base",
+      "cacheVariables": {
+        "KLayout_ROOT": "$env{KLAYOUT_ROOT_DEBUG}",
+        "OdbDesign_ROOT": "$env{ODBDESIGN_ROOT_DEBUG}"
+      }
+    },
+    {
+      "name": "msvc-release",
+      "displayName": "MSVC 2022 Release",
+      "inherits": "msvc-base",
+      "cacheVariables": {
+        "KLayout_ROOT": "$env{KLAYOUT_ROOT_RELEASE}",
+        "OdbDesign_ROOT": "$env{ODBDESIGN_ROOT_RELEASE}"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "msvc-debug", "configurePreset": "msvc-debug", "configuration": "Debug" },
+    { "name": "msvc-release", "configurePreset": "msvc-release", "configuration": "Release" }
+  ],
+  "testPresets": [
+    {
+      "name": "msvc-debug",
+      "configurePreset": "msvc-debug",
+      "configuration": "Debug",
+      "output": { "outputOnFailure": true },
+      "environment": {
+        "PATH": "$env{KLAYOUT_ROOT_DEBUG}/bin;$env{ODBDESIGN_ROOT_DEBUG}/bin;${sourceDir}/vcpkg_installed/x64-windows/debug/bin;${sourceDir}/vcpkg_installed/x64-windows/bin;$penv{PATH}"
+      }
+    },
+    {
+      "name": "msvc-release",
+      "configurePreset": "msvc-release",
+      "configuration": "Release",
+      "output": { "outputOnFailure": true },
+      "environment": {
+        "PATH": "$env{KLAYOUT_ROOT_RELEASE}/bin;$env{ODBDESIGN_ROOT_RELEASE}/bin;${sourceDir}/vcpkg_installed/x64-windows/bin;$penv{PATH}"
+      }
+    }
+  ]
+}

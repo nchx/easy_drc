@@ -1,0 +1,5 @@
+add_executable(easydrc_odb_inspect odb_inspect.cpp)
+target_link_libraries(easydrc_odb_inspect PRIVATE easydrc_db)
+
+add_executable(easydrc_db_bench db_bench.cpp)
+target_link_libraries(easydrc_db_bench PRIVATE easydrc_db)

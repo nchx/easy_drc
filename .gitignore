@@ -1,0 +1,15 @@
+/build/
+/build-*/
+*.user
+*.suo
+.vs/
+out/
+
+easydrc-odb-*
+
+*.log
+
+/data/fixtures/
+
+/vcpkg_installed/
+.vscode/
