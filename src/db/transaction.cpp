@@ -1,4 +1,5 @@
 #include "transaction.hpp"
+#include "feature_bounds.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -13,22 +14,24 @@ void visit_payload(const std::optional<EntityPayload>& payload, F&& fn) {
         std::visit(fn, *payload);
 }
 
-Box payload_bbox(const EntityPayload& payload) {
-    return std::visit([](const auto& value) -> Box {
+Box payload_bbox(const EntityPayload& payload, const Store& store) {
+    return std::visit([&](const auto& value) -> Box {
         using T = std::decay_t<decltype(value)>;
         if constexpr (std::is_same_v<T, LineStroke>)
-            return value.seg.bbox();
+            return line_bounds(value, store.find<SymbolDefinition>(value.symbol_id));
+        else if constexpr (std::is_same_v<T, Flash>)
+            return flash_bounds(value, store.find<SymbolDefinition>(value.symbol_id));
         else if constexpr (std::is_same_v<T, ArcStroke>)
-            return value.arc.bbox();
+            return stroke_bounds(value.arc.bbox(), value.width_mm);
         else if constexpr (std::is_same_v<T, Surface>)
             return value.bbox();
         else if constexpr (std::is_same_v<T, SymbolDefinition>)
-            return value.outline.box();
+            return symbol_bounds(value);
         else if constexpr (std::is_same_v<T, SpatialConstraint>)
             return value.region.box();
         else if constexpr (std::is_same_v<T, StepDefinition>)
             return value.profile_bbox;
-        else if constexpr (std::is_same_v<T, Flash> || std::is_same_v<T, TextGraphic> ||
+        else if constexpr (std::is_same_v<T, TextGraphic> ||
                            std::is_same_v<T, Drill> || std::is_same_v<T, Component> ||
                            std::is_same_v<T, Pin>)
             return Box(value.location, value.location);
@@ -173,9 +176,9 @@ bool TransactionStore::validate_and_fill(std::vector<ChangeEntry>& entries, std:
         }
         e.before = exists ? current_->store->copy_payload(e.id, e.type) : std::nullopt;
         if (e.before)
-            e.old_bbox = payload_bbox(*e.before);
+            e.old_bbox = payload_bbox(*e.before, *current_->store);
         if (e.after)
-            e.new_bbox = payload_bbox(*e.after);
+            e.new_bbox = payload_bbox(*e.after, *current_->store);
     }
     // 空操作不进入历史。
     entries.erase(std::remove_if(entries.begin(), entries.end(), [](const auto& e) {

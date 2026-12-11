@@ -56,6 +56,7 @@ struct LineStroke {
     FeatureHeader header;
     Edge seg;               // 起终点（db unit）
     double width_mm = 0.0;  // 宽度语义（mm；量化见几何层）
+    EntityId symbol_id;
 };
 
 // ── ArcStroke（起终点、圆心、方向、符号/宽度、端帽）───────────────────
@@ -73,6 +74,7 @@ struct Flash {
     double rotation_deg = 0.0;
     bool mirror = false;
     double scale = 1.0; // 缩放/单位转换因子
+    EntityId symbol_id;
 };
 
 // ── Surface（有序外轮廓/孔洞，线弧段，极性/填充关系）──────────────────
@@ -223,12 +225,16 @@ struct LayerDefinition {
 
 // SymbolDefinition：ODB++ 符号（规范轮廓；未知符号可诊断但非正式空几何）。
 struct SymbolDefinition {
+    enum class Shape { Outline, Circle, Rectangle };
     EntityHeader header;
     std::string name;
     std::string units;
     Polygon outline; // 规范化轮廓
     bool decode_ok = true;     // 解码成功；失败保留诊断
     std::string diagnostic;
+    Shape shape = Shape::Outline;
+    double width_mm = 0, height_mm = 0;
+    std::vector<Polygon> additional_contours;
 };
 
 // FootprintDefinition：封装（引脚/焊盘关联的源依据）。

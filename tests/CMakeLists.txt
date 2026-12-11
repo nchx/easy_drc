@@ -24,3 +24,6 @@ if(MSVC)
 endif()
 
 add_test(NAME db_tests COMMAND db_tests)
+if(TARGET render_tests)
+    add_test(NAME render_tests COMMAND render_tests)
+endif()

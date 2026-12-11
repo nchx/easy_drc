@@ -90,13 +90,13 @@ struct Content {
         }
     }
     void put(const LineStroke& v) {
-        fields(v.header, v.seg, v.width_mm);
+        fields(v.header, v.seg, v.width_mm, v.symbol_id);
     }
     void put(const ArcStroke& v) {
         fields(v.header, v.arc, v.width_mm);
     }
     void put(const Flash& v) {
-        fields(v.header, v.symbol_name, v.location, v.rotation_deg, v.mirror, v.scale);
+        fields(v.header, v.symbol_name, v.location, v.rotation_deg, v.mirror, v.scale, v.symbol_id);
     }
     void put(const Surface& v) {
         fields(v.header, v.polygon, v.additional_contours);
@@ -128,7 +128,8 @@ struct Content {
         fields(v.header, v.name, v.matrix_context, v.matrix_type, v.polarity, v.row, v.valid);
     }
     void put(const SymbolDefinition& v) {
-        fields(v.header, v.name, v.units, v.outline, v.decode_ok, v.diagnostic);
+        fields(v.header, v.name, v.units, v.outline, v.decode_ok, v.diagnostic,
+               v.shape, v.width_mm, v.height_mm, v.additional_contours);
     }
     void put(const FootprintDefinition& v) {
         fields(v.header, v.name, v.units, v.pads);

@@ -12,6 +12,8 @@
 #include "../db/geometry_types.hpp"
 
 #include <OdbDesign.h>
+#include <dbRegion.h>
+#include <regex>
 
 #include <algorithm>
 #include <cmath>
@@ -120,18 +122,6 @@ std::string matrix_context_name(odb::MatrixFile::LayerRecord::Context context) {
     return context == odb::MatrixFile::LayerRecord::Context::Misc ? "MISC" : "BOARD";
 }
 
-// 由符号名推断线宽（ODB++ r<value>，值以 mil 表示）。
-double symbol_width_mm(const std::string& name, double factor) {
-    if (name.size() > 1 && (name[0] == 'r' || name[0] == 'R')) {
-        try {
-            return std::stod(name.substr(1)) / 1000.0 * factor;
-        } catch (...) {
-            return 0.0;
-        }
-    }
-    return 0.0;
-}
-
 std::vector<db::Point> contour_points(const odb::ContourPolygon& contour, double factor) {
     std::vector<db::Point> points;
     points.push_back(to_point(contour.xStart, contour.yStart, factor));
@@ -179,6 +169,87 @@ db::Polygon to_polygon(const odb::ContourPolygon& contour, double factor) {
     if (!points.empty())
         polygon.assign_hull(points.begin(), points.end(), false, false, false);
     return polygon;
+}
+
+void read_contours(db::Surface& surface, const odb::FeaturesFile::FeatureRecord& feature, double factor) {
+    db::Polygon* island = nullptr;
+    for (const auto& contour : feature.m_contourPolygons) {
+        if (!contour) continue;
+        auto polygon = to_polygon(*contour, factor);
+        if (contour->type == odb::ContourPolygon::Type::Hole) {
+            if (island)
+                island->insert_hole(polygon.begin_hull(), polygon.end_hull(), false, false, false);
+        } else if (!island) {
+            surface.polygon = std::move(polygon);
+            island = &surface.polygon;
+        } else {
+            surface.additional_contours.push_back(std::move(polygon));
+            island = &surface.additional_contours.back();
+        }
+    }
+}
+
+// Decode each aperture in its declared units once, including all islands of custom surfaces.
+db::SymbolDefinition decode_symbol(const std::string& name, double unit,
+                                   const odb::SymbolsDirectory::StringMap& custom) {
+    db::SymbolDefinition def;
+    def.name = name;
+    def.units = "MM";
+    const auto found = custom.find(name);
+    if (found != custom.end() && found->second) {
+        const auto& file = found->second->GetFeaturesFile();
+        const double factor = file.GetUnits().empty() ? unit : unit_factor(file.GetUnits());
+        ::db::Region material;
+        bool complete = true;
+        for (const auto& feature : file.GetFeatureRecords()) {
+            if (!feature || feature->type != odb::FeaturesFile::FeatureRecord::Type::Surface) {
+                complete = false;
+                break;
+            }
+            ::db::Region area;
+            for (const auto& contour : feature->m_contourPolygons) {
+                if (!contour) { complete = false; break; }
+                const ::db::Region ring(to_polygon(*contour, factor));
+                if (contour->type == odb::ContourPolygon::Type::Hole)
+                    area -= ring;
+                else
+                    area |= ring;
+            }
+            if (to_polarity(feature->polarity) == db::Polarity::Negative)
+                material -= area;
+            else
+                material |= area;
+        }
+        if (complete) {
+            for (auto it = material.begin_merged(); !it.at_end(); ++it) {
+                if (def.outline.hull().size() == 0)
+                    def.outline = *it;
+                else
+                    def.additional_contours.push_back(*it);
+            }
+            if (def.outline.hull().size())
+                return def;
+        }
+    } else {
+        static const std::regex roundOrSquare(R"(^(r|s)([0-9]+(?:\.[0-9]+)?)$)");
+        static const std::regex rectangle(R"(^rect([0-9]+(?:\.[0-9]+)?)x([0-9]+(?:\.[0-9]+)?)$)");
+        std::smatch parts;
+        const auto key = lower_ascii(name);
+        if (std::regex_match(key, parts, roundOrSquare)) {
+            def.shape = parts[1] == "r" ? db::SymbolDefinition::Shape::Circle : db::SymbolDefinition::Shape::Rectangle;
+            def.width_mm = def.height_mm = std::strtod(parts[2].str().c_str(), nullptr) * unit / 1000;
+        } else if (std::regex_match(key, parts, rectangle)) {
+            def.shape = db::SymbolDefinition::Shape::Rectangle;
+            def.width_mm = std::strtod(parts[1].str().c_str(), nullptr) * unit / 1000;
+            def.height_mm = std::strtod(parts[2].str().c_str(), nullptr) * unit / 1000;
+        }
+        if (def.width_mm > 0 && def.height_mm > 0 &&
+            db::coord_quantizable(def.width_mm) && db::coord_quantizable(def.height_mm))
+            return def;
+    }
+    def.decode_ok = false;
+    def.diagnostic = "Unsupported or empty aperture: " + name;
+    return def;
 }
 
 struct ImportedFeature {
@@ -268,6 +339,7 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
     const auto fingerprint = package_fingerprint(source_files);
 
     db::DocumentBuilder builder;
+    std::map<std::pair<std::string, double>, db::EntityId> symbol_ids;
     db::ProjectManifest manifest;
     manifest.schema = 1;
     manifest.units = archive.GetMiscInfoFile().GetUnits().empty() ? "MM"
@@ -339,6 +411,7 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
 
         // 板框
         const auto& profile = step_ptr->GetProfileFile();
+        const double profileFactor = profile.GetUnits().empty() ? factor : unit_factor(profile.GetUnits());
         for (const auto& feature : profile.GetFeatureRecords()) {
             if (!feature || feature->type != odb::FeaturesFile::FeatureRecord::Type::Surface)
                 continue;
@@ -347,22 +420,7 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
             surface.header.definition_id = step_id;
             surface.header.source = {fingerprint, const_cast<odb::FeaturesFile&>(profile).GetPath().string(), db::RecordCategory::Profile};
             surface.header.polarity = to_polarity(feature->polarity);
-            bool have_island = false;
-            for (const auto& contour : feature->m_contourPolygons) {
-                if (!contour)
-                    continue;
-                const auto polygon = to_polygon(*contour, factor);
-                if (contour->type == odb::ContourPolygon::Type::Hole) {
-                    if (surface.polygon.hull().size() == 0)
-                        continue;
-                    surface.polygon.insert_hole(polygon.begin_hull(), polygon.end_hull(), false, false, false);
-                } else if (!have_island) {
-                    surface.polygon = polygon;
-                    have_island = true;
-                } else {
-                    surface.additional_contours.push_back(polygon);
-                }
-            }
+            read_contours(surface, *feature, profileFactor);
             if (surface.polygon.hull().size() == 0)
                 continue;
             const auto profile_id = builder.add(db::EntityPayload{std::move(surface)});
@@ -372,9 +430,11 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
             if (current) {
                 auto updated = *current;
                 const auto* stored = builder.store().find<db::Surface>(profile_id);
-                if (stored)
+                if (stored) {
                     updated.profiles.push_back(stored->polygon);
-                updated.profile_bbox = updated.profiles.empty() ? db::Box{} : updated.profiles.front().box();
+                    updated.profiles.insert(updated.profiles.end(), stored->additional_contours.begin(), stored->additional_contours.end());
+                    updated.profile_bbox += stored->bbox();
+                }
                 updated.profile_complete = !updated.profiles.empty();
                 builder.store().replace(step_id, db::EntityPayload{std::move(updated)});
             }
@@ -498,12 +558,27 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                                      matched->second->type == odb::MatrixFile::LayerRecord::Type::Drill;
 
             const auto& features = layer_ptr->GetFeaturesFile();
+            const double layer_factor = features.GetUnits().empty() ? factor : unit_factor(features.GetUnits());
             auto& layer_refs = features_by_layer[lookup_key];
             const auto records = features.GetFeatureRecords();
             std::unordered_map<int, std::string> symbols_by_index;
-            for (const auto& symbol : odb::collect_symbols(features))
-                if (symbol)
+            std::map<int, db::EntityId> definitions;
+            for (const auto& symbol : odb::collect_symbols(features)) {
+                if (symbol) {
                     symbols_by_index.emplace(symbol->GetIndex(), symbol->GetName());
+                    const double unit = symbol->GetUnitType() == Odb::Lib::UnitType::Imperial ? 25.4 :
+                        symbol->GetUnitType() == Odb::Lib::UnitType::Metric ? 1.0 : layer_factor;
+                    auto& id = symbol_ids[{symbol->GetName(), unit}];
+                    if (!id.valid()) {
+                        auto def = decode_symbol(symbol->GetName(), unit, archive.GetSymbolsDirectoriesByName());
+                        if (!def.decode_ok)
+                            res.items.push_back({symbol->GetName(), db::RecordCategory::Symbol,
+                                                 db::ParseStatus::OkWithUnknown, def.diagnostic});
+                        id = builder.add(std::move(def));
+                    }
+                    definitions.emplace(symbol->GetIndex(), id);
+                }
+            }
             const auto symbol_name = [&](int index) -> std::string {
                 const auto it = symbols_by_index.find(index);
                 return it == symbols_by_index.end() ? std::string{} : it->second;
@@ -526,10 +601,12 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                     line.header.source = feature_source;
                     line.header.layer = layer_name;
                     line.header.polarity = to_polarity(feature->polarity);
-                    line.seg = db::Edge(to_point(feature->xs, feature->ys, factor),
-                                        to_point(feature->xe, feature->ye, factor));
-                    const auto symbol = symbol_name(feature->sym_num);
-                    line.width_mm = symbol_width_mm(symbol, factor);
+                    line.seg = db::Edge(to_point(feature->xs, feature->ys, layer_factor),
+                                        to_point(feature->xe, feature->ye, layer_factor));
+                    line.symbol_id = definitions[feature->sym_num];
+                    if (auto* def = builder.store().find<db::SymbolDefinition>(line.symbol_id);
+                        def && def->decode_ok && def->shape == db::SymbolDefinition::Shape::Circle)
+                        line.width_mm = def->width_mm;
                     payload = std::move(line);
                     produced = true;
                     break;
@@ -541,12 +618,12 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                     arc.header.source = feature_source;
                     arc.header.layer = layer_name;
                     arc.header.polarity = to_polarity(feature->polarity);
-                    arc.arc.start = to_point(feature->xs, feature->ys, factor);
-                    arc.arc.end = to_point(feature->xe, feature->ye, factor);
-                    arc.arc.center = to_point(feature->xc, feature->yc, factor);
+                    arc.arc.start = to_point(feature->xs, feature->ys, layer_factor);
+                    arc.arc.end = to_point(feature->xe, feature->ye, layer_factor);
+                    arc.arc.center = to_point(feature->xc, feature->yc, layer_factor);
                     arc.arc.clockwise = feature->cw;
-                    const auto symbol = symbol_name(feature->sym_num);
-                    arc.width_mm = symbol_width_mm(symbol, factor);
+                    const auto* brush = builder.store().find<db::SymbolDefinition>(definitions[feature->sym_num]);
+                    arc.width_mm = brush && brush->decode_ok && brush->shape == db::SymbolDefinition::Shape::Circle ? brush->width_mm : 0.0;
                     payload = std::move(arc);
                     produced = true;
                     break;
@@ -558,7 +635,8 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                     flash.header.source = feature_source;
                     flash.header.layer = layer_name;
                     flash.header.polarity = to_polarity(feature->polarity);
-                    flash.location = to_point(feature->x, feature->y, factor);
+                    flash.location = to_point(feature->x, feature->y, layer_factor);
+                    flash.symbol_id = definitions[feature->sym_num];
                     flash.symbol_name = symbol_name(feature->sym_num);
                     flash.scale = 1.0;
                     const int orientation = feature->orient_def;
@@ -580,22 +658,7 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                     surface.header.source = feature_source;
                     surface.header.layer = layer_name;
                     surface.header.polarity = to_polarity(feature->polarity);
-                    bool have_island = false;
-                    for (const auto& contour : feature->m_contourPolygons) {
-                        if (!contour)
-                            continue;
-                        const auto polygon = to_polygon(*contour, factor);
-                        if (contour->type == odb::ContourPolygon::Type::Hole) {
-                            if (surface.polygon.hull().size() == 0)
-                                continue;
-                            surface.polygon.insert_hole(polygon.begin_hull(), polygon.end_hull(), false, false, false);
-                        } else if (!have_island) {
-                            surface.polygon = polygon;
-                            have_island = true;
-                        } else {
-                            surface.additional_contours.push_back(polygon);
-                        }
-                    }
+                    read_contours(surface, *feature, layer_factor);
                     if (surface.polygon.hull().size() == 0)
                         break;
                     payload = std::move(surface);
@@ -611,10 +674,10 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                     text.header.polarity = to_polarity(feature->polarity);
                     text.text = feature->text;
                     text.font = feature->font;
-                    text.xsize_mm = feature->xsize * factor;
-                    text.ysize_mm = feature->ysize * factor;
+                    text.xsize_mm = feature->xsize * layer_factor;
+                    text.ysize_mm = feature->ysize * layer_factor;
                     text.width_factor = feature->width_factor;
-                    text.location = to_point(feature->x, feature->y, factor);
+                    text.location = to_point(feature->x, feature->y, layer_factor);
                     text.rotation_deg = feature->orient_def_rotation;
                     text.mirror = feature->orient_def == 9;
                     payload = std::move(text);
@@ -643,18 +706,18 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                     drill.start_layer = matched != matrix_layers.end() ? matched->second->startName : "";
                     drill.end_layer = matched != matrix_layers.end() ? matched->second->endName : "";
                     if (feature->type == odb::FeaturesFile::FeatureRecord::Type::Pad) {
-                        drill.location = to_point(feature->x, feature->y, factor);
-                        const auto symbol = symbol_name(feature->sym_num);
-                        drill.diameter_mm = symbol_width_mm(symbol, factor);
+                        drill.location = to_point(feature->x, feature->y, layer_factor);
+                        const auto* brush = builder.store().find<db::SymbolDefinition>(definitions[feature->sym_num]);
+                        drill.diameter_mm = brush && brush->decode_ok && brush->shape == db::SymbolDefinition::Shape::Circle ? brush->width_mm : 0.0;
                         drill.kind = db::DrillKind::Through;
                     } else if (feature->type == odb::FeaturesFile::FeatureRecord::Type::Line) {
-                        const auto a = to_point(feature->xs, feature->ys, factor);
-                        const auto b = to_point(feature->xe, feature->ye, factor);
+                        const auto a = to_point(feature->xs, feature->ys, layer_factor);
+                        const auto b = to_point(feature->xe, feature->ye, layer_factor);
                         drill.location = db::Point((a.x() / 2 + b.x() / 2), (a.y() / 2 + b.y() / 2));
                         const double dx = db::coord_to_mm(b.x() - a.x());
                         const double dy = db::coord_to_mm(b.y() - a.y());
-                        const auto symbol = symbol_name(feature->sym_num);
-                        drill.slot_width_mm = symbol_width_mm(symbol, factor);
+                        const auto* brush = builder.store().find<db::SymbolDefinition>(definitions[feature->sym_num]);
+                        drill.slot_width_mm = brush && brush->decode_ok && brush->shape == db::SymbolDefinition::Shape::Circle ? brush->width_mm : 0.0;
                         drill.slot_height_mm = std::hypot(dx, dy) + drill.slot_width_mm;
                         drill.rotation_deg = std::atan2(dy, dx) * 180.0 / 3.14159265358979323846 - 90.0;
                         drill.kind = db::DrillKind::Slot;

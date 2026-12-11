@@ -27,6 +27,7 @@ endif()
 
 option(EASYDRC_BUILD_TESTS "Build unit/integration tests" ON)
 option(EASYDRC_BUILD_TOOLS "Build diagnostic tools" ON)
+option(EASYDRC_BUILD_VIEWER "Build the Qt Quick PCB layer viewer" OFF)
 
 # SDK 根目录：优先显式 -D<Package>_ROOT，其次仓库内 build/sdk（脚本产物）。
 foreach(_sdk OdbDesign KLayout)
@@ -42,6 +43,9 @@ endforeach()
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/EasyDRCDependencies.cmake")
 
 add_subdirectory(src)
+if(EASYDRC_BUILD_VIEWER)
+    add_subdirectory(src/view)
+endif()
 
 if(EASYDRC_BUILD_TOOLS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/CMakeLists.txt")
     add_subdirectory(tools)

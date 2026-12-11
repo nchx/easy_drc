@@ -355,6 +355,15 @@ class PcbDocument : public std::enable_shared_from_this<PcbDocument> {
                 state->manifest = manifest;
                 txn_.set_state(state);
                 saved_fingerprint_ = state->fingerprint = 0;
+                DocumentChanged change;
+                change.document_id = project_id_;
+                change.session_id = session_id_;
+                change.new_revision = state->revision;
+                change.impact = ChangeImpact::All;
+                change.replaced = true;
+                events.push_back({std::move(change), {}});
+                std::lock_guard<std::mutex> lock_events(events_mutex_);
+                pending_.splice(pending_.end(), events);
             }
         }
         return result;

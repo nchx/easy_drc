@@ -1,4 +1,5 @@
 #include "state.hpp"
+#include "feature_bounds.hpp"
 
 #include <algorithm>
 #include <set>
@@ -26,13 +27,13 @@ struct Indexer {
     const Store& store;
 
     void operator()(const LineStroke& v) const {
-        feature_index(idx, EntityType::LineStroke, v.header, v.seg.bbox());
+        feature_index(idx, EntityType::LineStroke, v.header, line_bounds(v, store.find<SymbolDefinition>(v.symbol_id)));
     }
     void operator()(const ArcStroke& v) const {
-        feature_index(idx, EntityType::ArcStroke, v.header, v.arc.bbox());
+        feature_index(idx, EntityType::ArcStroke, v.header, stroke_bounds(v.arc.bbox(), v.width_mm));
     }
     void operator()(const Flash& v) const {
-        feature_index(idx, EntityType::Flash, v.header, Box(v.location, v.location));
+        feature_index(idx, EntityType::Flash, v.header, flash_bounds(v, store.find<SymbolDefinition>(v.symbol_id)));
     }
     void operator()(const Surface& v) const {
         feature_index(idx, EntityType::Surface, v.header, v.bbox());

@@ -97,6 +97,12 @@ struct DocumentChanged {
     std::vector<std::string> affected_layers, affected_nets;
     ChangeImpact impact = ChangeImpact::None;
     Box old_bbox, new_bbox;
+    struct ObjectChange {
+        ChangeEntry::Op op;
+        EntityRef ref;
+    };
+    std::vector<ObjectChange> objects;
+    bool replaced = false;
 };
 
 // 命令结果（不只返回布尔值，返回具体提交版本）

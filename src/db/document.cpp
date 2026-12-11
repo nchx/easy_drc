@@ -27,6 +27,7 @@ DocumentChanged PcbDocument::make_event(const ChangeSet& cs) const {
     event.old_bbox = Box{};
     event.new_bbox = Box{};
     for (const auto& e : cs.entries) {
+        event.objects.push_back({e.op, {e.type, e.id}});
         (e.op == ChangeEntry::Op::Insert ? event.inserted : e.op == ChangeEntry::Op::Delete ? event.removed
                                                                                             : event.modified)
             .push_back(e.id);

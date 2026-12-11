@@ -46,12 +46,20 @@ class BBoxSpatialIndex {
         if (bbox.empty())
             return;
         const auto cells = cells_of(bbox);
+        if (cells.empty())
+            large_.insert(ref);
         for (const auto& c : cells)
             grid_[c].insert(ref);
     }
     std::vector<EntityRef> query(const Box& bbox) const {
-        std::set<EntityRef> candidates;
+        if (bbox.empty())
+            return {};
+        std::set<EntityRef> candidates = large_;
         const auto cells = cells_of(bbox);
+        if (cells.empty()) {
+            for (const auto& cell : grid_)
+                candidates.insert(cell.second.begin(), cell.second.end());
+        }
         for (const auto& c : cells) {
             auto g = grid_.find(c);
             if (g != grid_.end())
@@ -63,6 +71,7 @@ class BBoxSpatialIndex {
   private:
     using Cell = std::pair<int64_t, int64_t>;
     std::map<Cell, std::set<EntityRef>> grid_;
+    std::set<EntityRef> large_;
 
     static Cell cell_of(int64_t x, int64_t y) {
         return {static_cast<int64_t>(std::floor(static_cast<double>(x) / kCellSize)),
@@ -72,18 +81,12 @@ class BBoxSpatialIndex {
         std::vector<Cell> out;
         if (b.empty())
             return out;
-        const int64_t lx = b.p1().x(), ly = b.p1().y();
-        const int64_t rx = b.p2().x(), ty = b.p2().y();
-        const int64_t step = kCellSize;
-        const int64_t max_cells = 4096;
-        int64_t count = 0;
-        for (int64_t x = lx; x <= rx && count < max_cells; x += step) {
-            for (int64_t y = ly; y <= ty && count < max_cells; y += step) {
-                out.push_back(cell_of(x, y));
-                ++count;
-            }
-        }
-        out.push_back(cell_of(rx, ty));
+        const auto lo = cell_of(b.left(), b.bottom()), hi = cell_of(b.right(), b.top());
+        if ((hi.first - lo.first + 1) * (hi.second - lo.second + 1) > 4096)
+            return out;
+        for (auto x = lo.first; x <= hi.first; ++x)
+            for (auto y = lo.second; y <= hi.second; ++y)
+                out.emplace_back(x, y);
         return out;
     }
 };
