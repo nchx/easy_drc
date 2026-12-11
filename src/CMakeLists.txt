@@ -9,11 +9,22 @@ add_library(easydrc_db STATIC
 )
 target_include_directories(easydrc_db PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 # OdbDesign 的 IProtoBuffable.h 以相对名包含 Utils 头（EasyDRC SDK 布局）。
-if(OdbDesign_ROOT AND EXISTS "${OdbDesign_ROOT}/include/Utils")
+# 注意：CMake Tools / 已有缓存可能只设置 OdbDesign_DIR 而没有 OdbDesign_ROOT，
+# 此时从 Config 包目录（<root>/lib/cmake/OdbDesign）反推 SDK 根目录。
+set(_odbdesign_sdk_root "")
+if(OdbDesign_ROOT)
+    set(_odbdesign_sdk_root "${OdbDesign_ROOT}")
+elseif(OdbDesign_DIR)
+    get_filename_component(_odbdesign_sdk_root "${OdbDesign_DIR}/../../.." ABSOLUTE)
+endif()
+if(_odbdesign_sdk_root AND EXISTS "${_odbdesign_sdk_root}/include/Utils")
+    message(STATUS "OdbDesign SDK root: ${_odbdesign_sdk_root}")
     target_include_directories(easydrc_db PRIVATE
-        "${OdbDesign_ROOT}/include/Utils"
-        "${OdbDesign_ROOT}/include/protoc"
+        "${_odbdesign_sdk_root}/include/Utils"
+        "${_odbdesign_sdk_root}/include/protoc"
     )
+else()
+    message(WARNING "OdbDesign Utils headers not found; set OdbDesign_ROOT (current: '${OdbDesign_ROOT}', DIR: '${OdbDesign_DIR}')")
 endif()
 
 # KLayout 提供 db::Point/Box/Edge/Polygon/Region 等几何类型；

@@ -45,6 +45,7 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/EasyDRCDependencies.cmake")
 add_subdirectory(src)
 if(EASYDRC_BUILD_VIEWER)
     add_subdirectory(src/view)
+    add_subdirectory(src/app)
 endif()
 
 if(EASYDRC_BUILD_TOOLS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/CMakeLists.txt")

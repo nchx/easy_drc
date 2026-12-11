@@ -48,8 +48,12 @@ void Canvas::refreshFilm() {
     if (negative != negative_) { negative_ = negative; Q_EMIT filmChanged(); }
 }
 void Canvas::camera(QPointF center, double zoom) {
+    const auto next = std::clamp(zoom, 0.001, 1000000.0);
+    if (center == center_ && qFuzzyCompare(next, zoom_))
+        return;
     center_ = center;
-    zoom_ = std::clamp(zoom, 0.001, 1000000.0);
+    zoom_ = next;
+    Q_EMIT viewChanged();
     update();
 }
 void Canvas::pan(double dx, double dy) { camera(center_ + QPointF(-dx,dy)/zoom_, zoom_); }
