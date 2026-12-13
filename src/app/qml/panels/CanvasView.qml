@@ -1,5 +1,6 @@
 import QtQuick
 import EasyDRC 1.0
+import "qrc:/pcb" as Pcb
 import "../components"
 
 // 画布区域：渲染项 + 顶视/参考板框/测量/适配/联动工具条。
@@ -7,55 +8,131 @@ import "../components"
 Item {
     id: view
     required property ProjectSession session
+    clip: true
 
     readonly property alias board: boardItem
     readonly property real zoom: boardItem.zoom
     property bool showBoardFrame: false
     property bool measureMode: false
-    property bool linkMode: true
-    property bool initialFitDone: false
+    property ProjectSession attachedSession: null
+    property bool viewReady: false
+    property bool autoFitOnResize: false
+    property bool followingFit: autoFitOnResize
+    property int measurePoints: 0
+    property point measureStart
+    property point measureEnd
+    readonly property var cameraState: [boardItem.center, boardItem.zoom, boardItem.mirrored,
+                                        boardItem.width, boardItem.height]
 
-    function fitWhenReady() {
-        if (initialFitDone || !view.session.canvasAttached || width < 50 || height < 50)
-            return;
-        initialFitDone = true;
-        view.session.fitView();
+    function screenAt(point) {
+        // The camera conversion is exposed as a method, so track its inputs here.
+        return cameraState ? boardItem.screenAt(point) : Qt.point(0, 0);
     }
 
-    Component.onCompleted: fitWhenReady()
-    onWidthChanged: fitWhenReady()
-    onHeightChanged: fitWhenReady()
+    function measureAt(pixel) {
+        const point = boardItem.worldAt(pixel);
+        if (measurePoints === 1) {
+            measureEnd = point;
+            measurePoints = 2;
+        } else {
+            measureStart = point;
+            measureEnd = point;
+            measurePoints = 1;
+        }
+    }
 
+    function cancelMeasurement() {
+        measurePoints = 0;
+    }
+
+    function fitToBoard() {
+        followingFit = autoFitOnResize;
+        session.fitView();
+    }
+
+    onMeasureModeChanged: cancelMeasurement()
+    Keys.onEscapePressed: cancelMeasurement()
     Connections {
         target: view.session
-        function onCanvasAttachedChanged() { view.fitWhenReady(); }
+        function onStepChanged() { view.cancelMeasurement(); }
+        function onLinkedChanged() { stopFittingToShowSelection(); }
+        function onSelectionChanged() { stopFittingToShowSelection(); }
+
+        function stopFittingToShowSelection() {
+            if (view.session.linked && view.session.selectionPoints.length > 0)
+                view.followingFit = false;
+        }
     }
 
+    function restoreWhenReady() {
+        if (viewReady || !attachedSession || boardItem.width < 50 || boardItem.height < 50)
+            return;
+        viewReady = true;
+        attachedSession.restoreView();
+    }
+
+    function attachSession() {
+        if (attachedSession)
+            attachedSession.attachCanvas(null);
+        attachedSession = session;
+        cancelMeasurement();
+        viewReady = false;
+        attachedSession.attachCanvas(boardItem);
+        restoreWhenReady();
+    }
+
+    function canvasResized() {
+        if (viewReady && followingFit)
+            session.fitView();
+        else
+            restoreWhenReady();
+    }
+
+    Component.onCompleted: attachSession()
+    onSessionChanged: {
+        if (attachedSession)
+            attachSession();
+    }
     BoardLayer {
         id: boardItem
+        objectName: "boardCamera"
         anchors.fill: parent
-        visible: view.session.activeLayerVisible
-        layer.enabled: true
-        layer.effect: ShaderEffect {
-            property var source
-            property real negative: boardItem.negativeFilm ? 1 : 0
-            fragmentShader: "qrc:/pcb/shaders/film.frag.qsb"
+        onWidthChanged: view.canvasResized()
+        onHeightChanged: view.canvasResized()
+
+        Repeater {
+            model: view.session.layers
+
+            delegate: Loader {
+                id: layerLoader
+                anchors.fill: parent
+                active: model.visible
+                z: boardItem.mirrored ? index : -index
+                readonly property string layerKey: model.key
+                readonly property color layerColor: model.color
+
+                sourceComponent: Pcb.FilmLayer {
+                    id: renderLayer
+                    center: boardItem.center
+                    zoom: boardItem.zoom
+                    mirrored: boardItem.mirrored
+                    filmColor: layerLoader.layerColor
+                    Component.onCompleted: view.session.bindLayer(renderLayer, layerLoader.layerKey)
+                }
+            }
         }
     }
 
     // 参考板框：由 Step 的板框包络换算到当前相机，可在任意缩放下框住板面。
     Rectangle {
         id: boardFrame
-        visible: view.showBoardFrame && view.session.activeLayerVisible
+        objectName: "boardFrame"
         readonly property var bounds: view.session.boardBoundsMm
+        visible: view.showBoardFrame && bounds.width > 0 && bounds.height > 0
         readonly property var screenRect: {
-            if (!bounds || bounds.width <= 0 || bounds.height <= 0)
-                return Qt.rect(0, 0, 0, 0);
-            const scale = boardItem.zoom;
-            return Qt.rect(view.width / 2 + (bounds.x - boardItem.center.x) * scale,
-                           view.height / 2 - (bounds.y + bounds.height - boardItem.center.y) * scale,
-                           bounds.width * scale,
-                           bounds.height * scale);
+            const a = view.screenAt(Qt.point(bounds.x, bounds.y));
+            const b = view.screenAt(Qt.point(bounds.x + bounds.width, bounds.y + bounds.height));
+            return Qt.rect(Math.min(a.x, b.x), Math.min(a.y, b.y), Math.abs(b.x - a.x), Math.abs(b.y - a.y));
         }
         x: screenRect.x
         y: screenRect.y
@@ -67,55 +144,161 @@ Item {
         antialiasing: true
     }
 
+    Repeater {
+        model: view.session.linked ? view.session.selectionPoints : []
+        delegate: Rectangle {
+            required property point modelData
+            readonly property point pixel: view.screenAt(modelData)
+            x: pixel.x - width / 2
+            y: pixel.y - height / 2
+            width: 14
+            height: width
+            radius: width / 2
+            color: "transparent"
+            border.color: Theme.accent
+            border.width: 2
+        }
+    }
+
+    Item {
+        id: measurement
+        anchors.fill: parent
+        visible: view.measureMode && view.measurePoints > 0
+        readonly property point start: view.screenAt(view.measureStart)
+        readonly property point end: view.screenAt(view.measureEnd)
+        readonly property real deltaX: end.x - start.x
+        readonly property real deltaY: end.y - start.y
+
+        Rectangle {
+            x: measurement.start.x
+            y: measurement.start.y
+            width: Math.hypot(measurement.deltaX, measurement.deltaY)
+            height: 2
+            color: Theme.accent
+            transformOrigin: Item.Left
+            rotation: Math.atan2(measurement.deltaY, measurement.deltaX) * 180 / Math.PI
+        }
+
+        Repeater {
+            model: [measurement.start, measurement.end]
+            delegate: Rectangle {
+                required property point modelData
+                x: modelData.x - width / 2
+                y: modelData.y - height / 2
+                width: 7
+                height: width
+                radius: width / 2
+                color: Theme.accent
+            }
+        }
+
+        Rectangle {
+            x: Math.max(4, Math.min(parent.width - width - 4, (measurement.start.x + measurement.end.x) / 2 + 8))
+            y: Math.max(4, Math.min(parent.height - height - 4, (measurement.start.y + measurement.end.y) / 2 + 8))
+            width: distanceLabel.implicitWidth + 16
+            height: distanceLabel.implicitHeight + 8
+            radius: 4
+            color: Theme.fieldBg
+            border.color: Theme.accentBorder
+
+            Text {
+                id: distanceLabel
+                objectName: "measurementDistance"
+                anchors.centerIn: parent
+                text: {
+                    const lengthMm = Math.hypot(view.measureEnd.x - view.measureStart.x,
+                                                view.measureEnd.y - view.measureStart.y);
+                    const unit = view.session.unit;
+                    return (lengthMm * view.session.unitsPerMm).toFixed(unit === "inch" ? 4 : 3) + " " + unit;
+                }
+                color: Theme.textPrimary
+                font.pixelSize: Theme.fontBody
+            }
+        }
+    }
+
     MouseArea {
         id: input
         anchors.fill: parent
+        acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
+        hoverEnabled: view.measureMode
+        cursorShape: view.measureMode ? Qt.CrossCursor : Qt.ArrowCursor
         property point last
-        onPressed: function(mouse) { last = Qt.point(mouse.x, mouse.y); }
-        onPositionChanged: function(mouse) {
-            if (pressed)
-                boardItem.pan(mouse.x - last.x, mouse.y - last.y);
+        onPressed: function(mouse) {
+            view.forceActiveFocus();
             last = Qt.point(mouse.x, mouse.y);
         }
+        onPositionChanged: function(mouse) {
+            if ((pressedButtons & Qt.MiddleButton) || (!view.measureMode && (pressedButtons & Qt.LeftButton))) {
+                view.followingFit = false;
+                boardItem.pan(mouse.x - last.x, mouse.y - last.y);
+            } else if (view.measureMode && view.measurePoints === 1) {
+                view.measureEnd = boardItem.worldAt(Qt.point(mouse.x, mouse.y));
+            }
+            last = Qt.point(mouse.x, mouse.y);
+        }
+        onClicked: function(mouse) {
+            if (!view.measureMode) return;
+            if (mouse.button === Qt.LeftButton)
+                view.measureAt(Qt.point(mouse.x, mouse.y));
+            else if (mouse.button === Qt.RightButton)
+                view.cancelMeasurement();
+        }
         onWheel: function(wheel) {
+            view.followingFit = false;
             boardItem.zoomAt(wheel.x, wheel.y, Math.pow(1.2, wheel.angleDelta.y / 120));
         }
-        onDoubleClicked: view.session.fitView()
+        onDoubleClicked: function(mouse) {
+            if (!view.measureMode && mouse.button === Qt.LeftButton)
+                view.fitToBoard();
+            else
+                mouse.accepted = false;
+        }
     }
 
-    Row {
+    Flow {
         id: toolbar
         anchors.top: parent.top
+        anchors.left: parent.left
         anchors.right: parent.right
         anchors.topMargin: 12
+        anchors.leftMargin: 8
         anchors.rightMargin: 14
-        spacing: 8
+        layoutDirection: Qt.RightToLeft
+        spacing: 5
+        visible: view.session.hasProject
 
         ToolbarButton {
-            text: "顶视"
-            checked: true
-        }
-        ToolbarButton {
-            text: "参考板框"
+            objectName: "linkButton"
+            text: "联动"
             checkable: true
-            checked: view.showBoardFrame
-            onToggled: function(value) { view.showBoardFrame = value; }
+            checked: view.session.linked
+            onToggled: function(value) { view.session.linked = value; }
         }
         ToolbarButton {
+            objectName: "fitButton"
+            text: "适配"
+            onClicked: view.fitToBoard()
+        }
+        ToolbarButton {
+            objectName: "measureButton"
             text: "测量"
             checkable: true
             checked: view.measureMode
             onToggled: function(value) { view.measureMode = value; }
         }
         ToolbarButton {
-            text: "适配"
-            onClicked: view.session.fitView()
+            objectName: "boardFrameButton"
+            text: "参考板框"
+            checkable: true
+            checked: view.showBoardFrame
+            onToggled: function(value) { view.showBoardFrame = value; }
         }
         ToolbarButton {
-            text: "联动"
-            checkable: true
-            checked: view.linkMode
-            onToggled: function(value) { view.linkMode = value; }
+            objectName: "orientationButton"
+            text: boardItem.mirrored ? "底视" : "顶视"
+            checked: boardItem.mirrored
+            onClicked: boardItem.mirrored = !boardItem.mirrored
         }
     }
 }

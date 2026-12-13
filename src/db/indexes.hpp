@@ -1,7 +1,7 @@
 // ============================================================================
 // easydrc/db/indexes.hpp — 关系索引与空间候选索引（技术方案 §5）
 //
-// 索引是修订的派生数据：DocumentState 持有不可变快照，提交时重建/替换。
+// 索引在文档写锁下随事务更新。
 // 同一槽号可在不同池中出现，因此索引项必须是 EntityRef（类型 + ID）。
 // 空间索引只返回保守 bbox 候选，精确判定由几何层完成。
 // ============================================================================
@@ -22,34 +22,87 @@
 
 namespace easydrc::db {
 
-// 关系索引（层/网络/符号/孔 → EntityRef）
+// Dense query result with O(1) membership removal.
+template <class Key, class Value = EntityRef>
 class RelationIndex {
+    struct Bucket {
+        std::vector<Value> values;
+        std::unordered_map<Value, size_t> positions;
+    };
+
   public:
-    void add(const std::string& key, const EntityRef& ref) {
-        map_[key].push_back(ref);
+    bool add(const Key& key, const Value& value) {
+        auto& bucket = map_[key];
+        const auto [pos, added] = bucket.positions.emplace(value, bucket.values.size());
+        if (!added)
+            return false;
+        try {
+            bucket.values.push_back(value);
+        } catch (...) {
+            bucket.positions.erase(pos);
+            throw;
+        }
+        return true;
     }
-    const std::vector<EntityRef>* find(const std::string& key) const {
-        auto it = map_.find(key);
-        return it == map_.end() ? nullptr : &it->second;
+
+    void remove(const Key& key, const Value& value) noexcept {
+        const auto found = map_.find(key);
+        if (found == map_.end())
+            return;
+        auto& bucket = found->second;
+        const auto pos = bucket.positions.find(value);
+        if (pos == bucket.positions.end())
+            return;
+        const auto index = pos->second;
+        bucket.positions.erase(pos);
+        if (index + 1 != bucket.values.size()) {
+            bucket.values[index] = bucket.values.back();
+            bucket.positions.find(bucket.values[index])->second = index;
+        }
+        bucket.values.pop_back();
+        if (bucket.values.empty())
+            map_.erase(found);
+    }
+
+    const std::vector<Value>* find(const Key& key) const {
+        const auto it = map_.find(key);
+        return it == map_.end() || it->second.values.empty() ? nullptr : &it->second.values;
     }
 
   private:
-    std::map<std::string, std::vector<EntityRef>> map_;
+    std::map<Key, Bucket> map_;
 };
 
 // 分块 bbox 空间索引（定义空间/实例空间复用）
 class BBoxSpatialIndex {
   public:
-    static constexpr Coord kCellSize = 1'000'000; // 100 mm / cell
+    using Cell = std::pair<int64_t, int64_t>;
+    static constexpr Coord kCellSize = 1'000'000;
+    static constexpr Cell largeCell{INT64_MAX, INT64_MAX};
 
     void add(const EntityRef& ref, const Box& bbox) {
-        if (bbox.empty())
-            return;
-        const auto cells = cells_of(bbox);
+        for (const auto& cell : membership(bbox))
+            add(cell, ref);
+    }
+    bool add(const Cell& cell, const EntityRef& ref) {
+        return (cell == largeCell ? large_ : grid_[cell]).insert(ref).second;
+    }
+    void remove(const Cell& cell, const EntityRef& ref) noexcept {
+        if (cell == largeCell) {
+            large_.erase(ref);
+        } else if (auto it = grid_.find(cell); it != grid_.end()) {
+            it->second.erase(ref);
+            if (it->second.empty())
+                grid_.erase(it);
+        }
+    }
+    static std::vector<Cell> membership(const Box& box) {
+        if (box.empty())
+            return {};
+        auto cells = cells_of(box);
         if (cells.empty())
-            large_.insert(ref);
-        for (const auto& c : cells)
-            grid_[c].insert(ref);
+            cells.push_back(largeCell);
+        return cells;
     }
     std::vector<EntityRef> query(const Box& bbox) const {
         if (bbox.empty())
@@ -69,7 +122,6 @@ class BBoxSpatialIndex {
     }
 
   private:
-    using Cell = std::pair<int64_t, int64_t>;
     std::map<Cell, std::set<EntityRef>> grid_;
     std::set<EntityRef> large_;
 
@@ -93,9 +145,16 @@ class BBoxSpatialIndex {
 
 // 单修订的全部派生索引。
 struct Indexes {
-    std::map<EntityType, std::vector<EntityId>> types;
-    RelationIndex layers;
-    RelationIndex nets;
+    using StepLayer = std::pair<EntityId, std::string>;
+    RelationIndex<EntityType, EntityId> types;
+    RelationIndex<std::string> layers;
+    RelationIndex<StepLayer> step_layers;
+    RelationIndex<std::pair<EntityId, LayerId>> step_layer_ids;
+    RelationIndex<std::string, LayerId> layer_names;
+    DrawOrder max_draw_order = -1;
+    RelationIndex<std::string> nets;
+    RelationIndex<EntityId> symbol_users;
+    RelationIndex<EntityId, EntityId> step_profiles, step_drills;
     BBoxSpatialIndex spatial;
     using IdRelations = std::unordered_map<EntityId, std::vector<EntityRef>>;
     using RefRelations = std::unordered_map<EntityRef, std::vector<EntityRef>>;
@@ -107,11 +166,11 @@ struct Indexes {
     // Step 层次：父 Step → 有序子实例；实例 → 子 Step。
     std::unordered_map<EntityId, std::vector<EntityId>> step_instances;
     std::unordered_map<EntityId, EntityId> instance_step;
+    std::unordered_set<EntityRef> instance_edit_targets;
     EntityId root_step;
 
     const std::vector<EntityId>* by_type(EntityType type) const {
-        auto it = types.find(type);
-        return it == types.end() ? nullptr : &it->second;
+        return types.find(type);
     }
     const std::vector<EntityRef>& objects_for_net(const EntityId& net) const {
         return related(net_objects, net);

@@ -1,5 +1,6 @@
 #include "db/content.hpp"
 #include "db/geometry_types.hpp"
+#include "db/transform.hpp"
 
 #include <gtest/gtest.h>
 
@@ -52,4 +53,49 @@ TEST(Geometry, ContentKeyStability) {
     copy.width_mm = 0.5;
     EXPECT_NE(edb::content_key(edb::EntityPayload{line}), edb::content_key(edb::EntityPayload{copy}));
     EXPECT_EQ(edb::content_hash(edb::EntityPayload{line}), edb::content_hash(edb::EntityPayload{line}));
+}
+TEST(Geometry, OccurrenceIdentityAndTransformsIncludeTypeAndArrayCell) {
+    edb::Store store;
+    const auto pad = store.add(edb::Flash{});
+    const auto line = store.add(edb::LineStroke{});
+    ASSERT_EQ(pad, line);
+    edb::StepInstance inner, outer;
+    inner.nx = 2;
+    inner.dx_mm = 2;
+    inner.edits.push_back({pad, 1, 0, 10000, 0, 0, edb::EntityType::Flash});
+    outer.angle_deg = 90;
+    outer.mirror = true;
+    const auto i = store.add(inner);
+    outer.edits.push_back({pad, 0, 0, 0, 5000, 0, edb::EntityType::Flash, {{i, 1, 0}}});
+    const auto o = store.add(outer);
+    edb::OccurrenceRef occurrence{{1, 1}, {{o, 0, 0}, {i, 1, 0}}, {edb::EntityType::Flash, pad}};
+    auto wire = occurrence;
+    wire.local = {edb::EntityType::LineStroke, line};
+    auto sibling = occurrence;
+    sibling.path.back().ix = 0;
+    EXPECT_FALSE(occurrence == wire);
+    EXPECT_FALSE(occurrence == sibling);
+    edb::Content first, second, third;
+    first.put(occurrence);
+    second.put(wire);
+    third.put(sibling);
+    EXPECT_NE(first.bytes, second.bytes);
+    EXPECT_NE(first.bytes, third.bytes);
+    EXPECT_EQ(edb::transform_to_root(store, occurrence.path, {}, occurrence.local), edb::Point(-5000,-30000));
+    EXPECT_EQ(edb::transform_to_root(store, wire.path, {}, wire.local), edb::Point(0,-20000));
+    EXPECT_EQ(edb::transform_to_root(store, occurrence.path, {}), edb::Point(0,-20000));
+    EXPECT_EQ(edb::transform_to_root(store, sibling.path, {}, sibling.local), edb::Point(0,0));
+}
+
+TEST(Geometry, SurfaceFullCircleRetainsArcAndRespectsTolerance) {
+    const easydrc::db::Point center{0, 0};
+    const easydrc::db::Point start{100000, 0};
+    const easydrc::db::Arc arc{start, start, center, false};
+    const easydrc::db::OutlineBlock outline({{{arc}, {}}});
+    EXPECT_TRUE(std::holds_alternative<easydrc::db::Arc>(outline.islands().front().outer.front()));
+    EXPECT_EQ(outline.bbox(), easydrc::db::Box(-100000, -100000, 100000, 100000));
+    const auto coarse = outline.polygons(0.2);
+    const auto fine = outline.polygons(0.002);
+    EXPECT_GT(fine.front().hull().size(), coarse.front().hull().size());
+    EXPECT_EQ(easydrc::db::tessellate_arc(arc, 0.01).back(), start);
 }

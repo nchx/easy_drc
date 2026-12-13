@@ -1,19 +1,17 @@
 // ============================================================================
 // easydrc/io/odb_importer.cpp — ODB++ 导入（OdbDesign FileModel）
 //
-// 不再自行解析 ODB++ 记录：目录/归档加载、matrix/stephdr/profile/features/
-// components/netlists/eda 全部由 OdbDesign 的 FileModel 解析，本文件只做
-// “OdbDesign 类型化模型 → EasyDRC db 实体”的映射、单位量化、实例/网络关联
-// 与来源账本。
+// libarchive 准备目录或归档，OdbDesign FileModel 解析 ODB++ 记录。
+// 本文件完成类型化模型到 EasyDRC 实体的映射和来源账本登记。
 // ============================================================================
 #include "odb_importer.hpp"
 #include "odb_source.hpp"
+#include "odb_standard_symbols.hpp"
 #include "../db/builder.hpp"
 #include "../db/geometry_types.hpp"
 
 #include <OdbDesign.h>
 #include <dbRegion.h>
-#include <regex>
 
 #include <algorithm>
 #include <cmath>
@@ -40,9 +38,28 @@ std::string lower_ascii(std::string text) {
     return text;
 }
 
-double unit_factor(const std::string& units) {
+db::Units parse_units(const std::string& units) {
     const auto key = lower_ascii(units);
-    return key == "inch" || key == "in" ? 25.4 : 1.0;
+    if (key == "inch" || key == "in") return db::Units::Inches;
+    if (key == "mm") return db::Units::Millimeters;
+    return db::Units::Unknown;
+}
+
+double unit_factor(const std::string& units) {
+    return parse_units(units) == db::Units::Inches ? 25.4 : 1.0;
+}
+
+db::FeatureAttributes read_attributes(const odb::FeaturesFile::FeatureRecord& feature) {
+    const auto& assignments = feature.GetAttributeLookupTable();
+    if (assignments.empty())
+        return {};
+    std::vector<db::FeatureAttribute> attributes;
+    attributes.reserve(assignments.size());
+    // OdbDesign exposes the assignments, while the source tables carry value types.
+    // Keep unexpanded IDs and values verbatim for traceability.
+    for (const auto& [name, value] : assignments)
+        attributes.push_back({name, value});
+    return std::make_shared<const std::vector<db::FeatureAttribute>>(std::move(attributes));
 }
 
 db::Coord to_coord(double value, double factor) {
@@ -86,107 +103,73 @@ db::RecordCategory category_for_path(const std::string& path) {
     return db::RecordCategory::MiscInfo;
 }
 
-std::string matrix_type_name(odb::MatrixFile::LayerRecord::Type type) {
+db::LayerType matrix_type(odb::MatrixFile::LayerRecord::Type type) {
+    using Source = odb::MatrixFile::LayerRecord::Type;
+    using Layer = db::LayerType;
     switch (type) {
-    case odb::MatrixFile::LayerRecord::Type::Signal:
-        return "SIGNAL";
-    case odb::MatrixFile::LayerRecord::Type::PowerGround:
-        return "POWER_GROUND";
-    case odb::MatrixFile::LayerRecord::Type::Dielectric:
-        return "DIELECTRIC";
-    case odb::MatrixFile::LayerRecord::Type::Mixed:
-        return "MIXED";
-    case odb::MatrixFile::LayerRecord::Type::SolderMask:
-        return "SOLDER_MASK";
-    case odb::MatrixFile::LayerRecord::Type::SolderPaste:
-        return "SOLDER_PASTE";
-    case odb::MatrixFile::LayerRecord::Type::SilkScreen:
-        return "SILK_SCREEN";
-    case odb::MatrixFile::LayerRecord::Type::Drill:
-        return "DRILL";
-    case odb::MatrixFile::LayerRecord::Type::Rout:
-        return "ROUT";
-    case odb::MatrixFile::LayerRecord::Type::Document:
-        return "DOCUMENT";
-    case odb::MatrixFile::LayerRecord::Type::Component:
-        return "COMPONENT";
-    case odb::MatrixFile::LayerRecord::Type::Mask:
-        return "MASK";
-    case odb::MatrixFile::LayerRecord::Type::ConductivePaste:
-        return "CONDUCTIVE_PASTE";
+    case Source::Signal: return Layer::Signal;
+    case Source::PowerGround: return Layer::PowerGround;
+    case Source::Dielectric: return Layer::Dielectric;
+    case Source::Mixed: return Layer::Mixed;
+    case Source::SolderMask: return Layer::SolderMask;
+    case Source::SolderPaste: return Layer::SolderPaste;
+    case Source::SilkScreen: return Layer::SilkScreen;
+    case Source::Drill: return Layer::Drill;
+    case Source::Rout: return Layer::Rout;
+    case Source::Document: return Layer::Document;
+    case Source::Component: return Layer::Component;
+    case Source::Mask: return Layer::Mask;
+    case Source::ConductivePaste: return Layer::ConductivePaste;
     }
-    return "UNKNOWN";
+    return Layer::Unknown;
 }
 
-std::string matrix_context_name(odb::MatrixFile::LayerRecord::Context context) {
-    return context == odb::MatrixFile::LayerRecord::Context::Misc ? "MISC" : "BOARD";
+db::LayerContext matrix_context(odb::MatrixFile::LayerRecord::Context context) {
+    using Source = odb::MatrixFile::LayerRecord::Context;
+    switch (context) {
+    case Source::Misc: return db::LayerContext::Misc;
+    case Source::Board: return db::LayerContext::Board;
+    }
+    return db::LayerContext::Unknown;
 }
 
-std::vector<db::Point> contour_points(const odb::ContourPolygon& contour, double factor) {
-    std::vector<db::Point> points;
-    points.push_back(to_point(contour.xStart, contour.yStart, factor));
+db::Contour read_ring(const odb::ContourPolygon& contour, double factor) {
+    db::Contour ring;
+    const auto origin = to_point(contour.xStart, contour.yStart, factor);
+    auto start = origin;
     for (const auto& part : contour.m_polygonParts) {
         if (!part)
-            continue;
+            throw std::invalid_argument("missing surface contour segment");
         const auto end = to_point(part->endX, part->endY, factor);
         if (part->type == odb::ContourPolygon::PolygonPart::Type::Segment) {
-            points.push_back(end);
-            continue;
-        }
-        // 圆弧按弦高/角度预算离散；保留端点。
-        const auto start = points.back();
-        const auto center = to_point(part->xCenter, part->yCenter, factor);
-        const double cx = center.x(), cy = center.y();
-        const double sx = start.x(), sy = start.y();
-        const double ex = end.x(), ey = end.y();
-        const double radius = std::hypot(sx - cx, sy - cy);
-        double a0 = std::atan2(sy - cy, sx - cx);
-        double a1 = std::atan2(ey - cy, ex - cx);
-        double sweep = a1 - a0;
-        const double pi = 3.14159265358979323846;
-        if (part->isClockwise) {
-            while (sweep >= 0)
-                sweep -= 2 * pi;
+            if (start != end)
+                ring.emplace_back(db::Edge(start, end));
         } else {
-            while (sweep <= 0)
-                sweep += 2 * pi;
+            ring.emplace_back(db::Arc{start, end, to_point(part->xCenter, part->yCenter, factor), part->isClockwise});
         }
-        int segments = static_cast<int>(std::ceil(std::abs(sweep) / (db::kMaxArcAngle * pi / 180.0)));
-        segments = std::max(2, std::min(segments, db::kMaxSegments));
-        for (int i = 1; i < segments; ++i) {
-            const double angle = a0 + sweep * (double(i) / double(segments));
-            points.emplace_back(static_cast<db::Coord>(std::llround(cx + radius * std::cos(angle))),
-                                static_cast<db::Coord>(std::llround(cy + radius * std::sin(angle))));
-        }
-        points.push_back(end);
+        start = end;
     }
-    return points;
+    // The end-contour record closes the ring.
+    if (start != origin)
+        ring.emplace_back(db::Edge(start, origin));
+    return ring;
 }
 
-db::Polygon to_polygon(const odb::ContourPolygon& contour, double factor) {
-    db::Polygon polygon;
-    const auto points = contour_points(contour, factor);
-    if (!points.empty())
-        polygon.assign_hull(points.begin(), points.end(), false, false, false);
-    return polygon;
-}
-
-void read_contours(db::Surface& surface, const odb::FeaturesFile::FeatureRecord& feature, double factor) {
-    db::Polygon* island = nullptr;
+db::Outline read_contours(const odb::FeaturesFile::FeatureRecord& feature, double factor) {
+    std::vector<db::SurfaceIsland> islands;
     for (const auto& contour : feature.m_contourPolygons) {
-        if (!contour) continue;
-        auto polygon = to_polygon(*contour, factor);
+        if (!contour)
+            throw std::invalid_argument("missing surface contour");
+        auto ring = read_ring(*contour, factor);
         if (contour->type == odb::ContourPolygon::Type::Hole) {
-            if (island)
-                island->insert_hole(polygon.begin_hull(), polygon.end_hull(), false, false, false);
-        } else if (!island) {
-            surface.polygon = std::move(polygon);
-            island = &surface.polygon;
+            if (islands.empty())
+                throw std::invalid_argument("surface hole has no outer contour");
+            islands.back().holes.push_back(std::move(ring));
         } else {
-            surface.additional_contours.push_back(std::move(polygon));
-            island = &surface.additional_contours.back();
+            islands.push_back({std::move(ring), {}});
         }
     }
+    return islands.empty() ? nullptr : std::make_shared<const db::OutlineBlock>(std::move(islands));
 }
 
 // Decode each aperture in its declared units once, including all islands of custom surfaces.
@@ -194,61 +177,41 @@ db::SymbolDefinition decode_symbol(const std::string& name, double unit,
                                    const odb::SymbolsDirectory::StringMap& custom) {
     db::SymbolDefinition def;
     def.name = name;
-    def.units = "MM";
+    def.units = unit == 25.4 ? db::Units::Inches : db::Units::Millimeters;
     const auto found = custom.find(name);
     if (found != custom.end() && found->second) {
         const auto& file = found->second->GetFeaturesFile();
         const double factor = file.GetUnits().empty() ? unit : unit_factor(file.GetUnits());
-        ::db::Region material;
-        bool complete = true;
-        for (const auto& feature : file.GetFeatureRecords()) {
-            if (!feature || feature->type != odb::FeaturesFile::FeatureRecord::Type::Surface) {
-                complete = false;
-                break;
+        def.units = factor == 25.4 ? db::Units::Inches : db::Units::Millimeters;
+        bool positive = false;
+        try {
+            for (const auto& feature : file.GetFeatureRecords()) {
+                if (!feature || feature->type != odb::FeaturesFile::FeatureRecord::Type::Surface)
+                    throw std::invalid_argument("unsupported custom aperture feature");
+                auto outline = read_contours(*feature, factor);
+                if (!outline)
+                    throw std::invalid_argument("empty custom aperture contour");
+                const auto polarity = to_polarity(feature->polarity);
+                positive |= polarity == db::Polarity::Positive;
+                def.exposures.push_back({std::move(outline), polarity});
             }
-            ::db::Region area;
-            for (const auto& contour : feature->m_contourPolygons) {
-                if (!contour) { complete = false; break; }
-                const ::db::Region ring(to_polygon(*contour, factor));
-                if (contour->type == odb::ContourPolygon::Type::Hole)
-                    area -= ring;
-                else
-                    area |= ring;
-            }
-            if (to_polarity(feature->polarity) == db::Polarity::Negative)
-                material -= area;
-            else
-                material |= area;
-        }
-        if (complete) {
-            for (auto it = material.begin_merged(); !it.at_end(); ++it) {
-                if (def.outline.hull().size() == 0)
-                    def.outline = *it;
-                else
-                    def.additional_contours.push_back(*it);
-            }
-            if (def.outline.hull().size())
+            if (positive)
                 return def;
+        } catch (const std::invalid_argument& e) {
+            def.diagnostic = e.what();
         }
+        def.exposures.clear();
     } else {
-        static const std::regex roundOrSquare(R"(^(r|s)([0-9]+(?:\.[0-9]+)?)$)");
-        static const std::regex rectangle(R"(^rect([0-9]+(?:\.[0-9]+)?)x([0-9]+(?:\.[0-9]+)?)$)");
-        std::smatch parts;
-        const auto key = lower_ascii(name);
-        if (std::regex_match(key, parts, roundOrSquare)) {
-            def.shape = parts[1] == "r" ? db::SymbolDefinition::Shape::Circle : db::SymbolDefinition::Shape::Rectangle;
-            def.width_mm = def.height_mm = std::strtod(parts[2].str().c_str(), nullptr) * unit / 1000;
-        } else if (std::regex_match(key, parts, rectangle)) {
-            def.shape = db::SymbolDefinition::Shape::Rectangle;
-            def.width_mm = std::strtod(parts[1].str().c_str(), nullptr) * unit / 1000;
-            def.height_mm = std::strtod(parts[2].str().c_str(), nullptr) * unit / 1000;
+        try {
+            if (standard_symbols::decode(lower_ascii(name), unit, def))
+                return def;
+        } catch (const std::invalid_argument& error) {
+            def.diagnostic = name + ": " + error.what();
         }
-        if (def.width_mm > 0 && def.height_mm > 0 &&
-            db::coord_quantizable(def.width_mm) && db::coord_quantizable(def.height_mm))
-            return def;
     }
     def.decode_ok = false;
-    def.diagnostic = "Unsupported or empty aperture: " + name;
+    if (def.diagnostic.empty())
+        def.diagnostic = "Unsupported or empty aperture: " + name;
     return def;
 }
 
@@ -281,7 +244,8 @@ struct StepBuild {
 ImportResult import_odb_directory(db::PcbDocument& doc,
                                   const fs::path& root,
                                   const std::string& operator_id,
-                                  CancelCheck cancelled) {
+                                  CancelCheck cancelled,
+                                  const fs::path& temporary_fallback) try {
     ImportResult res;
     const auto stop = [&] {
         if (cancelled && cancelled()) {
@@ -293,59 +257,48 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
     if (stop())
         return res;
 
-    odb::FileArchive archive(root.string());
-    auto remove_extracted = [&] {
-        const fs::path extracted = archive.GetRootDir().empty() ? fs::path{} : fs::path(archive.GetRootDir());
-        if (!extracted.empty() && extracted != root) {
-            std::error_code ec;
-            fs::remove_all(extracted, ec);
-        }
-    };
+    OdbInput input;
+    const auto parser_root = input.prepare(root, temporary_fallback);
+    odb::FileArchive archive(parser_root.string());
     try {
         if (!archive.ParseFileModel()) {
             res.error = "OdbDesign failed to parse ODB++ source: " + root.string();
-            remove_extracted();
             return res;
         }
     } catch (const Odb::Lib::FileModel::parse_error& e) {
-        res.error = std::string("OdbDesign parse error: ") + e.what();
-        remove_extracted();
+        const auto& info = e.getParseInfo();
+        auto file = info.dataFile.lexically_relative(parser_root);
+        if (file.empty()) file = info.dataFile;
+        res.error = "OdbDesign parse error: " + file.generic_u8string() + ":" + std::to_string(info.dataLineNumber)
+                    + " [" + info.dataToken.substr(0, 60) + "] " + info.dataLine.substr(0, 180);
         return res;
     } catch (const std::exception& e) {
         res.error = std::string("OdbDesign parse error: ") + e.what();
-        remove_extracted();
         return res;
     }
-    struct TempCleanup {
-        fs::path extracted;
-        ~TempCleanup() {
-            if (!extracted.empty()) {
-                std::error_code ec;
-                fs::remove_all(extracted, ec);
-            }
-        }
-    } cleanup;
-    const fs::path source_root = archive.GetRootDir().empty() ? root : fs::path(archive.GetRootDir());
-    // 目录源不能删除用户目录；归档源/临时归档的提取目录随导入结束清理。
-    if (!source_root.empty() && source_root != root)
-        cleanup.extracted = source_root;
-    db::SourceRecordStore::Files source_files;
-    try {
-        source_files = capture_odb_source(source_root);
-    } catch (const std::exception& e) {
-        res.error = e.what();
+    if (stop())
         return res;
-    }
+    auto& source_files = input.files;
     const auto fingerprint = package_fingerprint(source_files);
+    const auto source_file = [&](const fs::path& path) {
+        const auto relative = path.lexically_relative(parser_root).generic_string();
+        if (relative.empty() || source_files.count(relative))
+            return relative;
+        for (const char* suffix : {".Z", ".z", ".gz"})
+            if (source_files.count(relative + suffix))
+                return relative + suffix;
+        return relative;
+    };
 
     db::DocumentBuilder builder;
     std::map<std::pair<std::string, double>, db::EntityId> symbol_ids;
     db::ProjectManifest manifest;
     manifest.schema = 1;
-    manifest.units = archive.GetMiscInfoFile().GetUnits().empty() ? "MM"
+    manifest.source_units = archive.GetMiscInfoFile().GetUnits().empty() ? "MM"
                                                                   : archive.GetMiscInfoFile().GetUnits();
     manifest.product_model_name = archive.GetMiscInfoFile().GetProductModelName();
-    const double factor = unit_factor(manifest.units);
+    manifest.units = parse_units(manifest.source_units);
+    const double factor = unit_factor(manifest.source_units);
 
     for (const auto& [path, file] : source_files) {
         const auto category = category_for_path(path);
@@ -358,6 +311,7 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
 
     // ── matrix → LayerDefinition ─────────────────────────────────────────
     std::unordered_map<std::string, const odb::MatrixFile::LayerRecord*> matrix_layers;
+    std::unordered_map<std::string, db::LayerId> layer_ids;
     for (const auto& record : archive.GetMatrixFile().GetLayerRecords()) {
         if (!record)
             continue;
@@ -370,11 +324,11 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
 
         db::LayerDefinition layer;
         layer.name = record->name;
-        layer.matrix_type = matrix_type_name(record->type);
-        layer.matrix_context = matrix_context_name(record->context);
+        layer.matrix_type = matrix_type(record->type);
+        layer.matrix_context = matrix_context(record->context);
         layer.polarity = to_polarity(record->polarity);
         layer.row = record->row;
-        builder.add(db::EntityPayload{std::move(layer)});
+        layer_ids.emplace(key, builder.add(db::EntityPayload{std::move(layer)}));
         ++res.layers;
     }
 
@@ -412,16 +366,20 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
         // 板框
         const auto& profile = step_ptr->GetProfileFile();
         const double profileFactor = profile.GetUnits().empty() ? factor : unit_factor(profile.GetUnits());
+        db::DrawOrder profile_order = 0;
         for (const auto& feature : profile.GetFeatureRecords()) {
             if (!feature || feature->type != odb::FeaturesFile::FeatureRecord::Type::Surface)
                 continue;
             db::Surface surface;
             surface.header.type = db::EntityType::Surface;
             surface.header.definition_id = step_id;
-            surface.header.source = {fingerprint, const_cast<odb::FeaturesFile&>(profile).GetPath().string(), db::RecordCategory::Profile};
+            surface.header.source = {fingerprint, source_file(const_cast<odb::FeaturesFile&>(profile).GetPath()), db::RecordCategory::Profile};
             surface.header.polarity = to_polarity(feature->polarity);
-            read_contours(surface, *feature, profileFactor);
-            if (surface.polygon.hull().size() == 0)
+            surface.role = db::SurfaceRole::BoardProfile;
+            surface.header.draw_order = profile_order++;
+            surface.header.attributes = read_attributes(*feature);
+            surface.outline = read_contours(*feature, profileFactor);
+            if (!surface.outline)
                 continue;
             const auto profile_id = builder.add(db::EntityPayload{std::move(surface)});
             if (!profile_id.valid())
@@ -429,13 +387,7 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
             auto* current = builder.store().find<db::StepDefinition>(step_id);
             if (current) {
                 auto updated = *current;
-                const auto* stored = builder.store().find<db::Surface>(profile_id);
-                if (stored) {
-                    updated.profiles.push_back(stored->polygon);
-                    updated.profiles.insert(updated.profiles.end(), stored->additional_contours.begin(), stored->additional_contours.end());
-                    updated.profile_bbox += stored->bbox();
-                }
-                updated.profile_complete = !updated.profiles.empty();
+                updated.profile_complete = true;
                 builder.store().replace(step_id, db::EntityPayload{std::move(updated)});
             }
         }
@@ -541,7 +493,6 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
         // 层 + 特征 + 器件
         std::unordered_map<std::string, std::vector<db::EntityRef>> features_by_layer;
         std::vector<ImportedComponent> components;
-        std::vector<db::Drill> machining;
         bool machining_complete = true;
         std::map<std::tuple<bool, unsigned int, unsigned int>, db::EntityId> toeprint_pins; // bottom, comp, toe
         for (const auto& [directory_name, layer_ptr] : step_ptr->GetLayersByName()) {
@@ -551,6 +502,7 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                 continue;
             const auto lookup_key = lower_ascii(directory_name);
             const auto matched = matrix_layers.find(lookup_key);
+            const auto layer_id = matched != matrix_layers.end() ? layer_ids.at(lookup_key) : db::LayerId{};
             const std::string layer_name = matched != matrix_layers.end() ? matched->second->name : directory_name;
             const auto polarity = matched != matrix_layers.end() ? to_polarity(matched->second->polarity)
                                                                  : db::Polarity::Positive;
@@ -591,7 +543,7 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                 db::EntityPayload payload;
                 bool produced = false;
                 const auto feature_source = db::SourceLocator{
-                    fingerprint, const_cast<odb::FeaturesFile&>(features).GetPath().string(), db::RecordCategory::Features,
+                    fingerprint, source_file(const_cast<odb::FeaturesFile&>(features).GetPath()), db::RecordCategory::Features,
                     static_cast<int64_t>(index), -1, -1};
                 switch (feature->type) {
                 case odb::FeaturesFile::FeatureRecord::Type::Line: {
@@ -600,13 +552,12 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                     line.header.definition_id = step_id;
                     line.header.source = feature_source;
                     line.header.layer = layer_name;
+                    line.header.layer_id = layer_id;
+                    line.header.draw_order = static_cast<db::DrawOrder>(index);
                     line.header.polarity = to_polarity(feature->polarity);
                     line.seg = db::Edge(to_point(feature->xs, feature->ys, layer_factor),
                                         to_point(feature->xe, feature->ye, layer_factor));
                     line.symbol_id = definitions[feature->sym_num];
-                    if (auto* def = builder.store().find<db::SymbolDefinition>(line.symbol_id);
-                        def && def->decode_ok && def->shape == db::SymbolDefinition::Shape::Circle)
-                        line.width_mm = def->width_mm;
                     payload = std::move(line);
                     produced = true;
                     break;
@@ -617,13 +568,14 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                     arc.header.definition_id = step_id;
                     arc.header.source = feature_source;
                     arc.header.layer = layer_name;
+                    arc.header.layer_id = layer_id;
+                    arc.header.draw_order = static_cast<db::DrawOrder>(index);
                     arc.header.polarity = to_polarity(feature->polarity);
                     arc.arc.start = to_point(feature->xs, feature->ys, layer_factor);
                     arc.arc.end = to_point(feature->xe, feature->ye, layer_factor);
                     arc.arc.center = to_point(feature->xc, feature->yc, layer_factor);
                     arc.arc.clockwise = feature->cw;
-                    const auto* brush = builder.store().find<db::SymbolDefinition>(definitions[feature->sym_num]);
-                    arc.width_mm = brush && brush->decode_ok && brush->shape == db::SymbolDefinition::Shape::Circle ? brush->width_mm : 0.0;
+                    arc.symbol_id = definitions[feature->sym_num];
                     payload = std::move(arc);
                     produced = true;
                     break;
@@ -634,6 +586,8 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                     flash.header.definition_id = step_id;
                     flash.header.source = feature_source;
                     flash.header.layer = layer_name;
+                    flash.header.layer_id = layer_id;
+                    flash.header.draw_order = static_cast<db::DrawOrder>(index);
                     flash.header.polarity = to_polarity(feature->polarity);
                     flash.location = to_point(feature->x, feature->y, layer_factor);
                     flash.symbol_id = definitions[feature->sym_num];
@@ -657,9 +611,11 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                     surface.header.definition_id = step_id;
                     surface.header.source = feature_source;
                     surface.header.layer = layer_name;
+                    surface.header.layer_id = layer_id;
+                    surface.header.draw_order = static_cast<db::DrawOrder>(index);
                     surface.header.polarity = to_polarity(feature->polarity);
-                    read_contours(surface, *feature, layer_factor);
-                    if (surface.polygon.hull().size() == 0)
+                    surface.outline = read_contours(*feature, layer_factor);
+                    if (!surface.outline)
                         break;
                     payload = std::move(surface);
                     produced = true;
@@ -671,6 +627,8 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                     text.header.definition_id = step_id;
                     text.header.source = feature_source;
                     text.header.layer = layer_name;
+                    text.header.layer_id = layer_id;
+                    text.header.draw_order = static_cast<db::DrawOrder>(index);
                     text.header.polarity = to_polarity(feature->polarity);
                     text.text = feature->text;
                     text.font = feature->font;
@@ -690,6 +648,8 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                 }
                 if (!produced)
                     continue;
+                if (auto* header = db::feature_header(payload))
+                    header->attributes = read_attributes(*feature);
                 const auto entity_type = db::payload_type(payload);
                 const auto id = builder.add(std::move(payload));
                 if (!id.valid())
@@ -713,9 +673,10 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                     } else if (feature->type == odb::FeaturesFile::FeatureRecord::Type::Line) {
                         const auto a = to_point(feature->xs, feature->ys, layer_factor);
                         const auto b = to_point(feature->xe, feature->ye, layer_factor);
-                        drill.location = db::Point((a.x() / 2 + b.x() / 2), (a.y() / 2 + b.y() / 2));
-                        const double dx = db::coord_to_mm(b.x() - a.x());
-                        const double dy = db::coord_to_mm(b.y() - a.y());
+                        drill.location = db::Point(db::rounded_coord((double(a.x()) + b.x()) / 2),
+                                                   db::rounded_coord((double(a.y()) + b.y()) / 2));
+                        const double dx = (double(b.x()) - a.x()) * db::kQ_MM;
+                        const double dy = (double(b.y()) - a.y()) * db::kQ_MM;
                         const auto* brush = builder.store().find<db::SymbolDefinition>(definitions[feature->sym_num]);
                         drill.slot_width_mm = brush && brush->decode_ok && brush->shape == db::SymbolDefinition::Shape::Circle ? brush->width_mm : 0.0;
                         drill.slot_height_mm = std::hypot(dx, dy) + drill.slot_width_mm;
@@ -726,7 +687,6 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                         ++res.unknown_records;
                         machining_complete = false;
                     }
-                    machining.push_back(drill);
                     builder.add(db::EntityPayload{std::move(drill)});
                     ++res.drills;
                 }
@@ -743,7 +703,7 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                 db::Component component;
                 component.header.type = db::EntityType::Component;
                 component.header.definition_id = step_id;
-                component.header.source = {fingerprint, const_cast<odb::ComponentsFile&>(component_file).GetPath().string(),
+                component.header.source = {fingerprint, source_file(const_cast<odb::ComponentsFile&>(component_file).GetPath()),
                                            db::RecordCategory::Components,
                                            static_cast<int64_t>(component_index), -1, -1};
                 component.refdes = record->compName;
@@ -786,7 +746,7 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                     db::Pin pin;
                     pin.header.type = db::EntityType::Pin;
                     pin.header.definition_id = step_id;
-                    pin.header.source = {fingerprint, const_cast<odb::ComponentsFile&>(component_file).GetPath().string(),
+                    pin.header.source = {fingerprint, source_file(const_cast<odb::ComponentsFile&>(component_file).GetPath()),
                                          db::RecordCategory::Components,
                                          static_cast<int64_t>(component_index), -1, -1};
                     pin.component_id = component_id;
@@ -845,7 +805,7 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                 db::NetIntent net;
                 net.header.type = db::EntityType::NetIntent;
                 net.header.definition_id = step_id;
-                net.header.source = {fingerprint, const_cast<odb::NetlistFile&>(*netlist).GetPath().string(),
+                net.header.source = {fingerprint, source_file(const_cast<odb::NetlistFile&>(*netlist).GetPath()),
                                      db::RecordCategory::Netlist,
                                      static_cast<int64_t>(record->serialNumber), -1, -1};
                 net.net_name = record->netName;
@@ -891,7 +851,7 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
             db::NetIntent net;
             net.header.type = db::EntityType::NetIntent;
             net.header.definition_id = step_id;
-            net.header.source = {fingerprint, const_cast<odb::EdaDataFile&>(eda).GetPath().string(), db::RecordCategory::EdaData,
+            net.header.source = {fingerprint, source_file(const_cast<odb::EdaDataFile&>(eda).GetPath()), db::RecordCategory::EdaData,
                                  static_cast<int64_t>(record->index), -1, -1};
             net.net_name = record->name;
             net.serial_number = record->index;
@@ -956,7 +916,6 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
         auto* step_current = builder.store().find<db::StepDefinition>(step_id);
         if (step_current) {
             auto updated = *step_current;
-            updated.machining = std::move(machining);
             updated.machining_complete = machining_complete;
             builder.store().replace(step_id, db::EntityPayload{std::move(updated)});
         }
@@ -1001,59 +960,6 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
     }
 
     // 回填父 Step 的有序实例清单并检测环
-    {
-        std::map<db::EntityId, std::vector<db::EntityId>> graph;
-        std::map<db::EntityId, std::vector<std::pair<int, db::EntityId>>> ordered;
-        builder.store().for_each([&](db::EntityPayloadRef ref) {
-            std::visit([&](const auto& wrapped) {
-                const auto& value = wrapped.get();
-                using U = std::decay_t<decltype(value)>;
-                if constexpr (std::is_same_v<U, db::StepInstance>) {
-                    graph[value.header.definition_id].push_back(value.step_definition_id);
-                    ordered[value.header.definition_id].emplace_back(value.order, value.header.id);
-                }
-            },
-                       ref);
-        });
-        std::set<db::EntityId> visiting, finished;
-        std::function<bool(db::EntityId)> visit = [&](db::EntityId step) -> bool {
-            if (finished.count(step))
-                return true;
-            if (!visiting.insert(step).second)
-                return false;
-            auto it = graph.find(step);
-            if (it != graph.end())
-                for (const auto& child : it->second)
-                    if (!visit(child))
-                        return false;
-            visiting.erase(step);
-            finished.insert(step);
-            return true;
-        };
-        for (const auto& build : step_builds) {
-            if (!visit(build.step_id)) {
-                res.error = "recursive step reference detected";
-                return res;
-            }
-        }
-        for (const auto& build : step_builds) {
-            const auto* step = builder.store().find<db::StepDefinition>(build.step_id);
-            if (!step)
-                continue;
-            auto copy = *step;
-            copy.instances.clear();
-            auto it = ordered.find(build.step_id);
-            if (it != ordered.end()) {
-                std::sort(it->second.begin(), it->second.end());
-                for (const auto& [order, id] : it->second) {
-                    (void)order;
-                    copy.instances.push_back(id);
-                }
-            }
-            builder.store().replace(build.step_id, db::EntityPayload{std::move(copy)});
-        }
-    }
-
     if (!res.error.empty())
         return res;
 
@@ -1069,21 +975,23 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
     }
     res.ok = true;
     return res;
+} catch (const std::exception& e) {
+    ImportResult failure;
+    failure.error = e.what();
+    return failure;
 }
 
 ImportResult import_odb_archive(db::PcbDocument& doc,
                                 const fs::path& archive,
                                 const std::string& operator_id,
-                                CancelCheck cancelled) {
+                                CancelCheck cancelled,
+                                const fs::path& temporary_fallback) {
     ImportResult res;
     if (!fs::is_regular_file(archive)) {
         res.error = "archive not found: " + archive.string();
         return res;
     }
-    res = import_odb_directory(doc, archive, operator_id, cancelled);
-    if (res.ok)
-        doc.set_source_origin(fs::absolute(archive).lexically_normal().string());
-    return res;
+    return import_odb_directory(doc, archive, operator_id, std::move(cancelled), temporary_fallback);
 }
 
 } // namespace easydrc::io

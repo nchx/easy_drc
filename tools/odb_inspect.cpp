@@ -88,8 +88,8 @@ int main(int argc, char** argv) {
             if (!layer)
                 continue;
             std::cout << "  " << layer->name << " row=" << layer->row
-                      << " type=" << layer->matrix_type
-                      << " context=" << layer->matrix_context
+                      << " type=" << edb::layer_type_name(layer->matrix_type)
+                      << " context=" << static_cast<int>(layer->matrix_context)
                       << " polarity=" << (layer->polarity == edb::Polarity::Negative ? "N" : "P")
                       << "\n";
         }
@@ -103,8 +103,8 @@ int main(int argc, char** argv) {
                 continue;
             std::cout << "  step " << step->name << " id=" << id.to_string()
                       << " thickness=" << step->thickness_mm
-                      << " instances=" << step->instances.size()
-                      << " machining=" << step->machining.size()
+                      << " instances=" << (view.instances_of(step->header.id) ? view.instances_of(step->header.id)->size() : 0)
+                      << " machining=" << (view.drills_of(step->header.id) ? view.drills_of(step->header.id)->size() : 0)
                       << " profile_complete=" << step->profile_complete << "\n";
             if (const auto* instances = view.instances_of(id)) {
                 for (const auto instance_id : *instances) {

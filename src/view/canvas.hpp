@@ -1,5 +1,5 @@
 #pragma once
-#include "db/document.hpp"
+#include "layer_cache.hpp"
 #include <QQuickItem>
 #include <set>
 
@@ -7,8 +7,9 @@ namespace easydrc::view {
 class Canvas : public QQuickItem {
     Q_OBJECT
     Q_PROPERTY(bool negativeFilm READ negativeFilm NOTIFY filmChanged)
-    Q_PROPERTY(QPointF center READ center NOTIFY viewChanged)
-    Q_PROPERTY(double zoom READ zoom NOTIFY viewChanged)
+    Q_PROPERTY(QPointF center READ center WRITE setCenter NOTIFY viewChanged)
+    Q_PROPERTY(double zoom READ zoom WRITE setZoom NOTIFY viewChanged)
+    Q_PROPERTY(bool mirrored READ mirrored WRITE setMirrored NOTIFY viewChanged)
 public:
     explicit Canvas(QQuickItem* parent = nullptr);
     ~Canvas() override;
@@ -16,9 +17,15 @@ public:
     bool negativeFilm() const { return negative_; }
     QPointF center() const { return center_; }
     double zoom() const { return zoom_; }
+    bool mirrored() const { return mirrored_; }
+    void setMirrored(bool mirrored);
+    void setCenter(QPointF center) { camera(center, zoom_); }
+    void setZoom(double zoom) { camera(center_, zoom); }
     void camera(QPointF center, double zoom);
     Q_INVOKABLE void pan(double dx, double dy);
     Q_INVOKABLE void zoomAt(double x, double y, double factor);
+    Q_INVOKABLE QPointF worldAt(QPointF pixel) const;
+    Q_INVOKABLE QPointF screenAt(QPointF point) const;
     quint64 uploadedBytes() const { return bytes_->load(); }
 Q_SIGNALS:
     void filmChanged();
@@ -26,18 +33,21 @@ Q_SIGNALS:
 protected:
     QSGNode* updatePaintNode(QSGNode*, UpdatePaintNodeData*) override;
 private:
-    void refreshFilm();
+    void refreshFilm(bool negative);
+    void collect();
     std::shared_ptr<db::PcbDocument> doc_;
     db::PcbDocument::Subscription subscription_{};
     std::shared_ptr<QObject> relay_;
-    db::ReadView snapshot_;
     db::RevisionId notifiedRevision_ = 0;
     db::EntityId step_;
     std::string layer_;
     bool negative_ = false, rebuild_ = true;
-    std::set<db::EntityRef> changed_;
+    std::set<db::EntityRef> changed_, pendingChanges_;
+    LayerInput source_, pending_;
+    uint64_t sourceEpoch_ = 0, syncedEpoch_ = 0;
     QPointF center_;
     double zoom_ = 10;
+    bool mirrored_ = false;
     std::shared_ptr<std::atomic<quint64>> bytes_ = std::make_shared<std::atomic<quint64>>(0);
 };
 }

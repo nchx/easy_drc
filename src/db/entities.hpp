@@ -11,8 +11,9 @@
 
 #include "identity.hpp"
 #include "source.hpp"
-#include "geometry_types.hpp"
+#include "outline.hpp"
 
+#include <algorithm>
 #include <optional>
 #include <array>
 #include <memory>
@@ -27,6 +28,38 @@ enum class Polarity {
     Positive,
     Negative
 };
+enum class LayerContext : uint8_t { Unknown, Board, Misc };
+enum class LayerType : uint8_t {
+    Unknown, Signal, PowerGround, Dielectric, Mixed, SolderMask, SolderPaste,
+    SilkScreen, Drill, Rout, Document, Component, Mask, ConductivePaste,
+    BoardOutline, Profile, Assembly, Mechanical, ComponentShape, ComponentMark, PinSoldering
+};
+
+inline const char* layer_type_name(LayerType type) {
+    constexpr const char* names[] = {
+        "UNKNOWN", "SIGNAL", "POWER_GROUND", "DIELECTRIC", "MIXED", "SOLDER_MASK",
+        "SOLDER_PASTE", "SILK_SCREEN", "DRILL", "ROUT", "DOCUMENT", "COMPONENT", "MASK",
+        "CONDUCTIVE_PASTE", "BOARD_OUTLINE", "PROFILE", "ASSEMBLY", "MECHANICAL",
+        "COMPONENT_SHAPE", "COMPONENT_MARK", "PIN_SOLDERING"
+    };
+    const auto index = static_cast<size_t>(type);
+    return index < std::size(names) ? names[index] : names[0];
+}
+
+enum class Units : uint8_t { Unknown, Millimeters, Inches };
+enum class SurfaceRole : uint8_t { Artwork, BoardProfile };
+enum class Plating : uint8_t { Unknown, Plated, Unplated };
+
+using LayerId = EntityId;
+using DrawOrder = int64_t;
+
+using AttributeValue = std::variant<int64_t, double, bool, std::string>;
+struct FeatureAttribute {
+    std::string name;
+    AttributeValue value;
+};
+using FeatureAttributes = std::shared_ptr<const std::vector<FeatureAttribute>>;
+
 // 钻孔类型（通孔/盲埋孔/槽——未知不猜）
 enum class DrillKind {
     Through,
@@ -46,7 +79,10 @@ struct EntityHeader {
 
 // Feature 公共扩展头（线/弧/焊盘/面/文本等）
 struct FeatureHeader : EntityHeader {
-    std::string layer;                        // 所属图层（LayerDefinition name）
+    LayerId layer_id;
+    std::string layer; // Source layer name and fallback for standalone objects.
+    DrawOrder draw_order = -1;
+    FeatureAttributes attributes;
     Polarity polarity = Polarity::Positive;   // 极性
     std::optional<std::string> net;           // 已知网络（可选，未知为 nullopt）
 };
@@ -64,6 +100,7 @@ struct ArcStroke {
     FeatureHeader header;
     Arc arc;                    // 精确弧参数（db unit）
     double width_mm = 0.0;
+    EntityId symbol_id;
 };
 
 // ── Flash（SymbolId、位置、旋转、镜像、缩放）──────────────────────────
@@ -80,16 +117,10 @@ struct Flash {
 // ── Surface（有序外轮廓/孔洞，线弧段，极性/填充关系）──────────────────
 struct Surface {
     FeatureHeader header;
-    Polygon polygon; // 有序轮廓 + 孔洞（保留来源）
-    // 附加岛/轮廓：KLayout db::Polygon（含孔洞）。
-    std::vector<Polygon> additional_contours;
+    SurfaceRole role = SurfaceRole::Artwork;
+    Outline outline;
 
-    Box bbox() const {
-        Box box = polygon.box();
-        for (const auto& contour : additional_contours)
-            box = box + contour.box();
-        return box;
-    }
+    Box bbox() const { return outline ? outline->bbox() : Box{}; }
 };
 
 // ── TextGraphic（源文本/字体/笔画、原图元组与变换）────────────────────
@@ -116,7 +147,7 @@ struct Drill {
     double slot_height_mm = 0.0;    // 槽长（Slot 用）
     std::string start_layer;        // 起层（跨度，空 = 未确认）
     std::string end_layer;          // 止层
-    bool plated = false;            // 镀铜状态
+    Plating plating = Plating::Unknown;
     double rotation_deg = 0.0;
     bool span_confirmed = false;
     double z_min_mm = 0.0, z_max_mm = 0.0; // blind/buried: confirmed layer stack
@@ -198,25 +229,21 @@ struct SpatialConstraint {
 struct StepDefinition {
     EntityHeader header;
     std::string name;                        // step 名（如 pcb）
-    std::string units;                       // 源单位（如 MM）
+    Units units = Units::Unknown;
     double thickness_mm = 0.0;               // 板厚（来自有来源的有效厚度，0=未确认）
-    Box profile_bbox;              // 板框包络（db unit）
-    std::vector<Polygon> profiles; // exact source profiles, never substitute bbox
     bool profile_complete = false;
     bool thickness_confirmed = false;
     std::string thickness_source;
-    std::vector<Drill> machining; // source drill/slot operations, distinct from display features
     bool machining_complete = true;
     // 层次：父 StepDefinition 通过 header.definition_id 表达（根为空）。
-    std::vector<EntityId> instances; // 有序子 StepInstance（构建时填充）
 };
 
 // LayerDefinition：源矩阵索引、用途、面别、顺序、复合语义、有效性。
 struct LayerDefinition {
     EntityHeader header;
     std::string name;           // 源 layer 名（如 top）
-    std::string matrix_context; // BOARD / MISC
-    std::string matrix_type;    // SIGNAL / DIELECTRIC / ...
+    LayerContext matrix_context = LayerContext::Unknown;
+    LayerType matrix_type = LayerType::Unknown;
     Polarity polarity = Polarity::Positive;
     int row = -1;      // 源矩阵 ROW
     bool valid = true; // 有效性
@@ -226,15 +253,20 @@ struct LayerDefinition {
 // SymbolDefinition：ODB++ 符号（规范轮廓；未知符号可诊断但非正式空几何）。
 struct SymbolDefinition {
     enum class Shape { Outline, Circle, Rectangle };
+    struct Exposure {
+        Outline outline;
+        Polarity polarity = Polarity::Positive;
+    };
     EntityHeader header;
     std::string name;
-    std::string units;
-    Polygon outline; // 规范化轮廓
+    Units units = Units::Millimeters;
+    std::vector<Exposure> exposures;
     bool decode_ok = true;     // 解码成功；失败保留诊断
     std::string diagnostic;
     Shape shape = Shape::Outline;
     double width_mm = 0, height_mm = 0;
-    std::vector<Polygon> additional_contours;
+
+    bool zero_aperture() const { return decode_ok && shape == Shape::Circle && width_mm == 0; }
 };
 
 // FootprintDefinition：封装（引脚/焊盘关联的源依据）。
@@ -253,6 +285,14 @@ struct InstanceEdit {
     int32_t dx = 0;  // 平移增量（db unit）
     int32_t dy = 0;
     double width_delta_mm = 0.0; // 线宽增量（0 = 未覆盖）
+    EntityType target_type = EntityType::Unknown;
+    std::vector<PlacementRef> descendants; // 从本单元到目标所在定义的相对路径
+
+    bool matches(EntityRef ref, int x, int y, const PlacementRef* suffix = nullptr, size_t depth = 0) const {
+        return ref.valid() && target_type == ref.type && target == ref.id &&
+               unit_x == x && unit_y == y && descendants.size() == depth &&
+               (!depth || (suffix && std::equal(descendants.begin(), descendants.end(), suffix)));
+    }
 };
 
 // ── StepInstance（ODB++ stephdr STEP-REPEAT，技术方案 §2 有序子 Step 实例）──
@@ -468,6 +508,16 @@ using EntityPayloadRef = std::variant<
     std::reference_wrapper<const ModelBinding>,
     std::reference_wrapper<const NetIntent>,
     std::reference_wrapper<const StepInstance>>;
+
+template <class Payload>
+auto* feature_header(Payload& payload) {
+    using Header = std::conditional_t<std::is_const_v<Payload>, const FeatureHeader, FeatureHeader>;
+    return std::visit([](auto& value) -> Header* {
+        if constexpr (std::is_base_of_v<FeatureHeader, std::decay_t<decltype(value.header)>>)
+            return &value.header;
+        return nullptr;
+    }, payload);
+}
 
 } // namespace easydrc::db
 

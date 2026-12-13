@@ -1,15 +1,18 @@
 #pragma once
 
-#include "entities.hpp"
+#include "store.hpp"
 #include <algorithm>
 
 namespace easydrc::db {
 
 inline Coord bounded_coord(double value) {
+    if (std::isnan(value)) return 0;
     return Coord(std::clamp(value, double(kCoordMin), double(kCoordMax)));
 }
 
 inline Box stroke_bounds(const Box& centerline, double width_mm) {
+    if (centerline.empty())
+        return {};
     const double radius = std::ceil(std::max(0.0, width_mm) * kUnitsPerMm / 2);
     return Box(bounded_coord(centerline.left() - radius), bounded_coord(centerline.bottom() - radius),
                bounded_coord(centerline.right() + radius), bounded_coord(centerline.top() + radius));
@@ -21,19 +24,40 @@ inline Box symbol_bounds(const SymbolDefinition& symbol) {
         auto y = bounded_coord(std::ceil(symbol.height_mm * kUnitsPerMm / 2));
         return Box(-x, -y, x, y);
     }
-    Box box = symbol.outline.box();
-    for (const auto& poly : symbol.additional_contours)
-        box += poly.box();
+    Box box;
+    for (const auto& exposure : symbol.exposures)
+        if (exposure.outline && exposure.polarity == Polarity::Positive)
+            box += exposure.outline->bbox();
     return box;
 }
+
+inline double circular_width(double width, const SymbolDefinition* symbol);
 
 inline Box line_bounds(const LineStroke& line, const SymbolDefinition* symbol) {
     const auto segment = line.seg.bbox();
     if (!symbol || !symbol->decode_ok || symbol->shape == SymbolDefinition::Shape::Circle)
-        return stroke_bounds(segment, line.width_mm);
+        return stroke_bounds(segment, circular_width(line.width_mm, symbol));
     const auto brush = symbol_bounds(*symbol);
+    if (brush.empty()) return {};
     return Box(bounded_coord(double(segment.left()) + brush.left()), bounded_coord(double(segment.bottom()) + brush.bottom()),
                bounded_coord(double(segment.right()) + brush.right()), bounded_coord(double(segment.top()) + brush.top()));
+}
+
+inline double circular_width(double width, const SymbolDefinition* symbol) {
+    if (width > 0)
+        return width;
+    return symbol && symbol->decode_ok && symbol->shape == SymbolDefinition::Shape::Circle
+        ? symbol->width_mm : 0;
+}
+
+inline Box arc_bounds(const ArcStroke& arc, const SymbolDefinition* symbol) {
+    const auto spine = arc.arc.bbox();
+    if (!symbol || !symbol->decode_ok || symbol->shape == SymbolDefinition::Shape::Circle)
+        return stroke_bounds(spine, circular_width(arc.width_mm, symbol));
+    const auto brush = symbol_bounds(*symbol);
+    if (brush.empty()) return {};
+    return Box(bounded_coord(double(spine.left()) + brush.left()), bounded_coord(double(spine.bottom()) + brush.bottom()),
+               bounded_coord(double(spine.right()) + brush.right()), bounded_coord(double(spine.top()) + brush.top()));
 }
 
 inline Box flash_bounds(const Flash& flash, const SymbolDefinition* symbol) {
@@ -53,6 +77,50 @@ inline Box flash_bounds(const Flash& flash, const SymbolDefinition* symbol) {
                           bounded_coord(std::ceil(px)), bounded_coord(std::ceil(py)));
         }
     return bounds;
+}
+
+inline Box drill_bounds(const Drill& drill) {
+    // A slot is a capsule. The importer measures its angle from the local Y axis.
+    const double width = std::max(0.0, drill.slot_width_mm);
+    const double height = std::max(0.0, drill.slot_height_mm);
+    const double radius = std::max({0.0, drill.diameter_mm, drill.drill_diameter_mm,
+                                    std::min(width, height)}) * kUnitsPerMm / 2;
+    const double angle = drill.rotation_deg * kPi / 180;
+    const double c = std::abs(std::cos(angle)), s = std::abs(std::sin(angle));
+    const double x = std::max(0.0, width - height) * kUnitsPerMm / 2;
+    const double y = std::max(0.0, height - width) * kUnitsPerMm / 2;
+    const double dx = std::ceil(radius + x*c + y*s);
+    const double dy = std::ceil(radius + x*s + y*c);
+    return Box(bounded_coord(drill.location.x() - dx), bounded_coord(drill.location.y() - dy),
+               bounded_coord(drill.location.x() + dx), bounded_coord(drill.location.y() + dy));
+}
+
+// Definition-space spatial candidates. Step placements live in the hierarchy,
+// not in this grid: their origin alone cannot bound their children.
+template <class T>
+Box entity_bounds(const T& value, const Store& store) {
+    if constexpr (std::is_same_v<T, LineStroke>)
+        return line_bounds(value, store.find<SymbolDefinition>(value.symbol_id));
+    else if constexpr (std::is_same_v<T, Flash>)
+        return flash_bounds(value, store.find<SymbolDefinition>(value.symbol_id));
+    else if constexpr (std::is_same_v<T, ArcStroke>)
+        return arc_bounds(value, store.find<SymbolDefinition>(value.symbol_id));
+    else if constexpr (std::is_same_v<T, Surface>)
+        return value.bbox();
+    else if constexpr (std::is_same_v<T, SymbolDefinition>)
+        return symbol_bounds(value);
+    else if constexpr (std::is_same_v<T, SpatialConstraint>)
+        return value.region.box();
+    else if constexpr (std::is_same_v<T, Drill>)
+        return drill_bounds(value);
+    else if constexpr (std::is_same_v<T, TextGraphic> || std::is_same_v<T, Component> || std::is_same_v<T, Pin>)
+        return Box(value.location, value.location);
+    else
+        return {};
+}
+
+inline Box payload_bbox(const EntityPayload& payload, const Store& store) {
+    return std::visit([&](const auto& value) { return entity_bounds(value, store); }, payload);
 }
 
 } // namespace easydrc::db

@@ -7,6 +7,7 @@ import "../components"
 Item {
     id: root
     required property ProjectSession session
+    signal closeProjectRequested()
 
     ListView {
         id: list
@@ -29,7 +30,13 @@ Item {
             muted: model.muted
             dot: model.dot
             onToggled: root.session.toggleTreeNode(index)
-            onActivated: root.session.activateStep(model.label)
+            onCloseRequested: root.closeProjectRequested()
+            onActivated: {
+                if (model.kind === "step")
+                    root.session.activateStep(model.label);
+                else
+                    root.session.selectTreeObject(model.key);
+            }
         }
 
         ScrollBar.vertical: ScrollBar {

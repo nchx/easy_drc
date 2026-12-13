@@ -2,12 +2,11 @@ import QtQuick
 import EasyDRC 1.0
 
 // 侧栏的“工程 / 图层”标签条。纯受控组件：activeTab 由 Session 驱动，
-// 切换和关闭都以信号抛给外层，便于以后增加第三个面板。
+// 切换以信号抛给外层，便于以后增加第三个面板。
 Item {
     id: root
     property string activeTab: "工程"
     signal tabRequested(string name)
-    signal closeRequested()
 
     implicitHeight: Theme.dockTabHeight
     height: Theme.dockTabHeight
@@ -54,25 +53,6 @@ Item {
                     onClicked: root.tabRequested(modelData)
                 }
             }
-        }
-    }
-
-    Text {
-        anchors.right: parent.right
-        anchors.rightMargin: 14
-        anchors.verticalCenter: parent.verticalCenter
-        text: "×"
-        color: closePointer.containsMouse ? Theme.textPrimary : Theme.textMuted
-        font.family: Theme.fontFamily
-        font.pixelSize: 16
-
-        MouseArea {
-            id: closePointer
-            anchors.fill: parent
-            anchors.margins: -6
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: root.closeRequested()
         }
     }
 

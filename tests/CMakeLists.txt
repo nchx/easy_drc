@@ -26,4 +26,8 @@ endif()
 add_test(NAME db_tests COMMAND db_tests)
 if(TARGET render_tests)
     add_test(NAME render_tests COMMAND render_tests)
+    if(EASYDRC_TEST_QML_IMPORT_PATH)
+        set_tests_properties(render_tests PROPERTIES ENVIRONMENT_MODIFICATION
+            "QML_IMPORT_PATH=path_list_prepend:${EASYDRC_TEST_QML_IMPORT_PATH}")
+    endif()
 endif()

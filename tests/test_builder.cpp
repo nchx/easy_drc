@@ -13,14 +13,12 @@ namespace {
 edb::StepDefinition step_with_profile(const std::string& name) {
     edb::StepDefinition step;
     step.name = name;
-    step.units = "MM";
+    step.units = edb::Units::Millimeters;
     std::vector<edb::Point> hull{
         edb::Point(0, 0), edb::Point(200000, 0),
         edb::Point(200000, 100000), edb::Point(0, 100000)};
     edb::Polygon profile;
     profile.assign_hull(hull.begin(), hull.end());
-    step.profiles.push_back(profile);
-    step.profile_bbox = profile.box();
     step.profile_complete = true;
     return step;
 }
@@ -36,8 +34,8 @@ TEST(Builder, E04_InMemoryDocument) {
 
     edb::LayerDefinition layer;
     layer.name = "top";
-    layer.matrix_context = "BOARD";
-    layer.matrix_type = "SIGNAL";
+    layer.matrix_context = edb::LayerContext::Board;
+    layer.matrix_type = edb::LayerType::Signal;
     layer.row = 1;
     layer.header.definition_id = step_id;
     const auto layer_id = builder.add(edb::EntityPayload{layer});
@@ -49,11 +47,14 @@ TEST(Builder, E04_InMemoryDocument) {
     std::vector<edb::Point> copper_hull{
         edb::Point(130000, 30000), edb::Point(170000, 30000),
         edb::Point(170000, 70000), edb::Point(130000, 70000)};
-    copper.polygon.assign_hull(copper_hull.begin(), copper_hull.end());
+    edb::Polygon copper_polygon;
+    copper_polygon.assign_hull(copper_hull.begin(), copper_hull.end());
+    copper.outline = edb::OutlineBlock::from_polygon(copper_polygon);
     const auto copper_id = builder.add(edb::EntityPayload{copper});
     ASSERT_TRUE(copper_id.valid());
 
-    builder.manifest.units = "MM";
+    builder.manifest.units = edb::Units::Millimeters;
+    builder.manifest.source_units = "MM";
     builder.manifest.product_model_name = "MEM";
 
     edb::PcbDocument doc;

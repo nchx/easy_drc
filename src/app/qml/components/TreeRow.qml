@@ -18,6 +18,7 @@ Item {
     property bool dot: false
     signal toggled()
     signal activated()
+    signal closeRequested()
 
     implicitHeight: Theme.treeRowHeight
     height: Theme.treeRowHeight
@@ -40,7 +41,7 @@ Item {
         onClicked: {
             if (root.expandable)
                 root.toggled();
-            else if (root.nodeKind === "step")
+            else if (root.nodeKind === "step" || root.nodeKind === "item")
                 root.activated();
         }
     }
@@ -141,8 +142,7 @@ Item {
                 anchors.fill: parent
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
-                // 工程关闭属于文件菜单动作，这里只保留截图中的视觉位置。
-                onClicked: {}
+                onClicked: root.closeRequested()
             }
         }
     }

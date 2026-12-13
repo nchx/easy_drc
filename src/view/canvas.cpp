@@ -13,6 +13,9 @@ void Canvas::bind(std::shared_ptr<db::PcbDocument> doc, db::EntityId step, std::
     step_ = step;
     layer_ = std::move(layer);
     changed_.clear();
+    pendingChanges_.clear();
+    source_ = {};
+    pending_ = {};
     rebuild_ = true;
     if (doc_) {
         relay_ = std::shared_ptr<QObject>(new QObject, [](QObject* object) { object->deleteLater(); });
@@ -22,29 +25,79 @@ void Canvas::bind(std::shared_ptr<db::PcbDocument> doc, db::EntityId step, std::
             if (auto relay = weak.lock()) {
                 QMetaObject::invokeMethod(relay.get(), [weak,self,event] {
                     if (!self || weak.expired() || weak.lock() != self->relay_) return;
-                    auto view = self->doc_->read();
+                    if (event.new_revision <= self->notifiedRevision_) return;
                     self->rebuild_ |= event.replaced || self->notifiedRevision_ != event.base_revision;
                     self->notifiedRevision_ = event.new_revision;
-                    for (auto& change : event.objects) self->changed_.insert(change.ref);
-                    self->snapshot_ = std::move(view);
-                    self->refreshFilm();
-                    self->update();
+                    for (const auto& change : event.objects) {
+                        if (db::has_impact(change.impact, db::ChangeImpact::Geometry) ||
+                            db::has_impact(change.impact, db::ChangeImpact::Layers) ||
+                            db::has_impact(change.impact, db::ChangeImpact::Board))
+                            self->changed_.insert(change.ref);
+                        self->rebuild_ |= change.ref.type == db::EntityType::StepDefinition ||
+                                          change.ref.type == db::EntityType::StepInstance ||
+                                          change.ref.type == db::EntityType::LayerDefinition ||
+                                          (change.ref.type == db::EntityType::Surface &&
+                                           db::has_impact(change.impact, db::ChangeImpact::Board));
+                    }
+                    if (self->rebuild_ || !self->changed_.empty()) self->collect();
                 }, Qt::QueuedConnection);
             }
         });
-        snapshot_ = doc_->read();
-    } else snapshot_ = {};
-    notifiedRevision_ = snapshot_.revision();
-    refreshFilm();
+        collect();
+    } else {
+        notifiedRevision_ = 0;
+        refreshFilm(false);
+        update();
+    }
+}
+
+void Canvas::collect() {
+    LayerInput input;
+    if (!doc_ || doc_->state() != db::DocumentAccess::State::Open)
+        return;
+    bool full = rebuild_;
+    try {
+        const auto view = doc_->read();
+        full |= notifiedRevision_ != view.revision();
+        notifiedRevision_ = view.revision();
+        input = readLayer(view, step_, layer_, full ? nullptr : &changed_);
+    } catch (const std::runtime_error&) {
+        if (doc_->state() == db::DocumentAccess::State::Open) throw;
+        return;
+    }
+
+    if (full) {
+        source_ = std::move(input);
+        pending_ = {};
+        pendingChanges_.clear();
+        ++sourceEpoch_;
+    } else {
+        for (auto ref : changed_) {
+            pendingChanges_.insert(ref);
+            source_.objects.erase(ref);
+            pending_.objects.erase(ref);
+        }
+        for (auto id : input.changedSymbols) {
+            source_.symbols.erase(id);
+            pending_.symbols.erase(id);
+            pending_.changedSymbols.insert(id);
+        }
+        for (const auto& [id, symbol] : input.symbols)
+            source_.symbols.insert_or_assign(id, symbol);
+        for (auto& [id, symbol] : input.symbols)
+            pending_.symbols.insert_or_assign(id, std::move(symbol));
+        for (const auto& [ref, value] : input.objects)
+            source_.objects.insert_or_assign(ref, value);
+        for (auto& [ref, value] : input.objects)
+            pending_.objects.insert_or_assign(ref, std::move(value));
+    }
+    changed_.clear();
+    rebuild_ = false;
+    refreshFilm(source_.negative);
     update();
 }
-void Canvas::refreshFilm() {
-    bool negative = false;
-    if (auto ids = snapshot_.by_type(db::EntityType::LayerDefinition))
-        for (auto id : *ids) {
-            auto* layer = snapshot_.find<db::LayerDefinition>(id);
-            if (layer->name == layer_) negative = layer->polarity == db::Polarity::Negative;
-        }
+
+void Canvas::refreshFilm(bool negative) {
     if (negative != negative_) { negative_ = negative; Q_EMIT filmChanged(); }
 }
 void Canvas::camera(QPointF center, double zoom) {
@@ -56,24 +109,46 @@ void Canvas::camera(QPointF center, double zoom) {
     Q_EMIT viewChanged();
     update();
 }
-void Canvas::pan(double dx, double dy) { camera(center_ + QPointF(-dx,dy)/zoom_, zoom_); }
+void Canvas::setMirrored(bool mirrored) {
+    if (mirrored_ == mirrored)
+        return;
+    mirrored_ = mirrored;
+    Q_EMIT viewChanged();
+    update();
+}
+QPointF Canvas::worldAt(QPointF pixel) const {
+    const double x = pixel.x() - width() / 2;
+    return center_ + QPointF(mirrored_ ? -x : x, height() / 2 - pixel.y()) / zoom_;
+}
+QPointF Canvas::screenAt(QPointF point) const {
+    const auto delta = (point - center_) * zoom_;
+    return QPointF(width() / 2 + (mirrored_ ? -delta.x() : delta.x()), height() / 2 - delta.y());
+}
+void Canvas::pan(double dx, double dy) {
+    camera(center_ + QPointF(mirrored_ ? dx : -dx, dy) / zoom_, zoom_);
+}
 void Canvas::zoomAt(double x, double y, double factor) {
     const auto next = std::clamp(zoom_*factor, 0.001, 1000000.0);
-    camera(center_ + QPointF(x-width()/2,height()/2-y)*(1/zoom_-1/next),next);
+    const auto offset = worldAt(QPointF(x, y)) - center_;
+    camera(center_ + offset * (1 - zoom_ / next), next);
 }
 QSGNode* Canvas::updatePaintNode(QSGNode* old, UpdatePaintNodeData*) {
     auto* node = static_cast<RenderNode*>(old);
-    if (!doc_) { delete node; return nullptr; }
-    if (!node || rebuild_ || notifiedRevision_ != snapshot_.revision()) {
+    if (!doc_ || doc_->state() != db::DocumentAccess::State::Open) { delete node; return nullptr; }
+    if (!node || syncedEpoch_ != sourceEpoch_) {
         delete node;
         node = new RenderNode(window());
         node->counter = bytes_;
-        node->cache.reset(snapshot_, step_, layer_);
-    } else node->cache.update(snapshot_, changed_);
-    changed_.clear();
-    rebuild_ = false;
+        node->replaceLayer(source_);
+        syncedEpoch_ = sourceEpoch_;
+    } else if (!pendingChanges_.empty()) {
+        node->updateLayer(std::move(pending_), std::move(pendingChanges_));
+    }
+    pending_ = {};
+    pendingChanges_.clear();
     node->center = center_;
     node->scale = zoom_;
+    node->mirrored = mirrored_;
     node->itemSize = size();
     node->markDirty(QSGNode::DirtyMaterial);
     return node;

@@ -5,7 +5,7 @@
 //   - 槽表 SlotMeta{generation, state, chunk, row}，槽 0 永久保留为空；
 //   - 密集行按块追加，行内记录反向 slot；删除用末行填洞并修正槽映射；
 //   - 空闲链弹出逻辑槽，复用槽时 generation 递增，耗尽则退役；
-//   - 块通过 shared_ptr 在多修订快照之间共享，写者只复制触及的块（COW）。
+//   - 块由当前对象池独占。事务只暂存被修改的行。
 //
 // 删除可撤销：TransactionStore 会 reserve 被撤销历史引用的槽，避免其被
 // 复用；撤销时 restore 以原 ID 原位恢复。
@@ -24,7 +24,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
-#include <unordered_set>
+#include <type_traits>
 #include <vector>
 
 namespace easydrc::db {
@@ -95,7 +95,6 @@ struct PoolConfig {
 class PoolBase {
   public:
     virtual ~PoolBase() = default;
-    virtual std::shared_ptr<PoolBase> clone() const = 0; // 复制表、共享块
     virtual EntityType type() const = 0;
     virtual size_t size() const = 0;      // 活行数
     virtual size_t slot_count() const = 0; // 含槽 0
@@ -112,6 +111,17 @@ class PoolBase {
     virtual bool restore(EntityId id, const EntityPayload& payload) = 0;
     virtual void reserve(EntityId id) = 0;
     virtual void release(EntityId id) = 0;
+    enum class Edit { Insert, Modify, Erase };
+    class Mutation {
+      public:
+        virtual ~Mutation() = default;
+        virtual bool apply() noexcept = 0;
+        virtual void rollback() noexcept = 0;
+    };
+    virtual EntityId next_id() const = 0;
+    virtual void prepare(size_t insertions) = 0;
+    virtual std::unique_ptr<Mutation> stage(Edit op, EntityId id, const EntityPayload* value) = 0;
+    virtual void trim() noexcept = 0;
     virtual void for_each_ref(const std::function<void(EntityPayloadRef)>& fn) const = 0;
 };
 
@@ -144,185 +154,115 @@ class Pool final : public PoolBase {
         return capacity_;
     }
     size_t memory_bytes() const override {
-        size_t bytes = slots_.capacity() * sizeof(SlotMeta) + free_.capacity() * sizeof(uint32_t) +
-                       chunks_.capacity() * sizeof(std::shared_ptr<Chunk>) + reserved_.size() * sizeof(uint32_t);
-        for (const auto& chunk : chunks_)
-            bytes += sizeof(Chunk) + size_t(chunk->capacity) * sizeof(Row);
-        return bytes;
+        return slots_.capacity() * sizeof(SlotMeta) +
+               chunks_.capacity() * sizeof(std::unique_ptr<Row[]>) +
+               chunks_.size() * size_t(capacity_) * sizeof(Row);
     }
 
-    bool contains(EntityId id) const override {
-        return find(id) != nullptr;
-    }
-    const void* payload(EntityId id) const override {
-        return find(id);
+    bool contains(EntityId id) const override { return find(id) != nullptr; }
+    const void* payload(EntityId id) const override { return find(id); }
+
+    EntityId next_id() const override {
+        for (auto slot = free_; slot; slot = slots_[slot].next) {
+            if (slots_[slot].generation != std::numeric_limits<uint32_t>::max())
+                return EntityId{slot, slots_[slot].generation + 1};
+        }
+        if (slots_.size() <= std::numeric_limits<uint32_t>::max())
+            return EntityId{static_cast<uint32_t>(slots_.size()), 1};
+        return {};
     }
 
     EntityId allocate() override {
-        uint32_t slot = 0;
-        while (!free_.empty()) {
-            const uint32_t candidate = free_.back();
-            auto& meta = slots_[candidate];
-            if (meta.state != SlotState::Free || reserved_.count(candidate)) {
-                // 保守清理：保留槽或已分配槽不应留在空闲链。
-                free_.pop_back();
-                continue;
-            }
-            if (meta.generation == std::numeric_limits<uint32_t>::max()) {
-                // 世代耗尽：退役该槽，永不复用。
-                free_.pop_back();
-                meta.state = SlotState::Retired;
-                continue;
-            }
-            meta.generation += 1;
-            meta.state = SlotState::Pending;
-            meta.chunk = 0;
-            meta.row = 0;
-            slot = candidate;
-            break;
-        }
-        if (slot == 0) {
-            slot = static_cast<uint32_t>(slots_.size());
-            SlotMeta meta;
-            meta.generation = 1;
-            meta.state = SlotState::Pending;
-            slots_.push_back(meta);
-        }
-        return EntityId{slot, slots_[slot].generation};
+        const auto id = next_id();
+        if (!id.valid())
+            return {};
+        if (id.slot == slots_.size())
+            slots_.push_back(SlotMeta{});
+        else
+            unlink_free(id.slot);
+        slots_[id.slot].generation = id.generation;
+        slots_[id.slot].state = SlotState::Pending;
+        return id;
     }
 
     bool insert(EntityId id, const EntityPayload& payload) override {
-        if (!id.valid() || id.slot > slots_.size())
-            return false;
-        const T* value = std::get_if<T>(&payload);
-        if (!value || value->header.id != id)
-            return false;
-        if (id.slot == slots_.size()) {
-            // 追加式分配：外部用 next id（slot_count, 1）直接插入。
-            if (id.generation != 1)
-                return false;
-            SlotMeta meta;
-            meta.generation = 1;
-            meta.state = SlotState::Pending;
-            slots_.push_back(meta);
-        }
-        auto& meta = slots_[id.slot];
-        if (meta.generation != id.generation || meta.state != SlotState::Pending)
-            return false;
-        append_row(id.slot, *value);
-        meta.state = SlotState::Alive;
-        ++alive_;
-        return true;
-    }
-
-    bool replace(EntityId id, const EntityPayload& payload) override {
-        if (!id.valid() || id.slot >= slots_.size())
-            return false;
-        const T* value = std::get_if<T>(&payload);
-        if (!value || value->header.id != id)
-            return false;
-        auto& meta = slots_[id.slot];
-        if (meta.generation != id.generation || meta.state != SlotState::Alive)
-            return false;
-        if (meta.chunk >= chunks_.size())
-            return false;
-        Chunk& chunk = writable_chunk(meta.chunk);
-        if (meta.row >= chunk.used)
-            return false;
-        chunk.rows[meta.row].value = *value;
-        return true;
-    }
-
-    bool erase(EntityId id) override {
-        if (!id.valid() || id.slot >= slots_.size())
-            return false;
-        auto& meta = slots_[id.slot];
-        if (meta.generation != id.generation || meta.state != SlotState::Alive)
-            return false;
-        remove_row(meta);
-        meta.state = SlotState::Free;
-        meta.chunk = 0;
-        meta.row = 0;
-        --alive_;
-        if (!reserved_.count(id.slot))
-            free_.push_back(id.slot);
-        return true;
+        prepare(1);
+        const auto* value = std::get_if<T>(&payload);
+        return value && value->header.id == id && RowEdit(*this, Edit::Insert, id, value).apply();
     }
 
     bool restore(EntityId id, const EntityPayload& payload) override {
-        if (!id.valid() || id.slot >= slots_.size())
+        if (!id.valid() || id.slot >= slots_.size() || slots_[id.slot].generation != id.generation)
             return false;
-        const T* value = std::get_if<T>(&payload);
-        if (!value || value->header.id != id)
+        return insert(id, payload);
+    }
+
+    bool replace(EntityId id, const EntityPayload& payload) override {
+        const auto* value = std::get_if<T>(&payload);
+        return value && value->header.id == id && RowEdit(*this, Edit::Modify, id, value).apply();
+    }
+
+    bool erase(EntityId id) override {
+        if (!RowEdit(*this, Edit::Erase, id, nullptr).apply())
             return false;
-        auto& meta = slots_[id.slot];
-        if (meta.generation != id.generation || meta.state == SlotState::Alive)
-            return false;
-        if (meta.state == SlotState::Retired)
-            return false;
-        // 从空闲链移除（若仍在）。
-        auto it = std::find(free_.begin(), free_.end(), id.slot);
-        if (it != free_.end())
-            free_.erase(it);
-        meta.state = SlotState::Pending;
-        append_row(id.slot, *value);
-        meta.state = SlotState::Alive;
-        ++alive_;
+        trim();
         return true;
     }
 
     void reserve(EntityId id) override {
         if (!id.valid() || id.slot >= slots_.size())
             return;
-        reserved_.insert(id.slot);
-        auto it = std::find(free_.begin(), free_.end(), id.slot);
-        if (it != free_.end())
-            free_.erase(it);
+        auto& meta = slots_[id.slot];
+        if (meta.generation != id.generation || meta.reserved)
+            return;
+        if (meta.state == SlotState::Free)
+            unlink_free(id.slot);
+        meta.reserved = true;
     }
 
     void release(EntityId id) override {
         if (!id.valid() || id.slot >= slots_.size())
             return;
-        reserved_.erase(id.slot);
-        const auto& meta = slots_[id.slot];
-        if (meta.state == SlotState::Free && !reserved_.count(id.slot))
-            free_.push_back(id.slot);
+        auto& meta = slots_[id.slot];
+        if (meta.generation != id.generation || !meta.reserved)
+            return;
+        meta.reserved = false;
+        if (meta.state == SlotState::Free)
+            link_free(id.slot, 0, free_);
+    }
+
+    void prepare(size_t insertions) override {
+        if (slots_.capacity() < slots_.size() + insertions)
+            slots_.reserve(std::max(slots_.size() + insertions, slots_.capacity() * 2));
+        const auto count = (alive_ + insertions + capacity_ - 1) / capacity_;
+        while (chunks_.size() < count)
+            chunks_.push_back(std::make_unique<Row[]>(capacity_));
+    }
+
+    std::unique_ptr<Mutation> stage(Edit op, EntityId id, const EntityPayload* payload) override {
+        const T* value = payload ? std::get_if<T>(payload) : nullptr;
+        if (op != Edit::Erase && (!value || value->header.id != id))
+            return {};
+        return std::make_unique<RowEdit>(*this, op, id, value);
+    }
+
+    void trim() noexcept override {
+        const auto needed = (alive_ + capacity_ - 1) / capacity_;
+        while (chunks_.size() > std::max<size_t>(needed, 1))
+            chunks_.pop_back();
     }
 
     void for_each_ref(const std::function<void(EntityPayloadRef)>& fn) const override {
-        for (uint32_t c = 0; c < chunks_.size(); ++c) {
-            const auto& chunk = chunks_[c];
-            for (uint32_t row = 0; row < chunk->used; ++row) {
-                const auto& value = chunk->rows[row].value;
-                fn(EntityPayloadRef{std::cref(value)});
-            }
-        }
-    }
-
-    std::shared_ptr<PoolBase> clone() const override {
-        auto copy = std::make_shared<Pool<T>>(*this);
-        copy->slots_ = slots_;   // 槽表值拷贝（写者独占）
-        copy->free_ = free_;
-        copy->reserved_ = reserved_;
-        // chunks_ 共享：写者首次触及某块时才复制。
-        return copy;
+        for (size_t i = 0; i < alive_; ++i)
+            fn(EntityPayloadRef{std::cref(get(row(i).value))});
     }
 
     const T* find(EntityId id) const {
-        if (!id.valid() || id.slot >= slots_.size())
-            return nullptr;
-        const auto& meta = slots_[id.slot];
-        if (meta.state != SlotState::Alive || meta.generation != id.generation)
-            return nullptr;
-        if (meta.chunk >= chunks_.size())
-            return nullptr;
-        const auto& chunk = chunks_[meta.chunk];
-        if (meta.row >= chunk->used)
-            return nullptr;
-        return &chunk->rows[meta.row].value;
+        return id.valid() && id.slot < slots_.size() &&
+                   slots_[id.slot].state == SlotState::Alive && slots_[id.slot].generation == id.generation
+               ? &get(row(slots_[id.slot].row).value) : nullptr;
     }
 
-    // 测试/度量辅助
     uint32_t generation_of(uint32_t slot) const {
         return slot < slots_.size() ? slots_[slot].generation : 0;
     }
@@ -330,7 +270,7 @@ class Pool final : public PoolBase {
         return slot < slots_.size() && slots_[slot].state == SlotState::Alive;
     }
     bool slot_reserved(uint32_t slot) const {
-        return reserved_.count(slot) != 0;
+        return slot < slots_.size() && slots_[slot].reserved;
     }
     // 仅用于生命周期边界测试：注入接近世代上限的槽。
     void set_generation_for_test(uint32_t slot, uint32_t generation) {
@@ -338,97 +278,170 @@ class Pool final : public PoolBase {
             slots_[slot].generation = generation;
     }
     size_t free_slot_count() const {
-        return free_.size();
+        return free_count_;
     }
 
   private:
-    enum class SlotState : uint8_t {
-        Free,
-        Pending,
-        Alive,
-        Retired
-    };
+    enum class SlotState : uint8_t { Free, Pending, Alive };
     struct SlotMeta {
         uint32_t generation = 0;
         SlotState state = SlotState::Free;
-        uint32_t chunk = 0;
-        uint32_t row = 0;
+        bool reserved = false;
+        uint32_t prev = 0, next = 0;
+        size_t row = 0;
     };
+
+    // KLayout values with potentially allocating move operations use indirection.
+    static constexpr bool inline_value = std::is_nothrow_move_constructible_v<T> &&
+                                         std::is_nothrow_move_assignable_v<T>;
+    using Value = std::conditional_t<inline_value, std::optional<T>, std::unique_ptr<T>>;
     struct Row {
-        T value;
+        Value value;
         uint32_t slot = 0;
     };
-    struct Chunk {
-        std::unique_ptr<Row[]> rows;
-        uint32_t capacity = 0;
-        uint32_t used = 0;
-    };
 
-    Chunk& writable_chunk(uint32_t index) {
-        auto& ptr = chunks_[index];
-        if (ptr.use_count() > 1) {
-            auto copy = std::make_shared<Chunk>();
-            copy->capacity = ptr->capacity;
-            copy->used = ptr->used;
-            copy->rows = std::make_unique<Row[]>(copy->capacity);
-            for (uint32_t i = 0; i < ptr->used; ++i)
-                copy->rows[i] = ptr->rows[i];
-            ptr = std::move(copy);
-        }
-        return *ptr;
+    static Value copy(const T& value) {
+        if constexpr (inline_value)
+            return Value{value};
+        else
+            return std::make_unique<T>(value);
+    }
+    static const T& get(const Value& value) { return *value; }
+    Row& row(size_t index) { return chunks_[index / capacity_][index % capacity_]; }
+    const Row& row(size_t index) const { return chunks_[index / capacity_][index % capacity_]; }
+
+    void link_free(uint32_t slot, uint32_t prev, uint32_t next) noexcept {
+        slots_[slot].prev = prev;
+        slots_[slot].next = next;
+        if (prev)
+            slots_[prev].next = slot;
+        else
+            free_ = slot;
+        if (next)
+            slots_[next].prev = slot;
+        ++free_count_;
     }
 
-    void append_row(uint32_t slot, const T& value) {
-        if (chunks_.empty() || chunks_.back()->used == chunks_.back()->capacity) {
-            auto chunk = std::make_shared<Chunk>();
-            chunk->capacity = capacity_;
-            chunk->used = 0;
-            chunk->rows = std::make_unique<Row[]>(chunk->capacity);
-            chunks_.push_back(std::move(chunk));
-        }
-        const uint32_t c = static_cast<uint32_t>(chunks_.size() - 1);
-        Chunk& chunk = writable_chunk(c);
-        const uint32_t row = chunk.used++;
-        chunk.rows[row].value = value;
-        chunk.rows[row].slot = slot;
-        slots_[slot].chunk = c;
-        slots_[slot].row = row;
+    void unlink_free(uint32_t slot) noexcept {
+        auto& meta = slots_[slot];
+        if (meta.prev)
+            slots_[meta.prev].next = meta.next;
+        else
+            free_ = meta.next;
+        if (meta.next)
+            slots_[meta.next].prev = meta.prev;
+        meta.prev = meta.next = 0;
+        --free_count_;
     }
 
-    void remove_row(const SlotMeta& meta) {
-        if (meta.chunk >= chunks_.size())
-            return;
-        const uint32_t last_chunk_index = static_cast<uint32_t>(chunks_.size() - 1);
-        Chunk& target = writable_chunk(meta.chunk);
-        const uint32_t last_row = chunks_[last_chunk_index]->used - 1;
-        if (meta.chunk == last_chunk_index) {
-            // 同块内用末行填洞；被删行正好是末行时直接缩短。
-            if (meta.row != last_row) {
-                target.rows[meta.row] = target.rows[last_row];
-                slots_[target.rows[meta.row].slot].row = meta.row;
+    class RowEdit final : public Mutation {
+      public:
+        RowEdit(Pool& pool, Edit edit, EntityId id, const T* value)
+            : pool_(pool), edit_(edit), id_(id), value_(value ? copy(*value) : Value{}) {}
+
+        bool apply() noexcept override {
+            if (!id_.valid() || id_.slot > pool_.slots_.size())
+                return false;
+            if (edit_ == Edit::Insert)
+                return insert();
+            if (!pool_.contains(id_))
+                return false;
+
+            auto& meta = pool_.slots_[id_.slot];
+            old_ = meta;
+            auto& current = pool_.row(meta.row);
+            if (edit_ == Edit::Modify) {
+                swap_value(current.value);
+                return true;
             }
-            target.used = last_row;
-        } else {
-            // 末行搬入空洞；目标块行数不变，末块行数减一。
-            Chunk& last_chunk = writable_chunk(last_chunk_index);
-            const Row moved = last_chunk.rows[last_row];
-            target.rows[meta.row] = moved;
-            slots_[moved.slot].chunk = meta.chunk;
-            slots_[moved.slot].row = meta.row;
-            last_chunk.used = last_row;
+            value_ = std::move(current.value);
+            const auto last = --pool_.alive_;
+            if (meta.row != last) {
+                current = std::move(pool_.row(last));
+                pool_.slots_[current.slot].row = meta.row;
+            }
+            pool_.row(last) = {};
+            meta.state = SlotState::Free;
+            if (!meta.reserved)
+                pool_.link_free(id_.slot, 0, pool_.free_);
+            return true;
         }
-        if (!chunks_.empty() && chunks_.back()->used == 0 && chunks_.size() > 1) {
-            // 末尾空块回收；若快照仍持有该块，其自身引用继续存活。
-            chunks_.pop_back();
+
+        void rollback() noexcept override {
+            auto& meta = pool_.slots_[id_.slot];
+            if (edit_ == Edit::Modify) {
+                swap_value(pool_.row(meta.row).value);
+                return;
+            }
+            if (edit_ == Edit::Insert) {
+                pool_.row(--pool_.alive_) = {};
+                if (appended_) {
+                    pool_.slots_.pop_back();
+                } else {
+                    meta = old_;
+                    if (old_.state == SlotState::Free && !old_.reserved)
+                        pool_.link_free(id_.slot, old_.prev, old_.next);
+                }
+                return;
+            }
+            if (!meta.reserved)
+                pool_.unlink_free(id_.slot);
+            auto& last = pool_.row(pool_.alive_++);
+            auto& current = pool_.row(old_.row);
+            if (&last != &current) {
+                last = std::move(current);
+                pool_.slots_[last.slot].row = pool_.alive_ - 1;
+            }
+            current = Row{std::move(value_), id_.slot};
+            meta = old_;
         }
-    }
+
+      private:
+        void swap_value(Value& current) noexcept {
+            auto old = std::move(current);
+            current = std::move(value_);
+            value_ = std::move(old);
+        }
+
+        bool insert() noexcept {
+            appended_ = id_.slot == pool_.slots_.size();
+            if (appended_) {
+                if (id_.generation != 1)
+                    return false;
+                pool_.slots_.push_back(SlotMeta{});
+            }
+            auto& meta = pool_.slots_[id_.slot];
+            old_ = meta;
+            if (!appended_) {
+                const bool reuse = meta.state == SlotState::Free && !meta.reserved &&
+                    meta.generation != std::numeric_limits<uint32_t>::max() &&
+                    meta.generation + 1 == id_.generation;
+                if (meta.state == SlotState::Alive || (!reuse && meta.generation != id_.generation))
+                    return false;
+                if (meta.state == SlotState::Free && !meta.reserved)
+                    pool_.unlink_free(id_.slot);
+            }
+            meta.generation = id_.generation;
+            meta.state = SlotState::Alive;
+            meta.row = pool_.alive_++;
+            pool_.row(meta.row) = Row{std::move(value_), id_.slot};
+            return true;
+        }
+
+        Pool& pool_;
+        Edit edit_;
+        EntityId id_;
+        Value value_;
+        SlotMeta old_;
+        bool appended_ = false;
+    };
 
     PoolConfig config_;
     uint32_t capacity_ = 1;
     std::vector<SlotMeta> slots_;
-    std::vector<std::shared_ptr<Chunk>> chunks_;
-    std::vector<uint32_t> free_;
-    std::unordered_set<uint32_t> reserved_;
+    std::vector<std::unique_ptr<Row[]>> chunks_;
+    uint32_t free_ = 0;
+    size_t free_count_ = 0;
     size_t alive_ = 0;
 };
 

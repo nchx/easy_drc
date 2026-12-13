@@ -15,7 +15,9 @@
 #include <dbPolygon.h>
 #include <dbVector.h>
 
+#include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace easydrc::db {
 
@@ -24,24 +26,47 @@ using Box = ::db::Box;
 using Edge = ::db::Edge;
 using Vector = ::db::Vector;
 using Polygon = ::db::Polygon;
+inline constexpr double kPi = 3.14159265358979323846;
 
-// ODB++ 圆弧的精确参数；KLayout db 没有精确弧类型，Surface 离散为 Polygon。
+inline Coord rounded_coord(double value) {
+    if (std::isnan(value)) return 0;
+    return static_cast<Coord>(std::clamp(std::round(value), double(kCoordMin), double(kCoordMax)));
+}
+
+// Coincident endpoints express a full turn in ODB++.
 struct Arc {
     Point start;
     Point end;
     Point center;
     bool clockwise = false;
 
-    Area radius2() const {
-        const Area dx = static_cast<Area>(center.x()) - start.x();
-        const Area dy = static_cast<Area>(center.y()) - start.y();
-        return dx * dx + dy * dy;
+    double radius() const {
+        return std::hypot(double(start.x()) - center.x(), double(start.y()) - center.y());
+    }
+    std::pair<double, double> angles() const {
+        const double first = std::atan2(double(start.y()) - center.y(), double(start.x()) - center.x());
+        double sweep = std::atan2(double(end.y()) - center.y(), double(end.x()) - center.x()) - first;
+        if (clockwise && sweep >= 0) sweep -= 2 * kPi;
+        if (!clockwise && sweep <= 0) sweep += 2 * kPi;
+        return {first, sweep};
     }
 
     Box bbox() const {
         Box box(start, end);
-        const auto radius = static_cast<Coord>(std::sqrt(static_cast<double>(radius2())) + 1.0);
-        return box.enlarged(Vector(radius, radius));
+        const auto [first, sweep] = angles();
+        const auto r = radius();
+        for (int i = 0; i < 4; ++i) {
+            const double a = i * kPi / 2;
+            const double delta = std::fmod(2 * kPi + (clockwise ? first - a : a - first), 2 * kPi);
+            if (delta > std::abs(sweep))
+                continue;
+            constexpr int xs[] = {1, 0, -1, 0};
+            constexpr int ys[] = {0, 1, 0, -1};
+            const double x = center.x() + r * xs[i], y = center.y() + r * ys[i];
+            box += Box(rounded_coord(std::floor(x)), rounded_coord(std::floor(y)),
+                       rounded_coord(std::ceil(x)), rounded_coord(std::ceil(y)));
+        }
+        return box;
     }
 };
 

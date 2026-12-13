@@ -1,9 +1,7 @@
 // ============================================================================
 // easydrc/db/document.hpp — PCB 文档内核（技术方案 §4）
 //
-// 文档拥有修订状态、历史、来源账本、会话身份和事件订阅。读入口返回
-// ReadView：固定文档、修订与依赖资源版本，可安全跨线程传递；写入口
-// 串行化提交，成功后一次交换根并派发 ChangeSet 事件。
+// ReadView 持有共享读令牌，写入在独占锁下原地执行。
 // ============================================================================
 #ifndef EASYDRC_DB_DOCUMENT_HPP
 #define EASYDRC_DB_DOCUMENT_HPP
@@ -24,7 +22,7 @@
 
 namespace easydrc::db {
 
-// 只读快照视图。持有读取令牌与会话状态，文档关闭后仍可完成存量查询。
+// 借用视图。指针与索引结果仅在该读作用域内有效。
 class ReadView {
   public:
     ReadView() = default;
@@ -32,14 +30,16 @@ class ReadView {
         : token_(std::move(token)), state_(std::move(state)) {
     }
 
+    ReadView(ReadView&&) noexcept = default;
+    ReadView& operator=(ReadView&&) noexcept = default;
+    ReadView(const ReadView&) = delete;
+    ReadView& operator=(const ReadView&) = delete;
+
     bool valid() const {
         return state_ != nullptr;
     }
     RevisionId revision() const {
         return state_ ? state_->revision : 0;
-    }
-    const std::shared_ptr<const DocumentState>& state() const {
-        return state_;
     }
     const Store& store() const {
         static const Store empty;
@@ -85,6 +85,16 @@ class ReadView {
     const std::vector<EntityRef>* by_layer(const std::string& layer) const {
         return state_ ? state_->indexes->layers.find(layer) : nullptr;
     }
+    const std::vector<EntityRef>* by_layer(EntityId step, const std::string& layer) const {
+        return state_ ? state_->indexes->step_layers.find({step, layer}) : nullptr;
+    }
+    const std::vector<EntityRef>* by_layer(EntityId step, LayerId layer) const {
+        return state_ ? state_->indexes->step_layer_ids.find({step, layer}) : nullptr;
+    }
+    LayerId layer_id(const std::string& name) const {
+        const auto* ids = state_ ? state_->indexes->layer_names.find(name) : nullptr;
+        return ids && ids->size() == 1 ? ids->front() : LayerId{};
+    }
     const std::vector<EntityRef>* by_net(const std::string& net) const {
         return state_ ? state_->indexes->nets.find(net) : nullptr;
     }
@@ -106,6 +116,20 @@ class ReadView {
     const std::vector<EntityId>* instances_of(const EntityId& step) const {
         return state_ ? state_->indexes->instances_of(step) : nullptr;
     }
+    const std::vector<EntityId>* profiles_of(EntityId step) const {
+        return state_ ? state_->indexes->step_profiles.find(step) : nullptr;
+    }
+    const std::vector<EntityId>* drills_of(EntityId step) const {
+        return state_ ? state_->indexes->step_drills.find(step) : nullptr;
+    }
+    Box profile_bounds(EntityId step) const {
+        Box bounds;
+        if (const auto* ids = profiles_of(step))
+            for (auto id : *ids)
+                if (const auto* surface = find<Surface>(id); surface && surface->header.polarity == Polarity::Positive)
+                    bounds += surface->bbox();
+        return bounds;
+    }
     bool net_conflict(const EntityRef& object) const {
         if (!state_)
             return false;
@@ -115,7 +139,7 @@ class ReadView {
     }
 
   private:
-    DocumentAccess::ReadToken token_; // 保持访问生命周期（可能为空：overlay 候选）
+    DocumentAccess::ReadToken token_;
     std::shared_ptr<const DocumentState> state_;
 };
 
@@ -126,20 +150,9 @@ class PcbDocument : public std::enable_shared_from_this<PcbDocument> {
     PcbDocument(const PcbDocument&) = delete;
     PcbDocument& operator=(const PcbDocument&) = delete;
 
-    using ReadToken = DocumentAccess::ReadToken;
-    using WriteToken = DocumentAccess::WriteToken;
-
     ReadView read() const {
         auto token = access_->read();
-        std::shared_ptr<const DocumentState> state;
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            state = txn_.state();
-        }
-        return ReadView(std::move(token), std::move(state));
-    }
-    WriteToken write() {
-        return access_->write();
+        return ReadView(std::move(token), txn_->state());
     }
 
     const std::string& session_id() const {
@@ -152,18 +165,12 @@ class PcbDocument : public std::enable_shared_from_this<PcbDocument> {
         return access_->state();
     }
     void close() {
-        access_->close([this] {
-            {
-                std::lock_guard<std::mutex> lock(state_mutex_);
-                txn_ = TransactionStore{};
-            }
-            std::lock_guard<std::mutex> lock(events_mutex_);
-            subscribers_.clear();
-            pending_.clear();
-        });
+        access_->close([txn = txn_] { txn->install(nullptr); });
+        std::lock_guard<std::mutex> lock(events_mutex_);
+        subscribers_.clear();
+        pending_.clear();
     }
 
-    // ── 提交入口 ───────────────────────────────────────────────────────
     using Subscription = uint64_t;
     Subscription subscribe(std::function<void(const DocumentChanged&)> callback) {
         std::lock_guard<std::mutex> lock(events_mutex_);
@@ -178,131 +185,43 @@ class PcbDocument : public std::enable_shared_from_this<PcbDocument> {
 
     CommitResult commit(RevisionId expected, const OperationKey& key, const std::string& actor,
                         std::vector<ChangeEntry> entries,
-                        std::shared_ptr<const SourceRecordStore> sources = {}) {
-        std::list<PendingEvent> events;
-        CommitResult result;
-        {
-            auto token = write();
-            std::lock_guard<std::mutex> state_lock(state_mutex_);
-            result = txn_.commit(expected, key, actor, std::move(entries), {}, nullptr, std::move(sources));
-            if (result.ok && txn_.last_change().new_revision != txn_.last_change().base_revision)
-                events.push_back(PendingEvent{make_event(txn_.last_change()), {}});
-            std::lock_guard<std::mutex> lock(events_mutex_);
-            pending_.splice(pending_.end(), events);
-        }
-        // write token 析构后由 access_->released 派发事件。
-        return result;
-    }
-
-    CommitResult undo(const OperationKey& key, const std::string& actor) {
-        std::list<PendingEvent> events;
-        CommitResult result;
-        {
-            auto token = write();
-            std::lock_guard<std::mutex> state_lock(state_mutex_);
-            result = txn_.undo(key, actor);
-            if (result.ok)
-                events.push_back(PendingEvent{make_event(txn_.last_change()), {}});
-            std::lock_guard<std::mutex> lock(events_mutex_);
-            pending_.splice(pending_.end(), events);
-        }
-        return result;
-    }
+                        std::shared_ptr<const SourceRecordStore> sources = {});
+    CommitResult undo(const OperationKey& key, const std::string& actor);
+    CommitResult redo(const OperationKey& key, const std::string& actor);
     CommitResult undo(const std::string& actor = "user") {
         return undo(make_key(actor, "undo"), actor);
-    }
-    CommitResult redo(const OperationKey& key, const std::string& actor) {
-        std::list<PendingEvent> events;
-        CommitResult result;
-        {
-            auto token = write();
-            std::lock_guard<std::mutex> state_lock(state_mutex_);
-            result = txn_.redo(key, actor);
-            if (result.ok)
-                events.push_back(PendingEvent{make_event(txn_.last_change()), {}});
-            std::lock_guard<std::mutex> lock(events_mutex_);
-            pending_.splice(pending_.end(), events);
-        }
-        return result;
     }
     CommitResult redo(const std::string& actor = "user") {
         return redo(make_key(actor, "redo"), actor);
     }
 
-    RevisionId current_revision() const {
-        return current_state()->revision;
-    }
-    uint64_t content_fingerprint() const {
-        return current_state()->fingerprint;
-    }
-    size_t history_entries() const {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        return txn_.history_entries();
-    }
-    size_t history_size() const {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        return txn_.history_size();
-    }
-    EntityId current_root_step() const {
-        const auto state = current_state();
-        return state->manifest.root_step.valid() ? state->manifest.root_step : state->indexes->root_step;
-    }
+    RevisionId current_revision() const { return read().revision(); }
+    uint64_t content_fingerprint() const { return read().content_fingerprint(); }
+    size_t history_entries() const { auto guard = read(); return txn_->history_entries(); }
+    size_t history_size() const { auto guard = read(); return txn_->history_size(); }
+    size_t history_bytes() const { auto guard = read(); return txn_->history_bytes(); }
+    EntityId current_root_step() const { return read().root_step(); }
 
     void establish_baseline() {
-        auto token = write();
-        std::lock_guard<std::mutex> state_lock(state_mutex_);
-        txn_.establish_baseline();
-        saved_fingerprint_ = txn_.content_fingerprint();
+        const auto token = access_->write();
+        txn_->establish_baseline();
+        saved_fingerprint_ = txn_->content_fingerprint();
     }
     void mark_saved(uint64_t fingerprint) {
-        auto token = write();
-        std::lock_guard<std::mutex> state_lock(state_mutex_);
+        const auto token = access_->write();
         saved_fingerprint_ = fingerprint;
     }
     bool dirty() const {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        return saved_fingerprint_ != txn_.content_fingerprint();
+        const auto guard = read();
+        return saved_fingerprint_ != guard.content_fingerprint();
     }
 
     // ── 便捷编辑（追加/修改/删除单实体）────────────────────────────────
     template <class T>
     CommitResult insert(T payload, const std::string& actor = "user") {
-        EntityId id;
-        RevisionId revision = 0;
-        {
-            auto view = read();
-            id = EntityId{static_cast<uint32_t>(view.store().slot_count(entity_type_of<T>::value)), 1};
-            revision = view.revision();
-        }
-        payload.header.id = id;
-        payload.header.type = entity_type_of<T>::value;
-        ChangeEntry entry;
-        entry.op = ChangeEntry::Op::Insert;
-        entry.id = id;
-        entry.type = entity_type_of<T>::value;
-        entry.after = EntityPayload{std::move(payload)};
-        return commit(revision, make_key(actor, "insert"), actor, {std::move(entry)});
+        return insert_payload(EntityPayload{std::move(payload)}, actor);
     }
-
-    CommitResult insert_payload(EntityPayload payload, const std::string& actor = "user") {
-        EntityId id;
-        RevisionId revision = 0;
-        const auto type = payload_type(payload);
-        {
-            auto view = read();
-            id = EntityId{static_cast<uint32_t>(view.store().slot_count(type)), 1};
-            revision = view.revision();
-        }
-        mutable_header(payload).id = id;
-        if (mutable_header(payload).type == EntityType::Unknown)
-            mutable_header(payload).type = type;
-        ChangeEntry entry;
-        entry.op = ChangeEntry::Op::Insert;
-        entry.id = id;
-        entry.type = type;
-        entry.after = std::move(payload);
-        return commit(revision, make_key(actor, "insert"), actor, {std::move(entry)});
-    }
+    CommitResult insert_payload(EntityPayload payload, const std::string& actor = "user");
 
     template <class T>
     CommitResult modify(T payload, const std::string& actor = "user") {
@@ -332,70 +251,10 @@ class PcbDocument : public std::enable_shared_from_this<PcbDocument> {
         return commit(revision, make_key(actor, "remove"), actor, {std::move(entry)});
     }
 
-    // 校验/预览：返回候选修订的只读视图（不推进修订、不写历史）。
-    ReadView overlay(const std::vector<ChangeEntry>& entries) const {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        return ReadView({}, txn_.overlay(entries));
-    }
-
-    // 导入/构建完成后的原子发布。
     CommitResult adopt(std::shared_ptr<Store> store, std::shared_ptr<const SourceRecordStore> sources,
-                       ProjectManifest manifest) {
-        std::list<PendingEvent> events;
-        CommitResult result;
-        {
-            auto token = write();
-            std::lock_guard<std::mutex> state_lock(state_mutex_);
-            result = txn_.install(std::move(store), std::move(sources), 1);
-            if (result.ok) {
-                auto state = std::make_shared<DocumentState>(*txn_.state());
-                if (!manifest.root_step.valid())
-                    manifest.root_step = state->indexes->root_step;
-                manifest.root_revision = state->revision;
-                state->manifest = manifest;
-                txn_.set_state(state);
-                saved_fingerprint_ = state->fingerprint = 0;
-                DocumentChanged change;
-                change.document_id = project_id_;
-                change.session_id = session_id_;
-                change.new_revision = state->revision;
-                change.impact = ChangeImpact::All;
-                change.replaced = true;
-                events.push_back({std::move(change), {}});
-                std::lock_guard<std::mutex> lock_events(events_mutex_);
-                pending_.splice(pending_.end(), events);
-            }
-        }
-        return result;
-    }
-
-    void set_manifest(ProjectManifest manifest) {
-        auto token = write();
-        std::lock_guard<std::mutex> state_lock(state_mutex_);
-        auto state = std::make_shared<DocumentState>(*txn_.state());
-        state->manifest = std::move(manifest);
-        txn_.set_state(std::move(state));
-    }
-
-    // 仅调整来源账本的 origin（归档导入后覆盖暂存目录路径）。
-    void set_source_origin(const std::string& origin) {
-        auto token = write();
-        std::lock_guard<std::mutex> state_lock(state_mutex_);
-        auto state = std::make_shared<DocumentState>(*txn_.state());
-        auto sources = std::make_shared<SourceRecordStore>(*state->sources);
-        sources->set_origin(origin);
-        state->sources = std::move(sources);
-        txn_.set_state(std::move(state));
-    }
-
-    std::shared_ptr<const DocumentState> current_state() const {
-        auto token = access_->read();
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        return txn_.state();
-    }
-    std::shared_ptr<const DocumentState> current_state_unsafe() const {
-        return txn_.state();
-    }
+                       ProjectManifest manifest);
+    void set_manifest(ProjectManifest manifest);
+    void set_source_origin(const std::string& origin);
 
     const std::string& project_id() const {
         return project_id_;
@@ -405,10 +264,7 @@ class PcbDocument : public std::enable_shared_from_this<PcbDocument> {
     }
 
   private:
-    struct PendingEvent {
-        DocumentChanged change;
-        std::map<Subscription, std::function<void(const DocumentChanged&)>> callbacks;
-    };
+    CommitResult transact(const std::function<CommitResult(const TransactionStore::Publish&)>& action);
     static OperationKey make_key(const std::string& actor, const std::string& operation) {
         static std::atomic<uint64_t> counter{0};
         OperationKey key;
@@ -424,14 +280,14 @@ class PcbDocument : public std::enable_shared_from_this<PcbDocument> {
     DocSessionId session_ = DocSessionId::generate();
     std::string session_id_ = session_.to_string();
     std::string project_id_ = session_id_;
-    mutable TransactionStore txn_;
+    std::shared_ptr<TransactionStore> txn_;
     uint64_t saved_fingerprint_ = 0;
 
-    mutable std::mutex state_mutex_;
     mutable std::mutex events_mutex_;
     Subscription subscription_ = 0;
     std::map<Subscription, std::function<void(const DocumentChanged&)>> subscribers_;
-    std::list<PendingEvent> pending_;
+    std::list<DocumentChanged> pending_;
+    bool dispatching_ = false;
 };
 
 // 工作区：多文档会话注册表（技术方案 §4）。

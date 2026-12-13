@@ -4,7 +4,7 @@ set_target_properties(pcb_render PROPERTIES AUTOMOC ON)
 target_include_directories(pcb_render PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(pcb_render PUBLIC easydrc_db Qt6::Quick PRIVATE Qt6::GuiPrivate)
 target_compile_definitions(pcb_render PUBLIC QT_NO_KEYWORDS)
-qt_add_resources(pcb_render pcb_qml PREFIX "/pcb" FILES Canvas.qml)
+qt_add_resources(pcb_render pcb_qml PREFIX "/pcb" FILES Canvas.qml FilmLayer.qml)
 qt_add_shaders(pcb_render pcb_shaders PREFIX "/pcb" GLSL "300es,330"
     FILES shaders/primitive.vert shaders/primitive.frag shaders/film.frag)
 if(EASYDRC_BUILD_TESTS)

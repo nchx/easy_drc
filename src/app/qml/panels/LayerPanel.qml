@@ -3,7 +3,7 @@ import QtQuick.Controls
 import EasyDRC 1.0
 import "../components"
 
-// “图层”标签页：面包屑、全选/全不选/反选、图层清单。
+// “图层”标签页：批量显隐和单层开关。
 Item {
     id: root
     required property ProjectSession session
@@ -52,17 +52,17 @@ Item {
             spacing: 0
 
             TextButton {
-                width: 56
+                width: 72
                 height: 32
-                text: "全选"
+                text: "全部显示"
                 fontPixelSize: Theme.fontSmall + 1
                 textColor: Theme.textSecondary
                 onClicked: root.session.showAllLayers()
             }
             TextButton {
-                width: 56
+                width: 72
                 height: 32
-                text: "全不选"
+                text: "全部隐藏"
                 fontPixelSize: Theme.fontSmall + 1
                 textColor: Theme.textSecondary
                 onClicked: root.session.hideAllLayers()

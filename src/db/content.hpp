@@ -61,7 +61,15 @@ struct Content {
     }
     void put(const FeatureHeader& v) {
         put(static_cast<const EntityHeader&>(v));
-        fields(v.layer, v.polarity, v.net);
+        fields(v.layer_id, v.layer, v.draw_order, v.polarity, v.net, v.attributes);
+    }
+    void put(const FeatureAttribute& v) {
+        fields(v.name, uint8_t(v.value.index()));
+        std::visit([&](const auto& value) { put(value); }, v.value);
+    }
+    void put(const FeatureAttributes& v) {
+        put(bool(v));
+        if (v) put(*v);
     }
     void put(const Point& v) {
         fields(v.x(), v.y());
@@ -74,6 +82,16 @@ struct Content {
     }
     void put(const Arc& v) {
         fields(v.start, v.end, v.center, v.clockwise);
+    }
+    void put(const CurveSegment& v) {
+        put(uint8_t(v.index()));
+        std::visit([&](const auto& segment) { put(segment); }, v);
+    }
+    void put(const SurfaceIsland& v) { fields(v.outer, v.holes); }
+    void put(const Outline& v) {
+        put(bool(v));
+        if (v)
+            put(v->islands());
     }
     void put(const Polygon& v) {
         put(uint64_t(v.hull().size()));
@@ -93,19 +111,19 @@ struct Content {
         fields(v.header, v.seg, v.width_mm, v.symbol_id);
     }
     void put(const ArcStroke& v) {
-        fields(v.header, v.arc, v.width_mm);
+        fields(v.header, v.arc, v.width_mm, v.symbol_id);
     }
     void put(const Flash& v) {
         fields(v.header, v.symbol_name, v.location, v.rotation_deg, v.mirror, v.scale, v.symbol_id);
     }
     void put(const Surface& v) {
-        fields(v.header, v.polygon, v.additional_contours);
+        fields(v.header, v.role, v.outline);
     }
     void put(const TextGraphic& v) {
         fields(v.header, v.text, v.font, v.xsize_mm, v.ysize_mm, v.width_factor, v.location, v.rotation_deg, v.mirror);
     }
     void put(const Drill& v) {
-        fields(v.header, v.kind, v.location, v.diameter_mm, v.drill_diameter_mm, v.slot_width_mm, v.slot_height_mm, v.start_layer, v.end_layer, v.plated, v.rotation_deg, v.span_confirmed, v.z_min_mm, v.z_max_mm);
+        fields(v.header, v.kind, v.location, v.diameter_mm, v.drill_diameter_mm, v.slot_width_mm, v.slot_height_mm, v.start_layer, v.end_layer, v.plating, v.rotation_deg, v.span_confirmed, v.z_min_mm, v.z_max_mm);
     }
     void put(const ComponentProperty& v) {
         fields(v.name, v.value, v.numbers);
@@ -122,20 +140,24 @@ struct Content {
         fields(v.header, v.kind, v.region, v.height_mm, v.applies_to, v.z_min_mm, v.z_max_mm, v.model_asset_id, v.provenance);
     }
     void put(const StepDefinition& v) {
-        fields(v.header, v.name, v.units, v.thickness_mm, v.profile_bbox, v.profiles, v.profile_complete, v.thickness_confirmed, v.thickness_source, v.machining, v.machining_complete, v.instances);
+        fields(v.header, v.name, v.units, v.thickness_mm, v.profile_complete, v.thickness_confirmed, v.thickness_source, v.machining_complete);
     }
     void put(const LayerDefinition& v) {
         fields(v.header, v.name, v.matrix_context, v.matrix_type, v.polarity, v.row, v.valid);
     }
+    void put(const SymbolDefinition::Exposure& v) { fields(v.outline, v.polarity); }
     void put(const SymbolDefinition& v) {
-        fields(v.header, v.name, v.units, v.outline, v.decode_ok, v.diagnostic,
-               v.shape, v.width_mm, v.height_mm, v.additional_contours);
+        fields(v.header, v.name, v.units, v.exposures, v.decode_ok, v.diagnostic,
+               v.shape, v.width_mm, v.height_mm);
     }
     void put(const FootprintDefinition& v) {
         fields(v.header, v.name, v.units, v.pads);
     }
+    void put(const PlacementRef& v) {
+        fields(v.instance, v.ix, v.iy);
+    }
     void put(const InstanceEdit& v) {
-        fields(v.target, v.unit_x, v.unit_y, v.dx, v.dy, v.width_delta_mm);
+        fields(v.target, v.unit_x, v.unit_y, v.dx, v.dy, v.width_delta_mm, v.target_type, v.descendants);
     }
     void put(const StepInstance& v) {
         fields(v.header, v.step_definition_id, v.step_name, v.name, v.origin, v.dx_mm, v.dy_mm, v.nx, v.ny, v.angle_deg, v.mirror, v.flip, v.order, v.edits);
@@ -150,7 +172,7 @@ struct Content {
         fields(v.offset_mm, v.rotation_deg, v.manual_scale, v.confirmed, v.provenance);
     }
     void put(const OccurrenceRef& v) {
-        fields(v.root, v.path, v.local);
+        fields(v.root, v.path, v.local.type, v.local.id);
     }
     void put(const ModelBinding& v) {
         fields(v.header, v.asset_id, v.component_id, v.scope, v.occurrence, v.match_key, v.installation, v.name, v.bottom);

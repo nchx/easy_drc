@@ -1,9 +1,7 @@
 // ============================================================================
 // easydrc/db/state.hpp — 修订状态快照（技术方案 §3/§4）
 //
-// DocumentState 是一个不可变修订根：实体池、派生索引、来源账本和内容指纹。
-// 读者持有 shared_ptr<const DocumentState>，写者提交时构造新根并一次交换；
-// 池内数据块按需复制，因此旧读者始终看到完整旧版。
+// DocumentState 由文档独占写入，读者在读锁作用域内借用。
 // ============================================================================
 #ifndef EASYDRC_DB_STATE_HPP
 #define EASYDRC_DB_STATE_HPP
@@ -21,7 +19,8 @@ namespace easydrc::db {
 struct ProjectManifest {
     int schema = 1;
     std::string product_model_name;
-    std::string units;
+    Units units = Units::Unknown;
+    std::string source_units;
     RevisionId root_revision = 0;
     Fingerprint source_fingerprint;
     std::vector<std::string> capabilities; // 必需能力
@@ -30,15 +29,20 @@ struct ProjectManifest {
 
 struct DocumentState {
     RevisionId revision = 1;
-    std::shared_ptr<Store> store;                 // 实际写入者持有可写副本
-    std::shared_ptr<const Indexes> indexes;       // 与修订绑定的派生索引
+    std::shared_ptr<Store> store;
+    std::shared_ptr<Indexes> indexes;
     std::shared_ptr<const SourceRecordStore> sources;
     ProjectManifest manifest;
+    DrawOrder next_draw_order = 0;
     uint64_t fingerprint = 0;                     // 内容指纹（保存点）
 };
 
-// 从 Store 全量构建索引（提交后重建；派生数据可按修订懒建）。
-std::shared_ptr<const Indexes> build_indexes(const Store& store);
+// 导入和关系变更使用的全量构建路径。
+std::shared_ptr<Indexes> build_indexes(const Store& store);
+void build_connectivity(Indexes& idx, const Store& store);
+void build_step_hierarchy(Indexes& idx, const Store& store);
+void replace_connectivity(Indexes& current, Indexes& prepared) noexcept;
+void replace_step_hierarchy(Indexes& current, Indexes& prepared) noexcept;
 
 } // namespace easydrc::db
 

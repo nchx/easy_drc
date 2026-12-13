@@ -161,7 +161,9 @@ TEST(Pool, S03_SharedDefinitionsAndInstanceEdits) {
     symbol.header.type = edb::EntityType::SymbolDefinition;
     symbol.name = "r1000";
     std::vector<edb::Point> symbol_hull{edb::Point(0, 0), edb::Point(1000, 0), edb::Point(1000, 1000), edb::Point(0, 1000)};
-    symbol.outline.assign_hull(symbol_hull.begin(), symbol_hull.end());
+    edb::Polygon outline;
+    outline.assign_hull(symbol_hull.begin(), symbol_hull.end());
+    symbol.exposures.push_back({edb::OutlineBlock::from_polygon(outline)});
     const auto symbol_id = store.add(edb::EntityPayload{symbol});
     ASSERT_TRUE(symbol_id.valid());
 
@@ -179,7 +181,8 @@ TEST(Pool, S03_SharedDefinitionsAndInstanceEdits) {
     // 两个同名但内容不同的符号不能被内容去重误合并。
     edb::SymbolDefinition other = symbol;
     std::vector<edb::Point> other_hull{edb::Point(0, 0), edb::Point(2000, 0), edb::Point(2000, 2000), edb::Point(0, 2000)};
-    other.outline.assign_hull(other_hull.begin(), other_hull.end());
+    outline.assign_hull(other_hull.begin(), other_hull.end());
+    other.exposures = {{edb::OutlineBlock::from_polygon(outline)}};
     const auto other_id = store.add(edb::EntityPayload{other});
     ASSERT_TRUE(other_id.valid());
     EXPECT_NE(symbol_id, other_id);
@@ -200,11 +203,13 @@ TEST(Pool, S03_SharedDefinitionsAndInstanceEdits) {
     const auto* flash_ids = view.by_type(edb::EntityType::Flash);
     ASSERT_NE(flash_ids, nullptr);
     ASSERT_EQ(flash_ids->size(), 2u);
-    edb::Flash edited = *view.find<edb::Flash>((*flash_ids)[1]);
+    const auto first = (*flash_ids)[0], second = (*flash_ids)[1];
+    edb::Flash edited = *view.find<edb::Flash>(second);
+    view = {};
     edited.location = edb::Point(edited.location.x() + 5000, edited.location.y());
     ASSERT_TRUE(doc.modify(edited).ok);
-    EXPECT_EQ(doc.read().find<edb::Flash>((*flash_ids)[0])->location.x(), 0);
-    EXPECT_EQ(doc.read().find<edb::Flash>((*flash_ids)[1])->location.x(), 15000);
+    EXPECT_EQ(doc.read().find<edb::Flash>(first)->location.x(), 0);
+    EXPECT_EQ(doc.read().find<edb::Flash>(second)->location.x(), 15000);
 }
 // S04 随机序列：固定种子创建/改值/删除/查询，与参考映射同步重放。
 TEST(Pool, S04_RandomSequenceAgainstReferenceMap) {

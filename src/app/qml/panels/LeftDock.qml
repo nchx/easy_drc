@@ -5,12 +5,11 @@ import "../components"
 import "."
 
 // 左侧停靠栏：标签条 + 可保留状态的 StackLayout。
-// 关闭按钮只改变 Session.leftDockVisible，视图菜单共用同一状态。
+// 停靠、浮动和关闭由外层 QDockWidget 管理。
 Item {
     id: dock
-    required property ProjectSession session
+    required property ProjectWorkspace workspace
     implicitWidth: Theme.dockWidth
-    width: Theme.dockWidth
 
     Rectangle {
         anchors.fill: parent
@@ -30,9 +29,8 @@ Item {
         anchors.top: parent.top
         anchors.left: parent.left
         anchors.right: parent.right
-        activeTab: dock.session.activePanel
-        onTabRequested: function(name) { dock.session.activePanel = name; }
-        onCloseRequested: dock.session.leftDockVisible = false
+        activeTab: dock.workspace.activePanel
+        onTabRequested: function(name) { dock.workspace.activePanel = name; }
     }
 
     StackLayout {
@@ -40,13 +38,14 @@ Item {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        currentIndex: dock.session.activePanel === "工程" ? 0 : 1
+        currentIndex: dock.workspace.activePanel === "工程" ? 0 : 1
 
         ProjectPanel {
-            session: dock.session
+            session: dock.workspace.currentSession
+            onCloseProjectRequested: dock.workspace.closeProject(dock.workspace.activeIndex)
         }
         LayerPanel {
-            session: dock.session
+            session: dock.workspace.currentSession
         }
     }
 }

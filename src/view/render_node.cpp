@@ -1,5 +1,7 @@
 #include "render_node.hpp"
 #include <QFile>
+#include "db/feature_bounds.hpp"
+#include <limits>
 
 namespace easydrc::view {
 namespace {
@@ -62,8 +64,24 @@ bool RenderNode::makePipelines() {
     return true;
 }
 
+void RenderNode::replaceLayer(const LayerInput& source) {
+    pending_.clear();
+    pending_.push_back({source, {}, true});
+}
+
+void RenderNode::updateLayer(LayerInput delta, std::set<db::EntityRef> changed) {
+    pending_.push_back({std::move(delta), std::move(changed), false});
+}
+
 void RenderNode::prepare() {
     ready_ = false;
+    for (const auto& update : pending_) {
+        if (update.replace)
+            cache.reset(update.input);
+        else
+            cache.update(update.input, update.changed);
+    }
+    pending_.clear();
     auto* rhi = window_->rhi();
     if (!rhi) return;
     if (!pipelines_.back() || format_ != renderTarget()->renderPassDescriptor()->serializedFormat() ||
@@ -71,6 +89,7 @@ void RenderNode::prepare() {
         if (!makePipelines()) { qWarning("Cannot create PCB graphics pipeline"); return; }
     }
     auto* batch = rhi->nextResourceUpdateBatch();
+    quint64 uploaded = 0;
     // A failed allocation can be retried using the CPU pages on the next frame.
     auto fail = [&] { batch->release(); releaseResources(); qWarning("Cannot allocate PCB buffers"); };
     if (!corners_) {
@@ -82,22 +101,53 @@ void RenderNode::prepare() {
         batch->uploadStaticBuffer(corners_.get(),corners);
         batch->uploadStaticBuffer(indices_.get(),indices);
     }
-    for (auto ref : cache.dirtyMeshes) {
-        auto it = cache.meshes.find(ref);
-        if (it == cache.meshes.end() || it->second.empty()) { meshes_.erase(ref); continue; }
-        auto& mesh = meshes_[ref];
-        mesh = buffer(rhi, QRhiBuffer::Immutable, QRhiBuffer::VertexBuffer, quint32(it->second.size()*sizeof(Vertex)));
-        if (!mesh) { fail(); return; }
-        batch->uploadStaticBuffer(mesh.get(),it->second.data());
+    visible_.clear();
+    std::set<db::EntityRef> visibleMeshes;
+    const auto halfWidth = (itemSize.width() / 2 + 2) / scale;
+    const auto halfHeight = (itemSize.height() / 2 + 2) / scale;
+    const auto minX = db::bounded_coord(std::floor((center.x() - halfWidth) * db::kUnitsPerMm));
+    const auto minY = db::bounded_coord(std::floor((center.y() - halfHeight) * db::kUnitsPerMm));
+    const auto maxX = db::bounded_coord(std::ceil((center.x() + halfWidth) * db::kUnitsPerMm));
+    const auto maxY = db::bounded_coord(std::ceil((center.y() + halfHeight) * db::kUnitsPerMm));
+    const db::Box viewport(minX, minY, maxX, maxY);
+    for (auto& [key, page] : cache.pages)
+        if (cache.pageBounds(page).touches(viewport)) {
+            visible_.insert(key);
+            if (key.mesh.valid()) visibleMeshes.insert(key.mesh);
+        }
+
+    for (auto it = cache.dirtyMeshes.begin(); it != cache.dirtyMeshes.end();) {
+        const auto ref = *it;
+        const auto mesh = cache.meshes.find(ref);
+        if (mesh == cache.meshes.end() || mesh->second.empty()) {
+            meshes_.erase(ref);
+        } else if (visibleMeshes.count(ref)) {
+            const auto& data = mesh->second;
+            const auto vertexBytes = data.vertices.size() * sizeof(Vertex);
+            const auto indexBytes = data.indices.size() * sizeof(uint32_t);
+            if (std::max(vertexBytes, indexBytes) > size_t(std::numeric_limits<int>::max())) { fail(); return; }
+            GpuMesh gpu{
+                buffer(rhi, QRhiBuffer::Immutable, QRhiBuffer::VertexBuffer, quint32(vertexBytes)),
+                buffer(rhi, QRhiBuffer::Immutable, QRhiBuffer::IndexBuffer, quint32(indexBytes)),
+                uint32_t(data.indices.size())};
+            if (!gpu.vertices || !gpu.indices) { fail(); return; }
+            batch->uploadStaticBuffer(gpu.vertices.get(), data.vertices.data());
+            batch->uploadStaticBuffer(gpu.indices.get(), data.indices.data());
+            meshes_.insert_or_assign(ref, std::move(gpu));
+        } else {
+            ++it;
+            continue;
+        }
+        it = cache.dirtyMeshes.erase(it);
     }
-    cache.dirtyMeshes.clear();
     for (auto it = gpu_.begin(); it != gpu_.end();) {
         if (!cache.pages.count(it->first))
             it = gpu_.erase(it);
         else
             ++it;
     }
-    for (auto& [key,page] : cache.pages) {
+    for (const auto& key : visible_) {
+        auto& page = cache.pages.at(key);
         auto& gpu = gpu_[key];
         if (!gpu.uniform) {
             gpu.uniform = buffer(rhi,QRhiBuffer::Dynamic,QRhiBuffer::UniformBuffer,80);
@@ -106,13 +156,16 @@ void RenderNode::prepare() {
             gpu.bindings->setBindings({QRhiShaderResourceBinding::uniformBuffer(0,QRhiShaderResourceBinding::VertexStage,gpu.uniform.get())});
             if (!gpu.bindings->create()) { fail(); return; }
         }
-        if (page.instances.size() > gpu.capacity) {
-            gpu.capacity = std::max(uint32_t(page.instances.size()), std::max(64u, gpu.capacity*2));
+        if (!gpu.instances || page.instances.size() > gpu.capacity) {
+            constexpr auto maxInstances = uint32_t(std::numeric_limits<int>::max() / sizeof(Instance));
+            if (page.instances.size() > maxInstances) { fail(); return; }
+            gpu.capacity = std::max(uint32_t(page.instances.size()),
+                                    std::min(maxInstances, std::max(64u, gpu.capacity*2)));
             gpu.instances = buffer(rhi,QRhiBuffer::Dynamic,QRhiBuffer::VertexBuffer,gpu.capacity*sizeof(Instance));
             if (!gpu.instances) { fail(); return; }
             const auto bytes = quint32(page.instances.size()*sizeof(Instance));
             batch->updateDynamicBuffer(gpu.instances.get(),0,bytes,page.instances.data());
-            counter->fetch_add(bytes);
+            uploaded += bytes;
         } else {
             for (auto it = page.dirty.begin(); it != page.dirty.end();) {
                 const auto first = *it++;
@@ -120,14 +173,15 @@ void RenderNode::prepare() {
                 while (it != page.dirty.end() && *it == end) { ++it; ++end; }
                 const auto bytes = (end-first)*sizeof(Instance);
                 batch->updateDynamicBuffer(gpu.instances.get(),first*sizeof(Instance),quint32(bytes),page.instances.data()+first);
-                counter->fetch_add(bytes);
+                uploaded += bytes;
             }
         }
         page.dirty.clear();
         QMatrix4x4 camera;
-        camera.translate(float(itemSize.width()/2 + (key.tileX*double(LayerCache::tileMm)-center.x())*scale),
+        const auto horizontalScale = mirrored ? -scale : scale;
+        camera.translate(float(itemSize.width()/2 + (key.tileX*double(LayerCache::tileMm)-center.x())*horizontalScale),
                          float(itemSize.height()/2 - (key.tileY*double(LayerCache::tileMm)-center.y())*scale));
-        camera.scale(float(scale),float(-scale));
+        camera.scale(float(horizontalScale),float(-scale));
         const auto mvp = *projectionMatrix() * *matrix() * camera;
         const auto size = renderTarget()->pixelSize();
         const double sx = std::hypot(mvp(0,0)*size.width(),mvp(1,0)*size.height())/2;
@@ -137,6 +191,7 @@ void RenderNode::prepare() {
         batch->updateDynamicBuffer(gpu.uniform.get(),64,4,&pad);
     }
     commandBuffer()->resourceUpdate(batch);
+    counter->fetch_add(uploaded);
     ready_ = true;
 }
 
@@ -146,6 +201,7 @@ void RenderNode::render(const RenderState*) {
     const auto size = renderTarget()->pixelSize();
     cb->setViewport({0,0,float(size.width()),float(size.height())});
     for (const auto& draw : cache.draws()) {
+        if (!visible_.count(draw.page)) continue;
         auto& page = gpu_.at(draw.page);
         const auto mesh = meshes_.find(draw.page.mesh);
         if (draw.page.mesh.valid() && mesh == meshes_.end()) continue;
@@ -153,10 +209,10 @@ void RenderNode::render(const RenderState*) {
         cb->setGraphicsPipeline(pipelines_[size_t(draw.exposure)].get());
         cb->setShaderResources(page.bindings.get());
         const QRhiCommandBuffer::VertexInput bindings[] = {
-            {quad ? corners_.get() : mesh->second.get(),0}, {page.instances.get(),quint32(draw.first*sizeof(Instance))}};
-        cb->setVertexInput(0,2,bindings,quad ? indices_.get() : nullptr,0,QRhiCommandBuffer::IndexUInt16);
-        if (quad) cb->drawIndexed(6,draw.count);
-        else cb->draw(quint32(cache.meshes.at(draw.page.mesh).size()),draw.count);
+            {quad ? corners_.get() : mesh->second.vertices.get(),0}, {page.instances.get(),quint32(draw.first*sizeof(Instance))}};
+        cb->setVertexInput(0, 2, bindings, quad ? indices_.get() : mesh->second.indices.get(), 0,
+                           quad ? QRhiCommandBuffer::IndexUInt16 : QRhiCommandBuffer::IndexUInt32);
+        cb->drawIndexed(quad ? 6 : mesh->second.indexCount, draw.count);
     }
 }
 

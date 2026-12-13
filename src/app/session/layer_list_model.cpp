@@ -19,6 +19,7 @@ QVariant LayerListModel::data(const QModelIndex& index, int role) const {
     case VisibleRole: return entry.visible;
     case ActiveRole: return entry.name == active_;
     case CountRole: return entry.featureCount;
+    case KeyRole: return entry.name;
     default: return {};
     }
 }
@@ -31,10 +32,17 @@ QHash<int, QByteArray> LayerListModel::roleNames() const {
         {VisibleRole, "visible"},
         {ActiveRole, "active"},
         {CountRole, "count"},
+        {KeyRole, "key"},
     };
 }
 
 void LayerListModel::reset(QVector<LayerEntry> entries, const QString& active) {
+    QHash<QString, bool> previousVisibility;
+    for (const auto& entry : entries_)
+        previousVisibility.insert(entry.name, entry.visible);
+    for (auto& entry : entries)
+        entry.visible = previousVisibility.value(entry.name, entries_.isEmpty() && entry.name == active);
+
     beginResetModel();
     entries_ = std::move(entries);
     active_ = active;
@@ -52,27 +60,28 @@ void LayerListModel::setVisible(int row, bool visible) {
     entry.visible = visible;
     const auto changed = index(row);
     Q_EMIT dataChanged(changed, changed, {VisibleRole});
-    Q_EMIT visibilityChanged(entry.name, visible);
 }
 
 void LayerListModel::setAllVisible(bool visible) {
+    int first = -1, last = -1;
     for (int row = 0; row < entries_.size(); ++row) {
-        if (entries_[row].visible == visible)
-            continue;
-        entries_[row].visible = visible;
-        const auto changed = index(row);
-        Q_EMIT dataChanged(changed, changed, {VisibleRole});
-        Q_EMIT visibilityChanged(entries_[row].name, visible);
+        auto& entry = entries_[row];
+        if (entry.visible != visible) {
+            entry.visible = visible;
+            if (first < 0)
+                first = row;
+            last = row;
+        }
     }
+    if (first >= 0)
+        Q_EMIT dataChanged(index(first), index(last), {VisibleRole});
 }
 
 void LayerListModel::invertVisibility() {
-    for (int row = 0; row < entries_.size(); ++row) {
-        entries_[row].visible = !entries_[row].visible;
-        const auto changed = index(row);
-        Q_EMIT dataChanged(changed, changed, {VisibleRole});
-        Q_EMIT visibilityChanged(entries_[row].name, entries_[row].visible);
-    }
+    for (auto& entry : entries_)
+        entry.visible = !entry.visible;
+    if (!entries_.isEmpty())
+        Q_EMIT dataChanged(index(0), index(entries_.size() - 1), {VisibleRole});
 }
 
 void LayerListModel::setActive(const QString& name) {
@@ -102,10 +111,6 @@ int LayerListModel::rowOf(const QString& name) const {
 
 QString LayerListModel::nameAt(int row) const {
     return row >= 0 && row < entries_.size() ? entries_.at(row).name : QString();
-}
-
-bool LayerListModel::visibleAt(int row) const {
-    return row >= 0 && row < entries_.size() ? entries_.at(row).visible : false;
 }
 
 } // namespace easydrc::app

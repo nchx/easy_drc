@@ -6,11 +6,50 @@
 #include <array>
 #include <fstream>
 #include <iomanip>
+#include <random>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 
 namespace easydrc::io {
 namespace {
+
+namespace fs = std::filesystem;
+using ArchiveReader = std::unique_ptr<archive, decltype(&archive_read_free)>;
+
+std::string archive_error(archive* reader) {
+    const char* error = archive_error_string(reader);
+    return error ? error : "libarchive read failed";
+}
+
+void enable_odb_filters(archive* reader) {
+    archive_read_support_filter_compress(reader);
+    archive_read_support_filter_gzip(reader);
+}
+
+std::string decode_member(const std::string& bytes, const fs::path& path) {
+    ArchiveReader reader(archive_read_new(), archive_read_free);
+    enable_odb_filters(reader.get());
+    archive_read_support_format_raw(reader.get());
+    archive_entry* entry = nullptr;
+    if (archive_read_open_memory(reader.get(), bytes.data(), bytes.size()) != ARCHIVE_OK ||
+        archive_read_next_header(reader.get(), &entry) != ARCHIVE_OK || archive_filter_count(reader.get()) < 2)
+        throw std::runtime_error(path.string() + ": " + archive_error(reader.get()));
+
+    std::string decoded;
+    char buffer[65536];
+    la_ssize_t count;
+    while ((count = archive_read_data(reader.get(), buffer, sizeof(buffer))) > 0)
+        decoded.append(buffer, size_t(count));
+    if (count < 0)
+        throw std::runtime_error(path.string() + ": " + archive_error(reader.get()));
+    return decoded;
+}
+
+bool compressed_member(const fs::path& path) {
+    const auto extension = path.extension();
+    return extension == ".Z" || extension == ".z" || extension == ".gz";
+}
 
 uint32_t rotr(uint32_t value, int bits) {
     return (value >> bits) | (value << (32 - bits));
@@ -44,6 +83,167 @@ std::string read(const std::filesystem::path& path) {
     if (file.bad())
         throw std::runtime_error("source read failed: " + path.string());
     return stream.str();
+}
+
+void extract_archive(const fs::path& source, const fs::path& destination) {
+    ArchiveReader reader(archive_read_new(), archive_read_free);
+    enable_odb_filters(reader.get());
+    archive_read_support_format_tar(reader.get());
+    archive_read_support_format_zip(reader.get());
+    const auto input = extended_path(source);
+#ifdef _WIN32
+    const auto opened = archive_read_open_filename_w(reader.get(), input.c_str(), 65536);
+#else
+    const auto opened = archive_read_open_filename(reader.get(), input.c_str(), 65536);
+#endif
+    if (opened != ARCHIVE_OK)
+        throw std::runtime_error(source.string() + ": " + archive_error(reader.get()));
+
+    archive_entry* entry = nullptr;
+    int status;
+    while ((status = archive_read_next_header(reader.get(), &entry)) == ARCHIVE_OK) {
+        const char* name = archive_entry_pathname_utf8(entry);
+        if (!name)
+            throw std::runtime_error("Invalid archive entry name");
+        const auto relative = fs::u8path(name);
+        if (relative.empty() || relative.has_root_path())
+            throw std::runtime_error("Invalid archive entry path: " + std::string(name));
+        for (const auto& part : relative)
+            if (part == ".." || part.native().find(fs::path(":").native()) != fs::path::string_type::npos)
+                throw std::runtime_error("Invalid archive entry path: " + std::string(name));
+
+        const auto output = extended_path(destination / relative.lexically_normal());
+        const auto type = archive_entry_filetype(entry);
+        if (archive_entry_symlink(entry) || archive_entry_hardlink(entry) ||
+            (type != AE_IFDIR && type != AE_IFREG))
+            throw std::runtime_error("Unsupported archive entry: " + std::string(name));
+        if (type == AE_IFDIR) {
+            fs::create_directories(output);
+            continue;
+        }
+        fs::create_directories(output.parent_path());
+        std::ofstream file(output, std::ios::binary | std::ios::trunc);
+        if (!file)
+            throw std::runtime_error("Cannot extract archive entry: " + std::string(name));
+        char buffer[65536];
+        la_ssize_t count;
+        while ((count = archive_read_data(reader.get(), buffer, sizeof(buffer))) > 0)
+            file.write(buffer, count);
+        if (count < 0)
+            throw std::runtime_error(std::string(name) + ": " + archive_error(reader.get()));
+        file.close();
+        if (!file)
+            throw std::runtime_error("Cannot write archive entry: " + std::string(name));
+    }
+    if (status != ARCHIVE_EOF)
+        throw std::runtime_error(source.string() + ": " + archive_error(reader.get()));
+}
+
+fs::path create_temporary_root_in(const fs::path& parent) {
+    std::random_device random;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        const auto path = parent / ("easydrc-odb-" + std::to_string(random()) + "-" + std::to_string(random()));
+        if (fs::create_directory(path))
+            return path;
+    }
+    throw fs::filesystem_error("Cannot allocate a unique directory", parent,
+                               std::make_error_code(std::errc::file_exists));
+}
+
+fs::path create_temporary_root(const fs::path& fallback) {
+    try {
+        return create_temporary_root_in(fs::temp_directory_path());
+    } catch (const fs::filesystem_error& temp_error) {
+        std::string message = std::string("Cannot create temporary ODB++ directory: ") + temp_error.what();
+        if (!fallback.empty()) {
+            try {
+                fs::create_directories(fallback);
+                return create_temporary_root_in(fallback);
+            } catch (const fs::filesystem_error& cache_error) {
+                message += std::string("; fallback: ") + cache_error.what();
+            }
+        }
+        throw std::runtime_error(message);
+    }
+}
+
+fs::path design_root(const fs::path& directory) {
+    const auto is_design = [](const fs::path& path) {
+        return fs::is_regular_file(path / "matrix" / "matrix") && fs::is_directory(path / "steps");
+    };
+    if (is_design(directory))
+        return directory;
+
+    auto wrapper = directory;
+    for (;;) {
+        fs::path root, child;
+        size_t children = 0;
+        for (const auto& entry : fs::directory_iterator(wrapper)) {
+            if (entry.is_symlink() || !entry.is_directory() || entry.path().filename() == "__MACOSX")
+                continue;
+            child = entry.path();
+            ++children;
+            if (is_design(child)) {
+                if (!root.empty())
+                    throw std::runtime_error("Multiple ODB++ designs found, select a single job folder");
+                root = child;
+            }
+        }
+        if (!root.empty()) return root;
+        if (children != 1) break;
+        wrapper = child;
+    }
+    throw std::runtime_error("ODB++ design not found (expected matrix/matrix and steps/)");
+}
+
+// OdbDesign expects an attribute token even when an exporter omits the
+// optional tail. NET and PKG consume the first ';' when reading the name/yMax.
+// Only change the parser copy; original bytes and source line numbers survive.
+std::string parser_copy(const fs::path& path, const std::string& text) {
+    const auto file = path.filename();
+    const bool features = file == "features" || file == "profile";
+    const bool components = file == "components";
+    const bool eda = file == "data" && path.parent_path().filename() == "eda";
+    const bool tools = file == "tools";
+    if (!features && !components && !eda && !tools) return {};
+    std::string output;
+    size_t copied = 0;
+    for (size_t start = 0; start < text.size();) {
+        const auto newline = text.find('\n', start);
+        auto line = std::string_view(text).substr(start, newline - start);
+        start = newline == std::string::npos ? text.size() : newline + 1;
+        const auto first = line.find_first_not_of(" \t");
+        if (first == std::string_view::npos) continue;
+        line.remove_prefix(first);
+        if (tools) {
+            // These EasyEDA tool extensions are absent from the SDK's ToolsRecord.
+            // Keep them verbatim in the source ledger; holes/slots use feature geometry.
+            const auto key = line.substr(0, line.find_first_of("= \t"));
+            if (key == "SHAPE" || key == "ORIG_SIZE" || key == "SLOT_LENGTH" || key == "FREEZE") {
+                const auto pos = size_t(line.data() - text.data());
+                output.append(text, copied, pos - copied);
+                output += '#';
+                copied = pos;
+            }
+            continue;
+        }
+        const auto space = line.find_first_of(" \t");
+        if (space == std::string_view::npos) continue;
+        const auto token = line.substr(0, space);
+        if (!(features && space == 1 && std::string_view("LAPST").find(token) != std::string_view::npos) &&
+            !(components && token == "CMP") && !(eda && (token == "NET" || token == "PKG")))
+            continue;
+        const auto delimiter = line.find(';');
+        if (delimiter != std::string_view::npos &&
+            (!eda || line.find_first_not_of(" \t\r", delimiter + 1) != std::string_view::npos))
+            continue;
+        const auto end = size_t(line.data() - text.data()) + line.find_last_not_of(" \t\r") + 1;
+        output.append(text, copied, end - copied);
+        output += eda ? (delimiter == std::string_view::npos ? ";;" : ";") : " ;";
+        copied = end;
+    }
+    if (!output.empty()) output.append(text, copied);
+    return output;
 }
 
 std::string sha256(const std::string& bytes) {
@@ -136,39 +336,67 @@ db::SourceRecordStore::Files capture_odb_source(const std::filesystem::path& roo
 
         auto bytes = std::make_shared<const std::string>(read(entry.path()));
         auto text = bytes;
-        const auto extension = entry.path().extension().string();
         auto plain = entry.path();
         plain.replace_extension();
         // 有些厂商包在权威明文文件旁保留了空/失效的压缩 sidecar；保留原始字节，
         // 仅在明文不存在时才解压出文本证据。
-        if ((extension == ".Z" || extension == ".z" || extension == ".gz") &&
-            !fs::is_regular_file(plain)) {
-            auto* archive = archive_read_new();
-            archive_read_support_filter_all(archive);
-            archive_read_support_format_raw(archive);
-            std::string decoded;
-            archive_entry* archive_entry = nullptr;
-            bool ok = archive_read_open_memory(archive, bytes->data(), bytes->size()) == ARCHIVE_OK &&
-                      archive_read_next_header(archive, &archive_entry) == ARCHIVE_OK;
-            char buffer[65536];
-            la_ssize_t count = 0;
-            if (ok) {
-                while ((count = archive_read_data(archive, buffer, sizeof(buffer))) > 0)
-                    decoded.append(buffer, size_t(count));
-            }
-            if (!ok || count < 0) {
-                std::string error = archive_error_string(archive) ? archive_error_string(archive)
-                                                                  : "decode failed";
-                archive_read_free(archive);
-                throw std::runtime_error(entry.path().string() + ": " + error);
-            }
-            archive_read_free(archive);
-            text = std::make_shared<const std::string>(std::move(decoded));
-        }
+        if (compressed_member(entry.path()) && !fs::is_regular_file(plain))
+            text = std::make_shared<const std::string>(decode_member(*bytes, entry.path()));
         files.emplace(entry.path().lexically_relative(scan_root).generic_string(),
                       db::SourceRecordStore::File{bytes, text});
     }
     return files;
+}
+
+OdbInput::~OdbInput() {
+    if (!temporary_root_.empty()) {
+        std::error_code error;
+        fs::remove_all(temporary_root_, error);
+    }
+}
+
+fs::path OdbInput::prepare(const fs::path& source, const fs::path& temporary_fallback) {
+    const bool directory = fs::is_directory(source);
+    auto root = source;
+    if (!directory) {
+        temporary_root_ = create_temporary_root(temporary_fallback);
+        const auto extracted = temporary_root_ / "archive";
+        fs::create_directory(extracted);
+        extract_archive(source, extracted);
+        root = extracted;
+    }
+    root = design_root(root);
+    files = capture_odb_source(root);
+
+    auto parser_root = root;
+    for (const auto& [path, file] : files) {
+        const bool compressed = file.bytes != file.text;
+        auto relative = fs::path(path);
+        if (compressed) relative.replace_extension();
+        const auto normalized = parser_copy(relative, *file.text);
+        if (!compressed && normalized.empty()) continue;
+        if (directory && temporary_root_.empty()) {
+            temporary_root_ = create_temporary_root(temporary_fallback);
+            parser_root = temporary_root_ / "parser";
+            fs::copy(extended_path(root), extended_path(parser_root), fs::copy_options::recursive);
+        }
+        const auto plain = extended_path(parser_root / relative);
+        if (compressed && fs::is_regular_file(plain))
+            continue;
+        // Older 7-Zip imports left per-member extraction directories beside the .Z files.
+        if (fs::is_directory(plain)) {
+            const auto previous = extended_path(temporary_root_ / "previous" / relative);
+            fs::create_directories(previous.parent_path());
+            fs::rename(plain, previous);
+        }
+        std::ofstream output(plain, std::ios::binary);
+        const auto& contents = normalized.empty() ? *file.text : normalized;
+        output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+        output.close();
+        if (!output)
+            throw std::runtime_error("Cannot prepare ODB++ parser input: " + path);
+    }
+    return parser_root;
 }
 
 } // namespace easydrc::io

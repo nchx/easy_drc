@@ -24,11 +24,11 @@ src/app/  ──►  src/view（BoardLayer 渲染项）──►  src/db / src/i
 | `session/project_session.*` | 应用会话：文档所有权、当前 Step/图层、状态栏文案、画布绑定、视图适配 |
 | `session/layer_list_model.*` | “图层”面板的 `QAbstractListModel`（显隐、活动层、色标） |
 | `session/project_tree_model.*` | “工程”树的扁平 `QAbstractListModel`（展开/折叠、选中、徽标） |
-| `session/window_helper.*` | 无边框窗口的原生拖动/8 向缩放桥 |
-| `qml/Main.qml` | 窗口骨架：标题栏 + 侧栏 + 画布 + 状态栏 |
+| `main_window.*` | 原生主窗口、菜单栏、状态栏、停靠面板与多文档区 |
+| `session/project_workspace.*` | 打开的工程、活动工程、窗口显示单位与日志 |
+| `qml/Main.qml` | 单个文档视图 |
 | `qml/Theme.qml` | 颜色、字号、尺寸令牌（QML singleton） |
-| `qml/bars/` | `TitleBar`、`StatusBar` |
-| `qml/panels/` | `LeftDock`、`ProjectPanel`、`LayerPanel`、`CanvasView` |
+| `qml/panels/` | `LeftDock`、`ProjectPanel`、`LayerPanel`、`CanvasView`、`LogPanel` |
 | `qml/components/` | 可复用控件：菜单、勾选框、文字按钮、树行、图层行、标签条、窗口按钮等 |
 
 ## 数据流
@@ -36,7 +36,7 @@ src/app/  ──►  src/view（BoardLayer 渲染项）──►  src/db / src/i
 ```
 ODB++ ─► PcbDocument ─► ProjectSession ─┬─► LayerListModel  ─► LayerPanel
                                         ├─► ProjectTreeModel ─► ProjectPanel
-                                        ├─► 状态栏/规则组文案  ─► StatusBar / TitleBar
+                                        ├─► 状态栏/规则组文案  ─► MainWindow
                                         └─► view::Canvas::bind(step, layer)
 ```
 
@@ -47,58 +47,54 @@ QML 不持有 `PcbDocument` 指针，也不直接读实体；所有“文档 →
 
 | 成员 | 说明 |
 | --- | --- |
-| `jobName` / `documentTitle` / `sourcePath` | 工程名、标签页标题、来源路径 |
+| `jobName` / `documentTitle` / `sourcePath` | 工程名、子窗口标题、来源路径 |
 | `stepName` / `revisionLabel` / `boardBoundsMm` | 当前 Step、修订徽标、板框包络（mm） |
-| `layers` | 图层列表模型（`name/visible/color/active/type/count`） |
+| `layers` | 图层列表模型（`key/name/visible/color/active/type/count`） |
 | `tree` | 工程树模型（`label/detail/badge/kind/depth/expanded/...`） |
-| `activeLayer` / `activeLayerVisible` | 画布当前层及其显隐 |
-| `activePanel` / `leftDockVisible` | 侧栏当前标签、整体显隐（视图菜单共用） |
-| `unit` / `ruleGroupName` / `ruleButtonText` | 状态栏单位、标题栏规则组 |
+| `activeLayer` | 图层面板的活动层，用于选中状态与规则栏 |
+| `unit` / `ruleGroupName` / `ruleButtonText` | 顶部显示单位与规则组 |
 | `statusSummary` | 导入摘要文案（显示对象/缺失对象） |
-| `attachCanvas(QObject*)` | QML 的 `BoardLayer` 就绪后绑定；参数为 `QObject*` 以便 QML 直接传项 |
+| `attachCanvas(QObject*)` | 连接画布的公共相机 |
+| `bindLayer(QObject*, const QString&)` | 按当前 Step 和原始层名绑定一个图层渲染项 |
 | `fitView()` | 适配板框 |
 | `activateLayer(row)` / `setLayerVisible(row, visible)` | 图层交互 |
-| `showAllLayers()` / `hideAllLayers()` / `invertLayers()` | 全选/全不选/反选 |
+| `showAllLayers()` / `hideAllLayers()` / `invertLayers()` | 全部显示、全部隐藏、反选 |
 | `toggleTreeNode(row)` / `activateStep(name)` | 工程树交互 |
 | `setRuleGroup(name)` | 标题栏规则组下拉 |
 
+图层面板的勾选决定画布叠加的图层，初次打开时仅勾选初始活动层。单击层名可选中活动层。全部显示、全部隐藏和反选会一次更新勾选状态，切换 Step 时保留已有层的勾选状态。图层使用各自的色标和独立的曝光遮罩，共用平移和缩放。
+
 ## 界面状态与约定
 
-- 标题栏：`EasyDRC` 品牌、`文件 / 视图 / 帮助`（按要求放在文件之后）、
-  文档标签、规则组下拉、执行、规则组管理、窗口按钮。
-- 文件菜单：`打开目录`、`打开归档` ｜ `保存`、`另存为 ODB++` ｜ `关闭工程`。
-  只复刻入口；打开/保存/关闭的实现不在本阶段。
-- 视图菜单：勾选项 `工程 / 图层`，与侧栏关闭按钮共用
-  `ProjectSession.leftDockVisible`。
+- 主窗口默认最大化，标题栏使用系统的窗口按钮。顶部菜单栏横跨主窗口，
+  `+` 可打开 ODB++ 目录或归档，右侧可切换 `mm / mil / inch`。
+- 每个工程拥有独立的子窗口、Step、图层显隐和相机。打开多个工程时自动平铺，
+  也可通过 `视图` 菜单平铺、层叠或切换活动视图。重复打开同一路径会激活原子窗口。
+- `工程 / 图层` 和 `日志` 可拖动停靠、浮动或关闭，通过 `视图` 菜单重新显示。
+  工程树与图层面板跟随活动视图。导入失败时自动显示日志。
 - 侧栏：`工程 / 图层` 两个标签（截图命名），
   `工程` 为 ODB++ Steps/器件/网络/3D 模型/参考结构/空间约束树，
-  `图层` 为图层清单与全选/全不选/反选。
-- 图层显隐与活动层都是模型状态；点击行切换活动层，勾选框切换显隐。
-  渲染内核当前是单层设计：画布显示活动层，隐藏活动层会隐藏画布；
-  其他层的显隐先作为会话状态保存，多图层合成留待渲染层扩展。
-- 画布右上角：`顶视 / 参考板框 / 测量 / 适配 / 联动`；`适配` 可用，
-  参考板框按板框包络绘制线框。
+  `图层` 为图层清单与批量显隐操作。
+- 画布工具条可切换顶视和镜像底视、叠加参考板框及适配视图。测量时依次点击两点，
+  按 Esc 或右键清除标记。开启联动后，点击工程树中的器件或网络会在对应 Step 上定位。
+- 底部状态栏显示活动 Step、对象数及缩放比例。
 
 ## 复用方式
 
 - 新增一个侧栏面板：在 `qml/panels/` 放纯展示组件，向 `ProjectSession`
   增加 `Q_PROPERTY`/模型，在 `LeftDock` 的 `StackLayout` 与 `PanelTabs`
   中注册新的标签值；不要在面板里直接读 `PcbDocument`。
-- 新增一个下拉菜单：给 `AppMenuButton` 传 `items` 数组
-  （`item / check / separator`），在 `onActionTriggered` 中解释动作；
-  菜单项、分隔线、快捷键和勾选样式自动一致。
+- 新增主窗口菜单动作时，在 `MainWindow::buildMenus` 中注册。
 - 新增视觉令牌：只改 `Theme.qml`；不要在组件里写死颜色/字号。
-- 新增窗口级控件：沿用 `TextButton`、`ToolbarButton`、`WindowControlButton`，
-  避免另起一套 hover/禁用/圆角规则。
 
 ## 构建与运行
 
 ```powershell
 cmake --preset msvc-release
-cmake --build build/msvc-release --config Release --target pcb_viewer
+cmake --build build/msvc-release --config Release --target easy_drc
 
 # 运行（Qt 运行库的 bin 目录需要可发现；SDK/vcpkg 运行库已复制到 exe 旁）
-.\build\msvc-release\src\app\Release\pcb_viewer.exe .\data\sailwind_nbiot-1
+.\build\msvc-release\src\app\Release\easy_drc.exe
 ```
 
 ### VS Code：状态栏播放按钮 / F5
@@ -109,25 +105,25 @@ cmake --build build/msvc-release --config Release --target pcb_viewer
   CMake Tools 才能拿到可执行目标列表。`app/` 迁到 `src/app/` 后产物的路径
   变了，需要重新生成/配置一次，旧的启动目标路径会失效。
 - **状态栏 ▶（CMake Tools 启动按钮）**：第一次点击会弹出启动目标列表，
-  选择 `pcb_viewer`；也可以执行命令面板的
-  `CMake: Set Launch/Debug Target` → `pcb_viewer`。CMake Tools 会把选择
+  选择 `easy_drc`；也可以执行命令面板的
+  `CMake: Set Launch/Debug Target` → `easy_drc`。CMake Tools 会把选择
   记在 VS Code 工作区状态里，之后点击 ▶ 直接运行。启动环境与参数由
-  `cmake.debugConfig` 提供（Qt bin 的 PATH、示例工程参数）。
+  `cmake.debugConfig` 提供 Qt bin 的 PATH。程序启动后可从文件菜单打开工程。
   **如果 ▶ 启动的是 `db_tests`，说明启动目标仍指向单元测试**，需要按上面的
-  方式改成 `pcb_viewer`；否则窗口不会出现（测试执行完就退出）。
-- **备用入口**：命令面板 `Tasks: Run Task` → `运行 pcb_viewer (Release)`；
+  方式改成 `easy_drc`；否则窗口不会出现（测试执行完就退出）。
+- **备用入口**：命令面板 `Tasks: Run Task` → `运行 easy_drc (Release)`；
   该任务会先构建，再带上 Qt PATH 启动，不依赖 CMake Tools 的启动目标选择。
-- **F5**：`launch.json` 提供 `pcb_viewer (Release)` 与 `pcb_viewer (Debug)`
+- **F5**：`launch.json` 提供 `easy_drc (Release)` 与 `easy_drc (Debug)`
   两条配置，都会先构建。两个构建目录当前都已启用
   `EASYDRC_BUILD_VIEWER=ON`；如果从空目录重新配置，请给对应 preset 加
   `-DEASYDRC_BUILD_VIEWER=ON`（CMake Tools 在缓存里保留该开关）。
 - **Qt not found**：`qt-core.additionalQtPaths` 已指向本机
   `.../6.9.3/msvc2022_64/bin/qtpaths.exe`，重载 VS Code 窗口后 Qt 状态栏
   会重新识别。
-- **运行库**：`pcb_viewer` 的 POST_BUILD 会把 KLayout / OdbDesign /
+- **运行库**：`easy_drc` 的 POST_BUILD 会把 KLayout / OdbDesign /
   protobuf / abseil 复制到 exe 旁，因此不再依赖 PATH 里的 SDK/vcpkg 目录；
   Qt DLL 仍由启动配置的 PATH 或系统 PATH 提供。
-- 构建任务：`Ctrl+Shift+B` 默认执行 `build pcb_viewer (Release)`。
+- 构建任务：`Ctrl+Shift+B` 默认执行 `build easy_drc (Release)`。
 
 调试/截图选项：
 
@@ -141,7 +137,5 @@ cmake --build build/msvc-release --config Release --target pcb_viewer
 
 ## 后续可接
 
-- 文件菜单的真实打开/保存/另存为 ODB++/关闭工程（当前为入口占位）。
-- 多图层合成渲染，让每个图层的勾选都直接作用于画布。
-- 工程树中器件/网络的选中与画布联动（`联动` 目前是视觉状态）。
+- 文件菜单的保存和另存为 ODB++。
 - 规则执行与规则组管理对话框（`执行`/`规则组管理` 当前为入口占位）。

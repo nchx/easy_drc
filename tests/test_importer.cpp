@@ -61,8 +61,8 @@ double polygon_area(const edb::Polygon& polygon) {
 }
 
 double surface_area(const edb::Surface& surface) {
-    double area = polygon_area(surface.polygon);
-    for (const auto& contour : surface.additional_contours)
+    double area = 0;
+    for (const auto& contour : surface.outline->polygons())
         area += polygon_area(contour);
     return area;
 }
@@ -92,15 +92,16 @@ bool point_in_polygon(const edb::Polygon& polygon, edb::Point point) {
 }
 
 bool material_at(const edb::Surface& surface, edb::Point point) {
-    bool material = point_in_points(hull_points(surface.polygon), point);
-    // 孔洞按曝光顺序从已有材料中清除，随后附加岛重新加回。
-    for (unsigned int h = 0; h < surface.polygon.holes(); ++h)
-        if (point_in_points(hole_points(surface.polygon, h), point))
-            material = false;
-    for (const auto& island : surface.additional_contours)
-        if (point_in_polygon(island, point))
-            material = true;
-    return material;
+    for (const auto& island : surface.outline->polygons()) {
+        if (!point_in_points(hull_points(island), point))
+            continue;
+        bool in_hole = false;
+        for (unsigned h = 0; h < island.holes(); ++h)
+            in_hole |= point_in_points(hole_points(island, h), point);
+        if (!in_hole)
+            return true;
+    }
+    return false;
 }
 
 void make_tgz(const fs::path& root, const fs::path& archive_path) {
@@ -151,19 +152,21 @@ TEST(Importer, I01_ImportF1Directory) {
     ASSERT_NE(step, nullptr);
     EXPECT_EQ(step->name, "pcb");
     EXPECT_TRUE(step->profile_complete);
-    EXPECT_EQ(step->profiles.size(), 1u);
+    const auto* profiles = view.profiles_of(step->header.id);
+    ASSERT_TRUE(profiles);
+    ASSERT_EQ(profiles->size(), 1u);
     EXPECT_EQ(view.root_step(), steps->front());
 
     // 板框 20×10，含 2×2 开窗：净板面积 196 mm²。
-    const auto board_area = polygon_area(step->profiles.front());
+    const auto board_area = surface_area(*view.find<edb::Surface>(profiles->front()));
     EXPECT_NEAR(board_area, 196.0, 1e-6);
 
     // 顶层净铜 4×4 − 2×2 + 1×1 = 13 mm²。
     const auto* top = find_surface(view, "top");
     ASSERT_NE(top, nullptr);
     EXPECT_NEAR(surface_area(*top), 13.0, 1e-6);
-    EXPECT_EQ(top->polygon.holes(), 1u);
-    EXPECT_EQ(top->additional_contours.size(), 1u);
+    EXPECT_EQ(top->outline->islands().front().holes.size(), 1u);
+    EXPECT_EQ(top->outline->islands().size(), 2u);
 
     // G02 命中：孔内空白、铜岛、外边界两侧。
     EXPECT_FALSE(material_at(*top, edb::Point{157500, 50000}));  // (15.75, 5)
@@ -233,6 +236,50 @@ TEST(Importer, I01_ImportF1Directory) {
 }
 
 // I01 F2：STEP-REPEAT 四单元；单实例 +1 mm 命中 x=3/34/63/93，撤销/重做跟随。
+TEST(Importer, StandardSymbolsPreserveArcsAndRejectImpossibleDimensions) {
+    const auto root = fixture::make_f1("standard_symbols");
+    fixture::write_file(root / "steps" / "pcb" / "layers" / "top" / "features",
+        "UNITS=MM\n$1 oval500x1500\n$2 rect2000x1000xr250x12\n$3 ths1600x800x0x4x200\n"
+        "$4 rect1000x500xr400\n$5 ths1000x1200x0x4x100\n$6 r0\n"
+        "P 1 1 1 P 0 0;\nP 2 2 2 P 0 0;\nP 3 3 3 P 0 0;\n"
+        "P 4 4 4 P 0 0;\nP 5 5 5 P 0 0;\nP 6 6 6 P 0 0;\n");
+    edb::PcbDocument doc;
+    const auto result = io::import_odb_directory(doc, root);
+    ASSERT_TRUE(result.ok) << result.error;
+    const auto view = doc.read();
+    const auto* refs = view.by_layer("top");
+    ASSERT_NE(refs, nullptr);
+    ASSERT_EQ(refs->size(), 6u);
+    for (const auto& ref : *refs) {
+        const auto* flash = view.find<edb::Flash>(ref.id);
+        ASSERT_NE(flash, nullptr);
+        const auto* symbol = view.find<edb::SymbolDefinition>(flash->symbol_id);
+        ASSERT_NE(symbol, nullptr);
+        const auto ordinal = flash->header.draw_order;
+        if (ordinal == 3 || ordinal == 4) {
+            EXPECT_FALSE(symbol->decode_ok);
+            EXPECT_FALSE(symbol->diagnostic.empty());
+            continue;
+        }
+        ASSERT_TRUE(symbol->decode_ok) << symbol->name;
+        if (ordinal == 5) {
+            EXPECT_TRUE(symbol->zero_aperture());
+            continue;
+        }
+        ASSERT_EQ(symbol->exposures.size(), 1u);
+        const auto& outline = symbol->exposures.front().outline;
+        ASSERT_TRUE(outline);
+        ASSERT_EQ(outline->islands().size(), ordinal == 2 ? 4u : 1u);
+        if (ordinal == 0)
+            EXPECT_EQ(outline->bbox(), edb::Box(-2500, -7500, 2500, 7500));
+        const auto& ring = outline->islands().front().outer;
+        const auto arcs = std::count_if(ring.begin(), ring.end(), [](const auto& part) {
+            return std::holds_alternative<edb::Arc>(part);
+        });
+        EXPECT_EQ(arcs, ordinal == 0 ? 4 : 2);
+    }
+}
+
 TEST(Importer, I01_ImportF2PanelAndInstanceEdit) {
     const auto job = fixture::make_f2();
     edb::PcbDocument doc;
@@ -247,7 +294,6 @@ TEST(Importer, I01_ImportF2PanelAndInstanceEdit) {
     const auto* root = view.find<edb::StepDefinition>(view.root_step());
     ASSERT_NE(root, nullptr);
     EXPECT_EQ(root->name, "panel");
-    ASSERT_EQ(root->instances.size(), 1u);
 
     const auto* instances = view.instances_of(root->header.id);
     ASSERT_NE(instances, nullptr);
@@ -268,22 +314,25 @@ TEST(Importer, I01_ImportF2PanelAndInstanceEdit) {
             flash_id = ref.id;
     ASSERT_TRUE(flash_id.valid());
 
+    const auto instance_id = instances->front();
+    view = {};
     const auto world_x = [&] {
         auto current = doc.read();
         std::vector<edb::Coord> xs;
-        const auto* instance = current.find<edb::StepInstance>((*instances)[0]);
+        const auto* instance = current.find<edb::StepInstance>(instance_id);
         const edb::Point local = current.find<edb::Flash>(flash_id)->location;
         for (int unit = 0; unit < static_cast<int>(instance->nx); ++unit)
-            xs.push_back(edb::transform_to_root(current, {{instance->header.id, unit, 0}}, local, flash_id).x());
+            xs.push_back(edb::transform_to_root(current, {{instance->header.id, unit, 0}}, local,
+                                                {edb::EntityType::Flash, flash_id}).x());
         return xs;
     };
     const std::vector<edb::Coord> base{30000, 330000, 630000, 930000};
     EXPECT_TRUE(world_x() == base);
 
     // 单实例移动第 2 个单元 +1 mm。
-    auto instance = *doc.read().find<edb::StepInstance>((*instances)[0]);
+    auto instance = *doc.read().find<edb::StepInstance>(instance_id);
     instance.edits.push_back(
-        edb::InstanceEdit{flash_id, 1, 0, edb::round_mm_to_coord(1), 0, 0.0});
+        edb::InstanceEdit{flash_id, 1, 0, edb::round_mm_to_coord(1), 0, 0.0, edb::EntityType::Flash});
     ASSERT_TRUE(doc.modify(instance).ok);
     EXPECT_TRUE(world_x() == (std::vector<edb::Coord>{30000, 340000, 630000, 930000}));
 
@@ -338,7 +387,7 @@ TEST(Importer, I01_NestedStepTransform) {
         const auto world = edb::transform_to_root(
             view,
             {{nested_instance->header.id, 0, 0}, {panel_instance->header.id, unit, 0}},
-            local, flash_id);
+            local, {edb::EntityType::Flash, flash_id});
         EXPECT_EQ(world.x(), edb::round_mm_to_coord(-2));
         EXPECT_EQ(world.y(), edb::round_mm_to_coord(-(3 + 30 * unit)));
     }
@@ -383,7 +432,7 @@ TEST(Importer, F5_RealSamplesIfPresent) {
         EXPECT_GT(step->thickness_mm, 0.1);
         EXPECT_LT(step->thickness_mm, 20.0);
         EXPECT_TRUE(step->profile_complete);
-        EXPECT_GT(step->machining.size(), 0u);
+        ASSERT_NE(view.drills_of(step->header.id), nullptr);
         EXPECT_FALSE(view.sources().fingerprint().empty());
         EXPECT_EQ(view.sources().fingerprint().size(), 64u);
         EXPECT_EQ(view.sources().failed_count(), 0u);
@@ -397,9 +446,9 @@ TEST(Importer, F5_RealSamplesIfPresent) {
                 const auto* layer = view.find<edb::LayerDefinition>(id);
                 if (!layer)
                     continue;
-                const bool copper = layer->matrix_type == "SIGNAL" ||
-                                    layer->matrix_type == "MIXED" ||
-                                    layer->matrix_type == "POWER_GROUND";
+                const bool copper = layer->matrix_type == edb::LayerType::Signal ||
+                                    layer->matrix_type == edb::LayerType::Mixed ||
+                                    layer->matrix_type == edb::LayerType::PowerGround;
                 if (!copper)
                     continue;
                 const auto* refs = view.by_layer(layer->name);
@@ -468,16 +517,15 @@ TEST(Importer, F5_RealSamplesIfPresent) {
                 found = true;
         EXPECT_TRUE(found);
 
-        // 真实数据上的编辑、快照隔离、撤销/重做与保存点。
+        // 真实数据上的编辑、撤销/重做与保存点。
         const auto old_x = flash->location.x();
         auto edited = *flash;
         edited.location = edb::Point(edited.location.x() + edb::round_mm_to_coord(1.0), edited.location.y());
+        view = {};
         const auto commit = doc.modify(edited, "real-data-test");
         ASSERT_TRUE(commit.ok) << commit.error;
         ASSERT_NE(doc.read().find<edb::Flash>(flash_id), nullptr);
         EXPECT_EQ(doc.read().find<edb::Flash>(flash_id)->location.x(), old_x + edb::round_mm_to_coord(1.0));
-        // 旧读视图固定旧值。
-        EXPECT_EQ(view.find<edb::Flash>(flash_id)->location.x(), old_x);
         EXPECT_TRUE(doc.dirty());
         ASSERT_TRUE(doc.undo().ok);
         EXPECT_EQ(doc.read().find<edb::Flash>(flash_id)->location.x(), old_x);
@@ -546,5 +594,84 @@ TEST(Importer, I02_ArchiveFailureAndUnknown) {
         EXPECT_FALSE(unknown_result.error.empty());
         EXPECT_EQ(unknown.read().store().size(), 0u);
         EXPECT_EQ(unknown.current_revision(), 1u);
+    }
+}
+
+TEST(Importer, WrappedEasyEdaJobAndArchiveKeepOriginalEvidence) {
+    const auto job = fixture::make_f1("easyeda-no-attributes");
+    const auto wrapper = job.parent_path();
+    const auto top = job / "steps/pcb/layers/top/features";
+    const std::string features =
+        "UNITS=MM\r\n$0 r254.0\r\nA 2 0 0 2 2 2 0 P 1 Y\r\nL 0 2 0 6 0 P 1\r\nP 4 4 0 P 2 0";
+    fixture::write_file(top, features);
+    fixture::write_file(job / "steps/pcb/layers/drill/tools",
+        "UNITS=MM\nTOOLS {\n NUM=1\n SHAPE=HOLE\n TYPE= PLATED\n FINISH_SIZE=1000\n"
+        " DRILL_SIZE=1000\n ORIG_SIZE=-1\n SLOT_LENGTH=0\n FREEZE=NO\n}\n");
+    fixture::write_file(job / "steps/pcb/eda/data",
+        "HDR Designed by EasyEDA Pro\nUNITS=MM\nLYR top bot drill\nNET CC1\nPKG PAD 0 -1 -1 1 1\n");
+    fixture::write_file(job / "steps/pcb/layers/comp_+_top/components", "UNITS=MM\nCMP 0 1 1 0 N C1 CAP\n");
+    const auto archive = wrapper.parent_path() / "easyeda-no-attributes.tgz";
+    make_tgz(wrapper, archive);
+    std::string fingerprint;
+    for (const auto& source : {job, wrapper, archive}) {
+        edb::PcbDocument doc;
+        const auto result = source == archive ? io::import_odb_archive(doc, source)
+                                              : io::import_odb_directory(doc, source);
+        ASSERT_TRUE(result.ok) << result.error;
+        auto view = doc.read();
+        ASSERT_NE(view.by_layer("top"), nullptr);
+        EXPECT_EQ(view.by_layer("top")->size(), 3u);
+        EXPECT_EQ(result.components, 1u);
+        EXPECT_EQ(*view.sources().files().at("steps/pcb/layers/top/features").bytes, features);
+        if (fingerprint.empty()) fingerprint = view.sources().fingerprint();
+        EXPECT_EQ(view.sources().fingerprint(), fingerprint);
+    }
+    fixture::write_file(top, "UNITS=MM\n$0 r254\nA 1 2 invalid\n");
+    edb::PcbDocument failed;
+    const auto result = io::import_odb_directory(failed, wrapper);
+    EXPECT_FALSE(result.ok);
+    EXPECT_NE(result.error.find("steps/pcb/layers/top/features:3"), std::string::npos) << result.error;
+    EXPECT_EQ(failed.current_revision(), 1u);
+    fixture::write_file(wrapper / "other/matrix/matrix", fixture::f1_matrix());
+    fixture::write_file(wrapper / "other/steps/pcb/stephdr", fixture::stephdr_plain());
+    EXPECT_NE(io::import_odb_directory(failed, wrapper).error.find("Multiple"), std::string::npos);
+}
+
+TEST(Importer, CompressedFeaturesFromDirectoryAndArchive) {
+    const auto job = fixture::make_f1("compressed-features");
+    const auto top = job / "steps/pcb/layers/top/features";
+    const auto compressed = fs::path(top.string() + ".Z");
+    const auto text = fixture::f1_top_features();
+    {
+        std::unique_ptr<archive, decltype(&archive_write_free)> writer(archive_write_new(), archive_write_free);
+        ASSERT_EQ(archive_write_set_format_raw(writer.get()), ARCHIVE_OK);
+        ASSERT_EQ(archive_write_add_filter_compress(writer.get()), ARCHIVE_OK);
+        ASSERT_EQ(archive_write_open_filename(writer.get(), compressed.string().c_str()), ARCHIVE_OK);
+        std::unique_ptr<archive_entry, decltype(&archive_entry_free)> entry(archive_entry_new(), archive_entry_free);
+        archive_entry_set_pathname(entry.get(), "features");
+        archive_entry_set_filetype(entry.get(), AE_IFREG);
+        archive_entry_set_size(entry.get(), text.size());
+        ASSERT_EQ(archive_write_header(writer.get(), entry.get()), ARCHIVE_OK);
+        ASSERT_EQ(archive_write_data(writer.get(), text.data(), text.size()), text.size());
+        ASSERT_EQ(archive_write_close(writer.get()), ARCHIVE_OK);
+    }
+    ASSERT_TRUE(fs::remove(top));
+    const auto bundle = job.parent_path() / "compressed-features.tgz";
+    make_tgz(job, bundle);
+
+    for (const auto& source : {job, bundle}) {
+        edb::PcbDocument document;
+        const auto imported = source == job ? io::import_odb_directory(document, source)
+                                            : io::import_odb_archive(document, source);
+        ASSERT_TRUE(imported.ok) << imported.error;
+        const auto view = document.read();
+        const auto& files = view.sources().files();
+        const std::string relative = "steps/pcb/layers/top/features.Z";
+        ASSERT_EQ(files.count(relative), 1u);
+        EXPECT_EQ(*files.at(relative).text, text);
+        EXPECT_NE(*files.at(relative).bytes, text);
+        ASSERT_NE(find_surface(view, "top"), nullptr);
+        EXPECT_EQ(find_surface(view, "top")->header.source.file, relative);
+        EXPECT_FALSE(fs::exists(top));
     }
 }

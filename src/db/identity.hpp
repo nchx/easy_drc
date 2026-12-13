@@ -8,7 +8,7 @@
 //
 // 定义/实例分离：
 //   - StepDefinition 与 ODB++ Step 重复实例（StepInstance）
-//   - OccurrenceRef = 根实例 ID + 逐级稳定实例 ID 路径 + 局部 EntityId
+//   - OccurrenceRef = 根 Step + 逐级实例及阵列单元 + 局部 EntityRef
 // ============================================================================
 #ifndef EASYDRC_DB_IDENTITY_HPP
 #define EASYDRC_DB_IDENTITY_HPP
@@ -154,11 +154,23 @@ struct EntityRef {
     }
 };
 
-// ── OccurrenceRef（稳定 ID 序列，不用路径下标）────────────────────────
+struct PlacementRef {
+    EntityId instance;
+    int ix = 0;
+    int iy = 0;
+
+    bool operator==(const PlacementRef& other) const {
+        return instance == other.instance && ix == other.ix && iy == other.iy;
+    }
+    bool operator<(const PlacementRef& other) const {
+        return std::tie(instance, ix, iy) < std::tie(other.instance, other.ix, other.iy);
+    }
+};
+
 struct OccurrenceRef {
-    EntityId root;              // 根实例 ID（StepInstance）
-    std::vector<EntityId> path; // 逐级稳定实例 ID
-    EntityId local;             // 局部实体 ID
+    EntityId root;                  // 根 StepDefinition
+    std::vector<PlacementRef> path;  // 根到叶，每级包含阵列单元
+    EntityRef local;
 
     bool operator==(const OccurrenceRef& o) const {
         return root == o.root && path == o.path && local == o.local;

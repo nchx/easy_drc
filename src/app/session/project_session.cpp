@@ -4,14 +4,18 @@
 #include "db/entities.hpp"
 #include "db/feature_bounds.hpp"
 #include "db/units.hpp"
+#include "io/odb_importer.hpp"
 
+#include <QDir>
 #include <QFileInfo>
-#include <QHash>
 #include <QMetaObject>
 #include <QPointer>
+#include <QStandardPaths>
+#include <QStringList>
 #include <QTimer>
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 
 namespace easydrc::app {
 namespace {
@@ -19,33 +23,33 @@ namespace {
 using db::EntityType;
 
 bool is_panel_layer(const db::LayerDefinition& definition) {
-    if (definition.matrix_type == "DIELECTRIC")
+    if (definition.matrix_type == db::LayerType::Dielectric)
         return false;
-    if (!definition.matrix_context.empty() && definition.matrix_context != "BOARD")
+    if (definition.matrix_context == db::LayerContext::Misc)
         return false;
     return definition.valid;
 }
 
 QColor layer_color(const db::LayerDefinition& definition, int ordinal) {
-    const QString type = QString::fromStdString(definition.matrix_type).toUpper();
+    const auto type = definition.matrix_type;
     const QString name = QString::fromStdString(definition.name).toUpper();
-    if (type == "COMPONENT") return QColor("#f0b15e");
-    if (type == "SILK_SCREEN") return QColor("#9ecb63");
-    if (type == "SOLDER_PASTE") return QColor("#5fc86f");
-    if (type == "SOLDER_MASK") return QColor("#4fc7c1");
-    if (type == "POWER_GROUND") return QColor("#6f8fe0");
-    if (type == "SIGNAL")
+    if (type == db::LayerType::Component) return QColor("#f0b15e");
+    if (type == db::LayerType::SilkScreen) return QColor("#9ecb63");
+    if (type == db::LayerType::SolderPaste) return QColor("#5fc86f");
+    if (type == db::LayerType::SolderMask) return QColor("#4fc7c1");
+    if (type == db::LayerType::PowerGround) return QColor("#6f8fe0");
+    if (type == db::LayerType::Signal)
         return name.contains("BOT") || name.contains("BOTTOM") ? QColor("#d16b96")
                                                                : QColor("#7a8ee0");
-    if (type == "DRILL") return QColor("#6fc9a6");
-    if (type == "BOARD_OUTLINE" || type == "PROFILE") return QColor("#7f9bd8");
-    if (type == "ASSEMBLY") return QColor("#a189d8");
-    if (type == "DOCUMENT") return QColor("#c97f9a");
-    if (type == "MECHANICAL") return QColor("#d69a74");
-    if (type == "COMPONENT_SHAPE") return QColor("#b7d36b");
-    if (type == "COMPONENT_MARK") return QColor("#8ccf6a");
-    if (type == "PIN_SOLDERING") return QColor("#6bc7a1");
-    if (type == "ROUT") return QColor("#d8c07a");
+    if (type == db::LayerType::Drill) return QColor("#6fc9a6");
+    if (type == db::LayerType::BoardOutline || type == db::LayerType::Profile) return QColor("#7f9bd8");
+    if (type == db::LayerType::Assembly) return QColor("#a189d8");
+    if (type == db::LayerType::Document) return QColor("#c97f9a");
+    if (type == db::LayerType::Mechanical) return QColor("#d69a74");
+    if (type == db::LayerType::ComponentShape) return QColor("#b7d36b");
+    if (type == db::LayerType::ComponentMark) return QColor("#8ccf6a");
+    if (type == db::LayerType::PinSoldering) return QColor("#6bc7a1");
+    if (type == db::LayerType::Rout) return QColor("#d8c07a");
     static const QColor fallback[] = {
         QColor("#7a8ee0"), QColor("#d16b96"), QColor("#6fc9a6"), QColor("#e0b15e"),
         QColor("#9ecb63"), QColor("#4fc7c1"), QColor("#a189d8"), QColor("#d69a74"),
@@ -73,34 +77,90 @@ QString display_part(const db::Component& component) {
 ProjectSession::ProjectSession(std::shared_ptr<db::PcbDocument> document, db::EntityId step,
                                QString displayName, QString sourcePath, QString preferredLayer,
                                QObject* parent)
-    : QObject(parent), document_(std::move(document)), step_(step),
-      displayName_(std::move(displayName)), sourcePath_(std::move(sourcePath)),
-      layers_(this), tree_(this) {
-    if (document_)
-        revision_ = document_->read().revision();
+    : QObject(parent), layers_(this), tree_(this) {
+    setProject(std::move(document), step, std::move(displayName), std::move(sourcePath), preferredLayer);
+}
 
-    // 图层模型与活动层只依赖一次只读快照；Step 切换复用同一入口。
+QString ProjectSession::openProject(const QString& sourcePath, const QString& stepName,
+                                    const QString& preferredLayer, QStringList& diagnostics) {
+    const QFileInfo source(sourcePath);
+    const auto path = std::filesystem::u8path(sourcePath.toUtf8().constData());
+    const QFileInfo cacheDirectory(QStandardPaths::writableLocation(QStandardPaths::CacheLocation));
+    const auto cache = cacheDirectory.filesystemFilePath();
+    auto document = std::make_shared<db::PcbDocument>();
+    const auto result = source.isDir() ? io::import_odb_directory(*document, path, "importer", {}, cache)
+                                       : io::import_odb_archive(*document, path, "importer", {}, cache);
+    for (const auto& item : result.items)
+        if (!item.diagnostic.empty())
+            diagnostics.append(QStringLiteral("%1 — %2").arg(QString::fromStdString(item.file),
+                                                               QString::fromStdString(item.diagnostic)));
+
+    if (!result.ok)
+        return QString::fromStdString(result.error);
+    if (result.unknown_records)
+        diagnostics.append(QStringLiteral("有 %1 条记录未完整映射，请核对加工信息。").arg(result.unknown_records));
+
+    db::EntityId step;
+    {
+        const auto snapshot = document->read();
+        step = snapshot.root_step();
+        if (!stepName.isEmpty()) {
+            step = {};
+            const auto name = stepName.toStdString();
+            if (auto ids = snapshot.by_type(EntityType::StepDefinition)) {
+                for (auto id : *ids) {
+                    const auto* definition = snapshot.find<db::StepDefinition>(id);
+                    if (definition && definition->name == name) {
+                        step = id;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!snapshot.find<db::StepDefinition>(step))
+            return QStringLiteral("找不到 ODB++ Step：%1").arg(stepName);
+    }
+
+    const QString name = QFileInfo(QDir::cleanPath(sourcePath)).fileName();
+    setProject(std::move(document), step, name.isEmpty() ? QStringLiteral("未命名工程") : name,
+               sourcePath, preferredLayer);
+    return {};
+}
+
+void ProjectSession::setProject(std::shared_ptr<db::PcbDocument> document, db::EntityId step,
+                                QString displayName, QString sourcePath, const QString& preferredLayer) {
+    if (document_ && subscription_ != 0)
+        document_->unsubscribe(subscription_);
+    subscription_ = 0;
+    document_ = std::move(document);
+    step_ = step;
+    displayName_ = std::move(displayName);
+    sourcePath_ = std::move(sourcePath);
+    activeLayer_.clear();
+    viewZoom_ = 0;
+    selectionKey_.clear();
+    selectionPoints_.clear();
+    Q_EMIT selectionChanged();
+    revision_ = document_ ? document_->read().revision() : 0;
+
+    // 图层可见性只在同一工程内保留。
+    layers_.reset({}, {});
     rebuildLayers(preferredLayer);
     computeStatus();
     computeBounds();
     rebuildTree();
 
-    connect(&layers_, &LayerListModel::visibilityChanged, this,
-            [this](const QString& name, bool) {
-                if (name == activeLayer_)
-                    Q_EMIT activeLayerVisibleChanged();
-            });
-
     if (document_) {
         const QPointer<ProjectSession> guard(this);
-        subscription_ = document_->subscribe([guard](const db::DocumentChanged& event) {
+        const std::weak_ptr<db::PcbDocument> source = document_;
+        subscription_ = document_->subscribe([guard, source](const db::DocumentChanged& event) {
             if (!guard)
                 return;
             const auto revision = event.new_revision;
             QMetaObject::invokeMethod(
                 guard.data(),
-                [guard, revision] {
-                    if (!guard)
+                [guard, source, revision] {
+                    if (!guard || source.lock() != guard->document_)
                         return;
                     if (guard->revision_ == revision)
                         return;
@@ -111,6 +171,11 @@ ProjectSession::ProjectSession(std::shared_ptr<db::PcbDocument> document, db::En
                 Qt::QueuedConnection);
         });
     }
+    Q_EMIT projectChanged();
+    Q_EMIT stepChanged();
+    Q_EMIT revisionChanged();
+    if (canvas_)
+        QTimer::singleShot(0, this, &ProjectSession::fitView);
 }
 
 ProjectSession::~ProjectSession() {
@@ -129,11 +194,9 @@ QString ProjectSession::stepName() const {
     return {};
 }
 
-bool ProjectSession::activeLayerVisible() const {
-    return layers_.visibleAt(layers_.rowOf(activeLayer_));
-}
-
 QString ProjectSession::statusSummary() const {
+    if (!hasProject())
+        return QStringLiteral("未打开工程");
     return QStringLiteral("导入完成: %1 个显示对象; %2 个显示缺失 (见对象诊断)")
         .arg(visibleObjectCount_)
         .arg(missingObjectCount_);
@@ -145,28 +208,31 @@ QString ProjectSession::ruleButtonText() const {
     return ruleGroupName_ + QStringLiteral(" · ") + activeLayer_.toLower();
 }
 
-void ProjectSession::setActivePanel(const QString& panel) {
-    if (panel != QStringLiteral("工程") && panel != QStringLiteral("图层"))
-        return;
-    if (activePanel_ == panel)
-        return;
-    activePanel_ = panel;
-    Q_EMIT activePanelChanged();
-}
-
-void ProjectSession::setLeftDockVisible(bool visible) {
-    if (leftDockVisible_ == visible)
-        return;
-    leftDockVisible_ = visible;
-    Q_EMIT leftDockVisibleChanged();
-}
-
 void ProjectSession::setUnit(const QString& unit) {
     const QString normalized = unit.trimmed();
-    if (normalized.isEmpty() || unit_ == normalized)
+    if ((normalized != QStringLiteral("mm") && normalized != QStringLiteral("mil") &&
+         normalized != QStringLiteral("inch")) || unit_ == normalized)
         return;
     unit_ = normalized;
     Q_EMIT unitChanged();
+}
+
+double ProjectSession::unitsPerMm() const {
+    if (unit_ == QStringLiteral("inch")) return 1.0 / 25.4;
+    if (unit_ == QStringLiteral("mil")) return 1.0 / 0.0254;
+    return 1.0;
+}
+
+double ProjectSession::viewZoom() const {
+    return canvas_ ? canvas_->zoom() : viewZoom_;
+}
+
+void ProjectSession::setLinked(bool linked) {
+    if (linked_ == linked)
+        return;
+    linked_ = linked;
+    Q_EMIT linkedChanged();
+    focusSelection();
 }
 
 void ProjectSession::setRuleGroup(const QString& name) {
@@ -180,15 +246,34 @@ void ProjectSession::attachCanvas(QObject* canvas) {
     auto* layer = qobject_cast<view::Canvas*>(canvas);
     if (canvas_ == layer)
         return;
+    if (canvas_) {
+        disconnect(canvas_, &view::Canvas::viewChanged, this, &ProjectSession::cameraChanged);
+        if (hasProject()) {
+            viewCenter_ = canvas_->center();
+            viewZoom_ = canvas_->zoom();
+        }
+    }
     canvas_ = layer;
-    bindCanvas();
+    if (canvas_)
+        connect(canvas_, &view::Canvas::viewChanged, this, &ProjectSession::cameraChanged);
     Q_EMIT canvasAttachedChanged();
+    Q_EMIT cameraChanged();
 }
 
-void ProjectSession::bindCanvas() {
-    if (!canvas_ || !document_)
+void ProjectSession::restoreView() {
+    if (!canvas_)
         return;
-    canvas_->bind(document_, step_, activeLayer_.toStdString());
+    if (viewZoom_ > 0)
+        canvas_->camera(viewCenter_, viewZoom_);
+    else if (!boardBounds_.isEmpty())
+        fitView();
+    else
+        canvas_->camera({}, 10);
+}
+
+void ProjectSession::bindLayer(QObject* canvas, const QString& layerName) {
+    if (auto* layer = qobject_cast<view::Canvas*>(canvas); layer && document_)
+        layer->bind(document_, step_, layerName.toStdString());
 }
 
 void ProjectSession::fitView() {
@@ -206,9 +291,7 @@ void ProjectSession::activateLayer(int row) {
         return;
     layers_.setActive(name);
     activeLayer_ = name;
-    bindCanvas();
     Q_EMIT activeLayerChanged();
-    Q_EMIT activeLayerVisibleChanged();
     Q_EMIT ruleChanged();
 }
 
@@ -233,73 +316,164 @@ void ProjectSession::toggleTreeNode(int row) {
 }
 
 void ProjectSession::activateStep(const QString& name) {
-    const auto snapshot = view();
     db::EntityId target;
-    if (auto ids = snapshot.by_type(EntityType::StepDefinition)) {
-        for (auto id : *ids) {
-            const auto* definition = snapshot.find<db::StepDefinition>(id);
-            if (definition && definition->name == name.toStdString()) {
-                target = id;
-                break;
+    {
+        const auto snapshot = view();
+        if (auto ids = snapshot.by_type(EntityType::StepDefinition)) {
+            for (auto id : *ids) {
+                const auto* definition = snapshot.find<db::StepDefinition>(id);
+                if (definition && definition->name == name.toStdString()) {
+                    target = id;
+                    break;
+                }
             }
         }
     }
-    if (!target.valid() || target == step_)
+    if (!target.valid())
         return;
-    step_ = target;
+    selectionKey_.clear();
+    selectionPoints_.clear();
+    Q_EMIT selectionChanged();
+    setStep(target);
+    tree_.setSelected(QStringLiteral("step:") + name);
+}
+
+void ProjectSession::setStep(db::EntityId step) {
+    if (!step.valid() || step == step_)
+        return;
+    step_ = step;
     rebuildLayers();
     computeStatus();
     computeBounds();
-    tree_.setSelected(QStringLiteral("step:") + name);
     tree_.setBadge(QStringLiteral("job"), revisionLabel());
     Q_EMIT stepChanged();
     Q_EMIT statusChanged();
-    bindCanvas();
-    QTimer::singleShot(0, this, &ProjectSession::fitView);
+    fitView();
+}
+
+void ProjectSession::selectTreeObject(const QString& key) {
+    const auto fields = key.split(QLatin1Char(':'));
+    if (fields.size() != 3)
+        return;
+    bool slotOk = false, generationOk = false;
+    const db::EntityId id(fields[1].toUInt(&slotOk), fields[2].toUInt(&generationOk));
+    if (!slotOk || !generationOk)
+        return;
+
+    db::EntityId step;
+    db::Box bounds;
+    QVariantList points;
+    {
+        const auto snapshot = view();
+        const auto addPoint = [&](db::Point point) {
+            bounds += db::Box(point, point);
+            points.append(QPointF(db::coord_to_mm(point.x()), db::coord_to_mm(point.y())));
+        };
+        if (fields[0] == QStringLiteral("component")) {
+            const auto* component = snapshot.find<db::Component>(id);
+            if (!component) return;
+            step = component->header.definition_id;
+            addPoint(component->location);
+            for (auto pinId : snapshot.pins_for_component(id))
+                if (const auto* pin = snapshot.find<db::Pin>(pinId))
+                    bounds += db::Box(pin->location, pin->location);
+        } else if (fields[0] == QStringLiteral("net")) {
+            const auto* net = snapshot.find<db::NetIntent>(id);
+            if (!net) return;
+            step = net->header.definition_id;
+            for (const auto& point : net->points) addPoint(point.location);
+            for (const auto& ref : snapshot.objects_for_net(id)) {
+                if (ref.type == EntityType::Pin) {
+                    if (const auto* pin = snapshot.find<db::Pin>(ref.id)) addPoint(pin->location);
+                } else if (auto payload = snapshot.store().copy_payload(ref.id, ref.type)) {
+                    const auto box = db::payload_bbox(*payload, snapshot.store());
+                    if (!box.empty()) {
+                        bounds += box;
+                        if (net->points.empty()) addPoint(box.center());
+                    }
+                }
+            }
+        } else {
+            return;
+        }
+    }
+    tree_.setSelected(key);
+    selectionKey_ = key;
+    selectionStep_ = step;
+    selectionPoints_ = std::move(points);
+    if (!bounds.empty()) {
+        selectionBounds_ = QRectF(QPointF(db::coord_to_mm(bounds.left()), db::coord_to_mm(bounds.bottom())),
+                                  QPointF(db::coord_to_mm(bounds.right()), db::coord_to_mm(bounds.top())));
+    }
+    Q_EMIT selectionChanged();
+    focusSelection();
+}
+
+void ProjectSession::focusSelection() {
+    if (!linked_ || selectionKey_.isEmpty())
+        return;
+    setStep(selectionStep_);
+    if (!canvas_ || selectionPoints_.isEmpty())
+        return;
+    double zoom = canvas_->zoom();
+    if (selectionBounds_.width() > 0)
+        zoom = std::min(zoom, canvas_->width() * 0.8 / selectionBounds_.width());
+    if (selectionBounds_.height() > 0)
+        zoom = std::min(zoom, canvas_->height() * 0.8 / selectionBounds_.height());
+    canvas_->camera(selectionBounds_.center(), zoom);
 }
 
 void ProjectSession::rebuildLayers(const QString& preferred) {
-    const auto snapshot = view();
     QVector<LayerEntry> entries;
-
-    QHash<QString, int> counts;
-    for (auto type : {EntityType::LineStroke, EntityType::ArcStroke, EntityType::Flash,
-                      EntityType::Surface}) {
-        if (auto refs = snapshot.by_type(type)) {
-            for (auto id : *refs) {
-                const auto* header = static_cast<const db::FeatureHeader*>(
-                    snapshot.store().payload(id, type));
-                if (!header || header->definition_id != step_)
-                    continue;
-                ++counts[QString::fromStdString(header->layer)];
-            }
+    {
+        const auto snapshot = view();
+        std::set<db::EntityId> visited;
+        std::vector<db::EntityId> remaining{step_};
+        while (!remaining.empty()) {
+            const auto step = remaining.back();
+            remaining.pop_back();
+            if (!visited.insert(step).second)
+                continue;
+            if (const auto* children = snapshot.instances_of(step))
+                for (auto id : *children)
+                    if (const auto* child = snapshot.find<db::StepInstance>(id))
+                        remaining.push_back(child->step_definition_id);
         }
-    }
-
-    if (auto ids = snapshot.by_type(EntityType::LayerDefinition)) {
-        struct Ordered {
-            const db::LayerDefinition* definition;
-            int ordinal;
+        const auto drawable = [](db::EntityRef ref) {
+            return ref.type == EntityType::LineStroke || ref.type == EntityType::ArcStroke ||
+                   ref.type == EntityType::Flash || ref.type == EntityType::Surface;
         };
-        QVector<Ordered> ordered;
-        for (auto id : *ids) {
-            const auto* definition = snapshot.find<db::LayerDefinition>(id);
-            if (definition && is_panel_layer(*definition))
-                ordered.push_back({definition, static_cast<int>(ordered.size())});
-        }
-        std::stable_sort(ordered.begin(), ordered.end(), [](const Ordered& lhs, const Ordered& rhs) {
-            const auto rowOf = [](const db::LayerDefinition* d) { return d->row < 0 ? 1 << 20 : d->row; };
-            if (rowOf(lhs.definition) != rowOf(rhs.definition))
-                return rowOf(lhs.definition) < rowOf(rhs.definition);
-            return lhs.definition->name < rhs.definition->name;
-        });
-        for (const auto& item : ordered) {
-            LayerEntry entry;
-            entry.name = QString::fromStdString(item.definition->name);
-            entry.type = QString::fromStdString(item.definition->matrix_type);
-            entry.color = layer_color(*item.definition, item.ordinal);
-            entry.featureCount = counts.value(entry.name);
-            entries.push_back(entry);
+        if (auto ids = snapshot.by_type(EntityType::LayerDefinition)) {
+            struct Ordered {
+                const db::LayerDefinition* definition;
+                int ordinal;
+            };
+            QVector<Ordered> ordered;
+            for (auto id : *ids) {
+                const auto* definition = snapshot.find<db::LayerDefinition>(id);
+                if (definition && is_panel_layer(*definition))
+                    ordered.push_back({definition, static_cast<int>(ordered.size())});
+            }
+            std::stable_sort(ordered.begin(), ordered.end(), [](const Ordered& lhs, const Ordered& rhs) {
+                const auto rowOf = [](const db::LayerDefinition* d) { return d->row < 0 ? 1 << 20 : d->row; };
+                if (rowOf(lhs.definition) != rowOf(rhs.definition))
+                    return rowOf(lhs.definition) < rowOf(rhs.definition);
+                return lhs.definition->name < rhs.definition->name;
+            });
+            for (const auto& item : ordered) {
+                LayerEntry entry;
+                entry.name = QString::fromStdString(item.definition->name);
+                entry.type = QString::fromLatin1(db::layer_type_name(item.definition->matrix_type));
+                entry.color = layer_color(*item.definition, item.ordinal);
+                for (auto definition : visited) {
+                    if (const auto* refs = snapshot.by_layer(definition, item.definition->header.id)) {
+                        entry.featureCount += static_cast<int>(std::count_if(refs->begin(), refs->end(), drawable));
+                    } else if (const auto* refs = snapshot.by_layer(definition, item.definition->name)) {
+                        entry.featureCount += static_cast<int>(std::count_if(refs->begin(), refs->end(), drawable));
+                    }
+                }
+                entries.push_back(entry);
+            }
         }
     }
 
@@ -328,10 +502,9 @@ void ProjectSession::rebuildLayers(const QString& preferred) {
         if (active.isEmpty() && !entries.isEmpty())
             active = entries.front().name;
     }
-    layers_.reset(entries, active);
+    layers_.reset(std::move(entries), active);
     activeLayer_ = layers_.activeName();
     Q_EMIT activeLayerChanged();
-    Q_EMIT activeLayerVisibleChanged();
     Q_EMIT ruleChanged();
 }
 
@@ -352,7 +525,7 @@ void ProjectSession::computeStatus() {
             const auto* symbol = snapshot.find<db::SymbolDefinition>(line->symbol_id);
             const bool swept = symbol && symbol->decode_ok &&
                                symbol->shape != db::SymbolDefinition::Shape::Circle;
-            if (!swept && !(line->width_mm > 0))
+            if (!swept && !(symbol && symbol->zero_aperture()) && !(db::circular_width(line->width_mm, symbol) > 0))
                 ++missing;
         }
     }
@@ -362,7 +535,8 @@ void ProjectSession::computeStatus() {
             if (!arc || !stepMatches(arc->header))
                 continue;
             ++objects;
-            if (!(arc->width_mm > 0))
+            const auto* symbol = snapshot.find<db::SymbolDefinition>(arc->symbol_id);
+            if (!(db::circular_width(arc->width_mm, symbol) > 0) && !(symbol && symbol->decode_ok))
                 ++missing;
         }
     }
@@ -395,9 +569,7 @@ void ProjectSession::computeStatus() {
 void ProjectSession::computeBounds() {
     const auto snapshot = view();
     boardBounds_ = QRectF();
-    const auto* step = snapshot.find<db::StepDefinition>(step_);
-    if (step && !step->profile_bbox.empty()) {
-        const auto& box = step->profile_bbox;
+    if (const auto box = snapshot.profile_bounds(step_); !box.empty()) {
         boardBounds_ = QRectF(db::coord_to_mm(box.left()), db::coord_to_mm(box.bottom()),
                               db::coord_to_mm(box.right()) - db::coord_to_mm(box.left()),
                               db::coord_to_mm(box.top()) - db::coord_to_mm(box.bottom()));
@@ -440,14 +612,8 @@ void ProjectSession::computeBounds() {
             const auto* arc = snapshot.find<db::ArcStroke>(id);
             if (!arc || arc->header.definition_id != step_)
                 continue;
-            const double radius = std::hypot(double(arc->arc.start.x() - arc->arc.center.x()),
-                                             double(arc->arc.start.y() - arc->arc.center.y()));
-            const double reach = radius + arc->width_mm * db::kUnitsPerMm / 2.0;
-            const auto left = db::bounded_coord(arc->arc.center.x() - reach);
-            const auto right = db::bounded_coord(arc->arc.center.x() + reach);
-            const auto bottom = db::bounded_coord(arc->arc.center.y() - reach);
-            const auto top = db::bounded_coord(arc->arc.center.y() + reach);
-            add(db::Box(left, bottom, right, top));
+            const auto* symbol = snapshot.find<db::SymbolDefinition>(arc->symbol_id);
+            add(db::arc_bounds(*arc, symbol));
         }
     }
     if (!box.empty()) {
@@ -458,7 +624,11 @@ void ProjectSession::computeBounds() {
 }
 
 void ProjectSession::rebuildTree() {
-    const auto snapshot = view();
+    if (!hasProject()) {
+        tree_.setRoots({});
+        return;
+    }
+    auto snapshot = view();
     using Node = ProjectTreeModel::Node;
 
     QVector<Node> roots;
@@ -485,12 +655,14 @@ void ProjectSession::rebuildTree() {
         }
     }
     std::sort(stepNames.begin(), stepNames.end());
+    const auto* active = snapshot.find<db::StepDefinition>(step_);
+    const auto activeName = active ? QString::fromStdString(active->name) : QString{};
     for (const auto& name : stepNames) {
         Node node;
         node.label = name;
         node.kind = QStringLiteral("step");
         node.key = QStringLiteral("step:") + name;
-        node.selected = name == stepName();
+        node.selected = name == activeName;
         node.dot = true;
         steps.children.push_back(node);
     }
@@ -527,7 +699,8 @@ void ProjectSession::rebuildTree() {
                 continue;
             node.detail = display_part(*component);
             node.kind = QStringLiteral("item");
-            node.key = QStringLiteral("component:") + node.label;
+            node.key = QStringLiteral("component:%1:%2").arg(component->header.id.slot)
+                                                        .arg(component->header.id.generation);
             components.children.push_back(node);
         }
     }
@@ -536,18 +709,19 @@ void ProjectSession::rebuildTree() {
 
     Node nets = group(QStringLiteral("网络"), QStringLiteral("nets"));
     if (auto ids = snapshot.by_type(EntityType::NetIntent)) {
-        QVector<QString> names;
+        QVector<const db::NetIntent*> items;
         for (auto id : *ids)
             if (const auto* net = snapshot.find<db::NetIntent>(id))
                 if (!net->net_name.empty())
-                    names.push_back(QString::fromStdString(net->net_name));
-        std::sort(names.begin(), names.end());
-        names.erase(std::unique(names.begin(), names.end()), names.end());
-        for (const auto& name : names) {
+                    items.push_back(net);
+        std::sort(items.begin(), items.end(), [](const db::NetIntent* lhs, const db::NetIntent* rhs) {
+            return lhs->net_name < rhs->net_name;
+        });
+        for (const auto* net : items) {
             Node node;
-            node.label = name;
+            node.label = QString::fromStdString(net->net_name);
             node.kind = QStringLiteral("item");
-            node.key = QStringLiteral("net:") + name;
+            node.key = QStringLiteral("net:%1:%2").arg(net->header.id.slot).arg(net->header.id.generation);
             nets.children.push_back(node);
         }
     }
@@ -616,6 +790,7 @@ void ProjectSession::rebuildTree() {
 
     job.children = {steps, components, nets, models, references, constraints};
     roots.push_back(job);
+    snapshot = {};
     tree_.setRoots(roots);
 }
 

@@ -1,15 +1,8 @@
 import QtQuick
-import EasyDRC 1.0
-BoardLayer {
+FilmLayer {
     id: board
     width: 960
     height: 680
-    layer.enabled: true
-    layer.effect: ShaderEffect {
-        property var source
-        property real negative: board.negativeFilm ? 1 : 0
-        fragmentShader: "qrc:/pcb/shaders/film.frag.qsb"
-    }
     MouseArea {
         anchors.fill: parent
         property point last

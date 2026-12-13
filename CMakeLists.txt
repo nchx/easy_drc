@@ -1,12 +1,3 @@
-# ============================================================================
-# EasyDRC 第一阶段 · db / ODB++ 内核
-#
-# 构建方案与 EasyDRC 保持一致：
-#   - CMake >= 3.25，C++17，MSVC v143 x64，/MD(D)
-#   - 第三方 SDK 通过 Config 包发现：OdbDesign Core + KLayout db
-#   - 3rdParty/klayout、3rdParty/OdbDesign 以 git submodule 引入
-#   - 可用 scripts/build_klayout_sdk.ps1、build_odbdesign_sdk.ps1 构建 SDK
-# ============================================================================
 cmake_minimum_required(VERSION 3.25)
 
 if(POLICY CMP0091)

@@ -67,6 +67,13 @@ struct ChangeSet {
     std::vector<std::string> affected_layers;
     std::vector<std::string> affected_nets;
     std::vector<EntityId> affected_definitions;
+    struct DependentGeometry {
+        EntityRef ref;
+        EntityId step;
+        LayerId layer;
+        Box old_bbox, new_bbox;
+    };
+    std::vector<DependentGeometry> dependent_geometry;
     std::shared_ptr<const SourceRecordStore> before_sources, after_sources;
 };
 
@@ -100,6 +107,13 @@ struct DocumentChanged {
     struct ObjectChange {
         ChangeEntry::Op op;
         EntityRef ref;
+        ChangeImpact impact = ChangeImpact::None;
+        struct Location {
+            EntityId step;
+            LayerId layer;
+            Box bounds;
+        };
+        Location before, after;
     };
     std::vector<ObjectChange> objects;
     bool replaced = false;

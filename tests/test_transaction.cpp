@@ -3,6 +3,8 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <future>
 #include <stdexcept>
 #include <thread>
 
@@ -118,9 +120,7 @@ TEST(Transaction, C02_UndoRedoAndSavePoint) {
 
     // 空操作不进入历史。
     const auto history_before = doc.history_entries();
-    const auto* ids = doc.read().by_type(edb::EntityType::LineStroke);
-    ASSERT_NE(ids, nullptr);
-    auto same = *doc.read().find<edb::LineStroke>((*ids)[0]);
+    auto same = *doc.read().find<edb::LineStroke>(first);
     ASSERT_TRUE(doc.modify(same).ok);
     EXPECT_EQ(doc.history_entries(), history_before);
 
@@ -133,36 +133,42 @@ TEST(Transaction, C02_UndoRedoAndSavePoint) {
     EXPECT_TRUE(doc.dirty());
 }
 
-// C03 多文档并发：旧读视图固定旧版；关闭文档后存量读者仍可查询。
-TEST(Transaction, C03_SnapshotIsolationAndClose) {
+// C03: shared readers block writes; a closing document drains its active readers.
+TEST(Transaction, C03_ReadLockAndClose) {
+    using namespace std::chrono_literals;
     edb::PcbDocument a;
     edb::PcbDocument b;
     ASSERT_TRUE(a.insert(line(0)).ok);
     ASSERT_TRUE(b.insert(line(0)).ok);
     const auto a_id = only_line(a.read());
     const auto b_id = only_line(b.read());
-    ASSERT_EQ(a_id, b_id); // 不同文档可有相同局部 ID
+    ASSERT_EQ(a_id, b_id);
 
-    auto old = a.read();
-    const auto old_revision = old.revision();
-    ASSERT_EQ(old.find<edb::LineStroke>(a_id)->width_mm, 0.2);
-
-    auto edited = *a.read().find<edb::LineStroke>(a_id);
+    auto guard = a.read();
+    auto edited = *guard.find<edb::LineStroke>(a_id);
     edited.width_mm = 0.8;
-    ASSERT_TRUE(a.modify(edited).ok);
-    EXPECT_EQ(old.find<edb::LineStroke>(a_id)->width_mm, 0.2);
-    EXPECT_EQ(a.read().find<edb::LineStroke>(a_id)->width_mm, 0.8);
-    EXPECT_EQ(old.revision(), old_revision);
-    EXPECT_EQ(b.read().find<edb::LineStroke>(b_id)->width_mm, 0.2);
+    EXPECT_THROW(a.modify(edited), std::logic_error);
 
+    std::promise<void> started;
+    auto writer = std::async(std::launch::async, [&] {
+        started.set_value();
+        return a.modify(edited);
+    });
+    started.get_future().wait();
+    EXPECT_EQ(writer.wait_for(30ms), std::future_status::timeout);
+    EXPECT_EQ(guard.find<edb::LineStroke>(a_id)->width_mm, 0.2);
+    EXPECT_EQ(b.read().find<edb::LineStroke>(b_id)->width_mm, 0.2);
+    guard = {};
+    ASSERT_TRUE(writer.get().ok);
+    EXPECT_EQ(a.read().find<edb::LineStroke>(a_id)->width_mm, 0.8);
+
+    guard = a.read();
     a.close();
     EXPECT_EQ(a.state(), edb::DocumentAccess::State::Closing);
-    // 存量读视图仍完成查询。
-    ASSERT_NE(old.find<edb::LineStroke>(a_id), nullptr);
-    EXPECT_EQ(old.find<edb::LineStroke>(a_id)->width_mm, 0.2);
-    old = edb::ReadView{};
-    EXPECT_EQ(a.state(), edb::DocumentAccess::State::Closed);
     EXPECT_THROW(a.read(), std::runtime_error);
+    EXPECT_EQ(guard.find<edb::LineStroke>(a_id)->width_mm, 0.8);
+    guard = {};
+    EXPECT_EQ(a.state(), edb::DocumentAccess::State::Closed);
 
     // 工作区注册表。
     edb::Workspace workspace;
@@ -178,6 +184,50 @@ TEST(Transaction, C03_SnapshotIsolationAndClose) {
 }
 
 // 定义级 vs 单实例：稀疏覆盖只影响命中的实例。
+TEST(Transaction, SpatialCandidatesMatchRebuildAcrossCellBoundaries) {
+    edb::PcbDocument doc;
+    auto store = std::make_shared<edb::Store>();
+    edb::Drill hole;
+    hole.kind = edb::DrillKind::Through;
+    hole.location = {999000, 20};
+    hole.diameter_mm = 1;
+    const auto id = store->add(hole);
+    const auto root = store->add(edb::StepDefinition{});
+    edb::StepInstance instance;
+    instance.header.definition_id = root;
+    instance.step_definition_id = store->add(edb::StepDefinition{});
+    const auto iid = store->add(instance);
+    ASSERT_TRUE(doc.adopt(std::move(store), {}, {}).ok);
+    const auto check = [&](int x, bool expected) {
+        const auto view = doc.read();
+        const edb::Box window(x, 10, x + 100, 30);
+        const auto hits = view.query_bbox(window);
+        EXPECT_EQ(hits, edb::build_indexes(view.store())->spatial.query(window));
+        EXPECT_EQ(std::count(hits.begin(), hits.end(), (edb::EntityRef{edb::EntityType::Drill, id})),
+                  expected ? 1 : 0);
+    };
+    check(1000100, true);
+    hole = *doc.read().find<edb::Drill>(id);
+    hole.location = {-1001000, 20};
+    hole.kind = edb::DrillKind::Slot;
+    hole.diameter_mm = 0;
+    hole.slot_width_mm = 0.1;
+    hole.slot_height_mm = 2;
+    hole.rotation_deg = 45;
+    ASSERT_TRUE(doc.modify(hole).ok);
+    check(1000100, false);
+    check(-999900, true);
+    ASSERT_TRUE(doc.undo().ok);
+    check(1000100, true);
+    check(-999900, false);
+    ASSERT_TRUE(doc.redo().ok);
+    check(-999900, true);
+    instance = *doc.read().find<edb::StepInstance>(iid);
+    instance.origin = {3000000, 10};
+    ASSERT_TRUE(doc.modify(instance).ok);
+    check(3000000, false);
+}
+
 TEST(Transaction, C04_DefinitionAndInstanceEdit) {
     edb::PcbDocument doc;
     edb::StepDefinition panel;
@@ -212,7 +262,8 @@ TEST(Transaction, C04_DefinitionAndInstanceEdit) {
     const auto world = [&](int unit, const edb::StepInstance& step) {
         (void)step;
         const edb::Point local = doc.read().find<edb::Flash>(pad_id)->location;
-        return edb::transform_to_root(doc.read(), {{instance_id, unit, 0}}, local, pad_id);
+        return edb::transform_to_root(doc.read(), {{instance_id, unit, 0}}, local,
+                                      {edb::EntityType::Flash, pad_id});
     };
     EXPECT_EQ(world(0, *doc.read().find<edb::StepInstance>(instance_id)).x(),
               edb::round_mm_to_coord(3));
@@ -223,9 +274,13 @@ TEST(Transaction, C04_DefinitionAndInstanceEdit) {
 
     // 单实例 +1 mm：仅第 2 个单元改变。
     auto step = *doc.read().find<edb::StepInstance>(instance_id);
+    auto ambiguous = step;
+    ambiguous.edits.push_back({pad_id, 1, 0, 10000, 0, 0.0});
+    EXPECT_FALSE(doc.modify(ambiguous).ok);
     step.edits.push_back(
-        edb::InstanceEdit{pad_id, 1, 0, edb::round_mm_to_coord(1), 0, 0.0});
+        edb::InstanceEdit{pad_id, 1, 0, edb::round_mm_to_coord(1), 0, 0.0, edb::EntityType::Flash});
     ASSERT_TRUE(doc.modify(step).ok);
+    EXPECT_FALSE(doc.remove(pad_id, edb::EntityType::Flash).ok);
     EXPECT_EQ(world(0, *doc.read().find<edb::StepInstance>(instance_id)).x(),
               edb::round_mm_to_coord(3));
     EXPECT_EQ(world(1, *doc.read().find<edb::StepInstance>(instance_id)).x(),
@@ -247,4 +302,82 @@ TEST(Transaction, C04_DefinitionAndInstanceEdit) {
               edb::round_mm_to_coord(4));
     EXPECT_EQ(world(1, *doc.read().find<edb::StepInstance>(instance_id)).x(),
               edb::round_mm_to_coord(35));
+}
+
+
+TEST(Transaction, BatchedEditsUseTypedIdsAndUpdateIndexesOnce) {
+    edb::PcbDocument doc;
+    auto trace = line(0);
+    trace.header.layer = "top";
+    ASSERT_TRUE(doc.insert(trace).ok);
+    edb::Flash flash;
+    flash.header.layer = "top";
+    ASSERT_TRUE(doc.insert(flash).ok);
+    auto view = doc.read();
+    trace = *view.find<edb::LineStroke>(only_line(view));
+    flash = *view.find<edb::Flash>(view.by_type(edb::EntityType::Flash)->front());
+    ASSERT_EQ(trace.header.id, flash.header.id);
+    const auto revision = view.revision();
+    view = {};
+
+    trace.seg = edb::Edge(3000000, 0, 3000500, 100);
+    trace.header.layer = "bottom";
+    flash.location = {4000000, 0};
+    auto wide = trace;
+    wide.width_mm = 0.7;
+    const auto modify = [](auto value) {
+        edb::ChangeEntry entry;
+        entry.op = edb::ChangeEntry::Op::Modify;
+        entry.type = value.header.type;
+        entry.id = value.header.id;
+        entry.after = std::move(value);
+        return entry;
+    };
+    const edb::OperationKey key{"test", "test", "test", "batch"};
+    const auto batch = {modify(trace), modify(wide), modify(flash)};
+    size_t notifications = 0;
+    doc.subscribe([&](const edb::DocumentChanged& event) {
+        ++notifications;
+        EXPECT_EQ(event.objects.size(), 2u);
+        EXPECT_EQ(doc.current_revision(), event.new_revision);
+    });
+    ASSERT_TRUE(doc.commit(revision, key, "test", batch).ok);
+    ASSERT_TRUE(doc.commit(revision, key, "test", batch).ok);
+    EXPECT_EQ(doc.undo(key, "test").status, edb::CommitResult::Status::Conflict);
+    EXPECT_EQ(notifications, 1u);
+    const edb::EntityRef trace_ref{edb::EntityType::LineStroke, trace.header.id};
+    const auto contains = [&](const std::vector<edb::EntityRef>& refs) {
+        return std::find(refs.begin(), refs.end(), trace_ref) != refs.end();
+    };
+    {
+        const auto current = doc.read();
+        EXPECT_DOUBLE_EQ(current.find<edb::LineStroke>(trace.header.id)->width_mm, 0.7);
+        EXPECT_FALSE(contains(*current.by_layer({}, "top")));
+        EXPECT_TRUE(contains(*current.by_layer({}, "bottom")));
+        EXPECT_FALSE(contains(current.query_bbox(edb::Box(-100, -100, 100, 100))));
+        EXPECT_TRUE(contains(current.query_bbox(trace.seg.bbox())));
+        const auto rebuilt = edb::build_indexes(current.store());
+        EXPECT_EQ(rebuilt->spatial.query(trace.seg.bbox()), current.query_bbox(trace.seg.bbox()));
+    }
+    ASSERT_TRUE(doc.undo().ok);
+    EXPECT_TRUE(contains(doc.read().query_bbox(edb::Box(-100, -100, 100, 100))));
+    EXPECT_FALSE(contains(doc.read().query_bbox(trace.seg.bbox())));
+    ASSERT_TRUE(doc.redo().ok);
+    EXPECT_EQ(notifications, 3u);
+}
+
+TEST(Transaction, RecursiveStepEditRollsBackAndCannotBeUndone) {
+    edb::PcbDocument doc;
+    edb::StepDefinition board;
+    board.name = "pcb";
+    ASSERT_TRUE(doc.insert(board).ok);
+    const auto step = doc.current_root_step();
+    edb::StepInstance cycle;
+    cycle.header.definition_id = step;
+    cycle.step_definition_id = step;
+    const auto revision = doc.current_revision();
+    EXPECT_FALSE(doc.insert(cycle).ok);
+    EXPECT_EQ(doc.current_revision(), revision);
+    EXPECT_EQ(doc.read().instances_of(step), nullptr);
+    EXPECT_EQ(doc.history_size(), 1u);
 }

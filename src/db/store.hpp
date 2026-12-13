@@ -2,8 +2,7 @@
 // easydrc/db/store.hpp — 多类型对象池集合（技术方案 §3）
 //
 // Store 是“分类型池”的聚合：每种载荷类型一个 Pool<T>。
-// 快照语义：clone() 只复制池对象与槽表，块数据通过 shared_ptr 共享；
-// 写者第一次触及某个池/块时才复制（copy-on-write）。
+// Store 独占全部对象池，写操作在文档独占锁下执行。
 // ============================================================================
 #ifndef EASYDRC_DB_STORE_HPP
 #define EASYDRC_DB_STORE_HPP
@@ -26,13 +25,6 @@ class Store {
 
     Store(const Store&) = delete;
     Store& operator=(const Store&) = delete;
-
-    // 创建可写副本：复制槽表/空闲链，共享数据块。
-    std::shared_ptr<Store> clone() const {
-        auto copy = std::shared_ptr<Store>(new Store(PrivateTag{}, config_));
-        copy->pools_ = pools_;
-        return copy;
-    }
 
     const PoolConfig& config() const {
         return config_;
@@ -110,7 +102,6 @@ class Store {
     template <class T>
     Pool<T>& typed_mutable() {
         auto index = *type_index(entity_type_of<T>::value);
-        ensure_writable(index);
         return *static_cast<Pool<T>*>(pools_[index].get());
     }
 
@@ -119,7 +110,6 @@ class Store {
         const auto index = type_index(type);
         if (!index)
             throw std::invalid_argument("not a payload type");
-        ensure_writable(*index);
         return *pools_[*index];
     }
     const PoolBase& pool(EntityType type) const {
@@ -128,11 +118,6 @@ class Store {
             throw std::invalid_argument("not a payload type");
         return *pools_[*index];
     }
-    std::shared_ptr<PoolBase> pool_ptr(EntityType type) const {
-        const auto index = type_index(type);
-        return index ? pools_[*index] : nullptr;
-    }
-
     size_t size() const {
         size_t n = 0;
         for (const auto& pool : pools_)
@@ -155,12 +140,11 @@ class Store {
         return n;
     }
 
-    // ── 变更（写时复制）────────────────────────────────────────────────
+    // ── 变更────────────────────────────────────────────────
     EntityId allocate(EntityType type) {
         const auto index = type_index(type);
         if (!index)
             return {};
-        ensure_writable(*index);
         return pools_[*index]->allocate();
     }
 
@@ -170,7 +154,6 @@ class Store {
         const auto index = type_index(type);
         if (!index)
             return {};
-        ensure_writable(*index);
         const EntityId id = pools_[*index]->allocate();
         mutable_header(payload).id = id;
         if (mutable_header(payload).type == EntityType::Unknown)
@@ -186,7 +169,6 @@ class Store {
         const auto index = type_index(type);
         if (!index)
             return false;
-        ensure_writable(*index);
         return pools_[*index]->insert(id, payload);
     }
 
@@ -195,7 +177,6 @@ class Store {
         const auto index = type_index(type);
         if (!index)
             return false;
-        ensure_writable(*index);
         return pools_[*index]->replace(id, payload);
     }
 
@@ -203,7 +184,6 @@ class Store {
         const auto index = type_index(type);
         if (!index)
             return false;
-        ensure_writable(*index);
         return pools_[*index]->erase(id);
     }
 
@@ -213,7 +193,6 @@ class Store {
         const auto index = type_index(type);
         if (!index)
             return false;
-        ensure_writable(*index);
         return pools_[*index]->restore(id, payload);
     }
 
@@ -221,14 +200,12 @@ class Store {
         const auto index = type_index(type);
         if (!index)
             return;
-        ensure_writable(*index);
         pools_[*index]->reserve(id);
     }
     void release(EntityId id, EntityType type) {
         const auto index = type_index(type);
         if (!index)
             return;
-        ensure_writable(*index);
         pools_[*index]->release(id);
     }
 
@@ -240,27 +217,17 @@ class Store {
     }
 
   private:
-    struct PrivateTag {};
-    Store(PrivateTag, PoolConfig config) : config_(config) {
-        make_pools<0>();
-    }
-
     template <size_t I>
     void make_pools() {
         if constexpr (I < kPayloadTypeCount) {
             using T = std::variant_alternative_t<I, EntityPayload>;
-            pools_[I] = std::make_shared<Pool<T>>(config_);
+            pools_[I] = std::make_unique<Pool<T>>(config_);
             make_pools<I + 1>();
         }
     }
 
-    void ensure_writable(size_t index) {
-        if (pools_[index].use_count() > 1)
-            pools_[index] = pools_[index]->clone();
-    }
-
     PoolConfig config_;
-    std::array<std::shared_ptr<PoolBase>, kPayloadTypeCount> pools_;
+    std::array<std::unique_ptr<PoolBase>, kPayloadTypeCount> pools_;
 };
 
 } // namespace easydrc::db

@@ -1,8 +1,7 @@
 // ============================================================================
 // easydrc/db/access.hpp — 读写令牌与关闭生命周期（技术方案 §4）
 //
-// 令牌是能力而不是线程绑定的互斥锁：一个只读任务可把读令牌共享给子任务，
-// 而不会阻塞自己的写者。关闭文档时等待存量读者释放后再回收。
+// 共享读取与独占写入。关闭文档时等待现有读写作用域结束。
 // ============================================================================
 #ifndef EASYDRC_DB_ACCESS_HPP
 #define EASYDRC_DB_ACCESS_HPP
@@ -45,27 +44,29 @@ class DocumentAccess : public std::enable_shared_from_this<DocumentAccess> {
         ~Write() {
             if (!owner)
                 return;
-            std::function<void()> released;
             {
                 std::lock_guard<std::mutex> lock(owner->mutex_);
                 if (--owner->write_depth_ == 0) {
                     owner->writer_ = {};
-                    released = owner->released;
                     owner->changed_.notify_all();
                 }
             }
-            if (released)
-                released();
             owner->finish_close();
         }
     };
     using WriteToken = std::shared_ptr<Write>;
 
-    // MVCC：读视图固定不可变修订根，因此读不阻塞写；写者之间串行。
     ReadToken read() {
         auto token = std::make_shared<Read>();
         std::unique_lock<std::mutex> lock(mutex_);
         const auto thread = std::this_thread::get_id();
+        check_open();
+        if (write_depth_ && writer_ == thread)
+            throw std::logic_error("cannot acquire a public read view while writing");
+        changed_.wait(lock, [&] {
+            return state_ != State::Open ||
+                   (!write_depth_ && (!waiting_writers_ || reader_threads_.count(thread)));
+        });
         check_open();
         ++reader_threads_[thread];
         ++readers_;
@@ -78,9 +79,13 @@ class DocumentAccess : public std::enable_shared_from_this<DocumentAccess> {
         std::unique_lock<std::mutex> lock(mutex_);
         const auto thread = std::this_thread::get_id();
         check_open();
+        if (reader_threads_.count(thread))
+            throw std::logic_error("release the read view before writing");
+        ++waiting_writers_;
         changed_.wait(lock, [&] {
-            return state_ != State::Open || writer_ == thread || !write_depth_;
+            return state_ != State::Open || writer_ == thread || (!write_depth_ && !readers_);
         });
+        --waiting_writers_;
         check_open();
         writer_ = thread;
         ++write_depth_;
@@ -106,7 +111,6 @@ class DocumentAccess : public std::enable_shared_from_this<DocumentAccess> {
         }
         finish_close();
     }
-    std::function<void()> released;
 
   private:
     void finish_close() {
@@ -129,7 +133,7 @@ class DocumentAccess : public std::enable_shared_from_this<DocumentAccess> {
     mutable std::mutex mutex_;
     std::condition_variable changed_;
     State state_ = State::Open;
-    size_t readers_ = 0, write_depth_ = 0;
+    size_t readers_ = 0, write_depth_ = 0, waiting_writers_ = 0;
     std::map<std::thread::id, size_t> reader_threads_;
     std::thread::id writer_;
     std::function<void()> closing_;

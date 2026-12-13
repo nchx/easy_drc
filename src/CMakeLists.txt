@@ -8,6 +8,12 @@ add_library(easydrc_db STATIC
     io/odb_importer.cpp
 )
 target_include_directories(easydrc_db PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+# The Windows SDK does not export parse_error::getParseInfo().
+if(WIN32)
+    target_sources(easydrc_db PRIVATE
+        "${PROJECT_SOURCE_DIR}/3rdParty/OdbDesign/OdbDesignLib/FileModel/parse_error.cpp"
+        "${PROJECT_SOURCE_DIR}/3rdParty/OdbDesign/OdbDesignLib/FileModel/parse_info.cpp")
+endif()
 # OdbDesign 的 IProtoBuffable.h 以相对名包含 Utils 头（EasyDRC SDK 布局）。
 # 注意：CMake Tools / 已有缓存可能只设置 OdbDesign_DIR 而没有 OdbDesign_ROOT，
 # 此时从 Config 包目录（<root>/lib/cmake/OdbDesign）反推 SDK 根目录。

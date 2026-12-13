@@ -1,9 +1,7 @@
 // ============================================================================
 // easydrc/db/transaction.hpp — 提交、撤销/重做与修订状态（技术方案 §4）
 //
-// 写路径：校验身份/类型/版本 → 在私有副本上应用 → 重建派生索引 →
-// 准备历史与事件 → 一次交换根。失败不推进修订，不广播事件。
-// 删除的槽在撤销历史仍可能引用时保持 reserved，撤销可原位恢复身份。
+// 写锁内暂存受影响行，原地更新，失败时逆序恢复。历史保留可恢复的槽。
 // ============================================================================
 #ifndef EASYDRC_DB_TRANSACTION_HPP
 #define EASYDRC_DB_TRANSACTION_HPP
@@ -13,6 +11,7 @@
 #include "state.hpp"
 
 #include <functional>
+#include <list>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -22,6 +21,7 @@ namespace easydrc::db {
 struct CommitRecord {
     RevisionId revision = 0;
     ChangeSet changes;
+    size_t bytes = 0;
 };
 
 class TransactionStore {
@@ -37,15 +37,13 @@ class TransactionStore {
     const Store& store() const {
         return *current_->store;
     }
-    const ChangeSet& last_change() const {
-        return last_;
-    }
     uint64_t content_fingerprint() const {
         return current_->fingerprint;
     }
     bool was_committed(const OperationKey& key) const {
         return receipts_.count(key) != 0;
     }
+    size_t history_bytes() const { return history_bytes_; }
     size_t history_size() const {
         return undo_.size();
     }
@@ -62,24 +60,20 @@ class TransactionStore {
     CommitResult install(std::shared_ptr<Store> store,
                          std::shared_ptr<const SourceRecordStore> sources,
                          RevisionId revision = 1);
+    void install(std::shared_ptr<DocumentState> prepared) noexcept;
     // 显式建立保存点基线（清空历史与去重收据）。
     void establish_baseline();
 
+    using Publish = std::function<void(const ChangeSet&)>;
     using Prepare = std::function<void(const DocumentState&, const ChangeSet&)>;
     CommitResult commit(RevisionId expected, const OperationKey& key, const std::string& actor,
                         std::vector<ChangeEntry> entries, Prepare prepare = {},
-                        std::shared_ptr<const SourceRecordStore> before_sources = {},
-                        std::shared_ptr<const SourceRecordStore> after_sources = {});
-    CommitResult undo(const OperationKey& key, const std::string& actor, Prepare prepare = {});
-    CommitResult redo(const OperationKey& key, const std::string& actor, Prepare prepare = {});
+                        std::shared_ptr<const SourceRecordStore> after_sources = {}, Publish publish = {});
+    CommitResult undo(const OperationKey& key, const std::string& actor, Prepare prepare = {}, Publish publish = {});
+    CommitResult redo(const OperationKey& key, const std::string& actor, Prepare prepare = {}, Publish publish = {});
 
-    // 仅供校验/预览：在私有副本上应用变更并返回候选修订根（不修改历史）。
-    std::shared_ptr<DocumentState> overlay(const std::vector<ChangeEntry>& entries,
-                                           RevisionId revision = 0) const;
-    // 替换根（manifest 等非实体状态更新；调用方须持写锁并构造完整候选根）。
-    void set_state(std::shared_ptr<DocumentState> state) {
-        current_ = std::move(state);
-    }
+    static std::shared_ptr<DocumentState> prepare_install(std::shared_ptr<Store> store,
+                         std::shared_ptr<const SourceRecordStore> sources, ProjectManifest manifest = {});
 
   private:
     enum class Mode {
@@ -88,29 +82,29 @@ class TransactionStore {
         Redo
     };
     struct Receipt {
-        std::string parameters;
+        Fingerprint parameters;
         CommitResult result;
+        Mode mode;
     };
 
     CommitResult apply(RevisionId expected, const OperationKey& key, const std::string& actor,
                        std::vector<ChangeEntry> entries, Prepare prepare, Mode mode,
-                       std::shared_ptr<const SourceRecordStore> before_sources,
-                       std::shared_ptr<const SourceRecordStore> after_sources);
+                       std::shared_ptr<const SourceRecordStore> after_sources, Publish publish);
     bool validate_and_fill(std::vector<ChangeEntry>& entries, std::string& error) const;
-    static std::string parameters(RevisionId expected, const std::vector<ChangeEntry>& entries);
-    struct Reservation {
-        EntityType type = EntityType::Unknown;
-    };
-    // 依据“当前状态中缺失、但仍被历史引用”的实体重建槽保留集合。
-    void sync_reservations(Store& store, const std::vector<const CommitRecord*>& records);
+    static Fingerprint parameters(RevisionId expected, const std::vector<ChangeEntry>& entries);
+    void release_history(const CommitRecord& record) noexcept;
 
     std::shared_ptr<DocumentState> current_;
-    std::vector<CommitRecord> undo_, redo_;
+    std::list<CommitRecord> undo_, redo_;
     std::map<OperationKey, Receipt> receipts_;
-    std::unordered_map<EntityId, Reservation> reservations_;
-    ChangeSet last_;
+    std::list<OperationKey> receipt_order_;
+    std::unordered_map<EntityRef, size_t> reservations_;
+    size_t history_bytes_ = 0;
+    size_t receipt_bytes_ = 0;
+    static constexpr size_t history_budget = 64 * 1024 * 1024;
+    static constexpr size_t receipt_limit = 4096;
+    static constexpr size_t receipt_budget = 16 * 1024 * 1024;
 };
 
 } // namespace easydrc::db
-
 #endif // EASYDRC_DB_TRANSACTION_HPP

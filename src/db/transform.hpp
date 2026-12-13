@@ -16,20 +16,16 @@
 
 namespace easydrc::db {
 
-inline constexpr double kPi = 3.14159265358979323846;
-
 inline Point transform_local_to_parent(const StepInstance& instance,
                                        const Point& local,
                                        int ix = 0,
                                        int iy = 0,
-                                       EntityId target = {}) {
+                                       EntityRef target = {}, const PlacementRef* suffix = nullptr, size_t depth = 0) {
     double x = static_cast<double>(local.x());
     double y = static_cast<double>(local.y());
     // 该单元上的稀疏覆盖（平移/线宽）先于实例变换应用于局部坐标。
     for (const auto& edit : instance.edits) {
-        if (edit.unit_x != ix || edit.unit_y != iy)
-            continue;
-        if (target.valid() && edit.target != target)
+        if (!edit.matches(target, ix, iy, suffix, depth))
             continue;
         x += edit.dx;
         y += edit.dy;
@@ -50,28 +46,29 @@ inline Point transform_local_to_parent(const StepInstance& instance,
     const double dy = static_cast<double>(iy) * instance.dy_mm * kUnitsPerMm;
     const double px = x + static_cast<double>(instance.origin.x()) + dx;
     const double py = y + static_cast<double>(instance.origin.y()) + dy;
-    return Point(static_cast<Coord>(std::llround(px)), static_cast<Coord>(std::llround(py)));
+    return Point(rounded_coord(px), rounded_coord(py));
 }
 
-// 命中路径中的一级实例与阵列下标（根 → 叶顺序）。
-struct PlacementRef {
-    EntityId instance;
-    int ix = 0;
-    int iy = 0;
-};
+// DB 和自持的 View 数据通过不同的查找函数复用同一套路径及覆盖规则。
+template <class Lookup>
+Point transform_path(const std::vector<PlacementRef>& path, Point point, EntityRef target, Lookup lookup) {
+    for (size_t n = path.size(); n > 0; --n) {
+        const auto& cell = path[n-1];
+        const auto* instance = lookup(cell.instance);
+        if (!instance || cell.ix < 0 || cell.iy < 0 ||
+            uint32_t(cell.ix) >= instance->nx || uint32_t(cell.iy) >= instance->ny)
+            return {};
+        point = transform_local_to_parent(*instance, point, cell.ix, cell.iy, target,
+                                          path.data() + n, path.size() - n);
+    }
+    return point;
+}
 
 // 将叶 Step 的局部坐标合成为根 Step（板）坐标。
 template <class View>
 Point transform_to_root(const View& view, const std::vector<PlacementRef>& path,
-                        const Point& local, EntityId target = {}) {
-    Point point = local;
-    for (auto it = path.rbegin(); it != path.rend(); ++it) {
-        const auto* instance = view.template find<StepInstance>(it->instance);
-        if (!instance)
-            return {};
-        point = transform_local_to_parent(*instance, point, it->ix, it->iy, target);
-    }
-    return point;
+                        const Point& local, EntityRef target = {}) {
+    return transform_path(path, local, target, [&](EntityId id) { return view.template find<StepInstance>(id); });
 }
 
 } // namespace easydrc::db
