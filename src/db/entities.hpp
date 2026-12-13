@@ -235,6 +235,7 @@ struct StepDefinition {
     bool thickness_confirmed = false;
     std::string thickness_source;
     bool machining_complete = true;
+    std::vector<std::string> incomplete_layers;
     // 层次：父 StepDefinition 通过 header.definition_id 表达（根为空）。
 };
 

@@ -132,7 +132,11 @@ void ProjectSession::setProject(std::shared_ptr<db::PcbDocument> document, db::E
     if (document_ && subscription_ != 0)
         document_->unsubscribe(subscription_);
     subscription_ = 0;
+    clearMarker();
+    controller_.reset();
     document_ = std::move(document);
+    controller_ = std::make_unique<DfmController>(document_);
+    connect(controller_.get(), &DfmController::changed, this, &ProjectSession::ruleChanged);
     step_ = step;
     displayName_ = std::move(displayName);
     sourcePath_ = std::move(sourcePath);
@@ -165,6 +169,7 @@ void ProjectSession::setProject(std::shared_ptr<db::PcbDocument> document, db::E
                     if (guard->revision_ == revision)
                         return;
                     guard->revision_ = revision;
+                    guard->clearMarker();
                     guard->tree_.setBadge(QStringLiteral("job"), guard->revisionLabel());
                     Q_EMIT guard->revisionChanged();
                 },
@@ -203,9 +208,7 @@ QString ProjectSession::statusSummary() const {
 }
 
 QString ProjectSession::ruleButtonText() const {
-    if (activeLayer_.isEmpty())
-        return ruleGroupName_;
-    return ruleGroupName_ + QStringLiteral(" · ") + activeLayer_.toLower();
+    return hasProject() ? controller_->title() : ruleGroupName();
 }
 
 void ProjectSession::setUnit(const QString& unit) {
@@ -236,10 +239,62 @@ void ProjectSession::setLinked(bool linked) {
 }
 
 void ProjectSession::setRuleGroup(const QString& name) {
-    if (name.isEmpty() || ruleGroupName_ == name)
+    for (size_t i = 0; i < controller_->groups().size(); ++i)
+        if (controller_->groups()[i]->name == name.toStdString()) {
+            controller_->select(i);
+            return;
+        }
+}
+
+void ProjectSession::closeDocument() {
+    controller_->cancel();
+    if (document_)
+        document_->close();
+}
+
+void ProjectSession::clearMarker() {
+    if (!hasMarker())
         return;
-    ruleGroupName_ = name;
-    Q_EMIT ruleChanged();
+    for (auto &name : temporaryLayers_)
+        layers_.setVisible(layers_.rowOf(name), false);
+    temporaryLayers_.clear();
+    marker_.clear();
+    Q_EMIT markerChanged();
+}
+
+void ProjectSession::locate(const dfm::Record &record, const dfm::LayerResult &layer, const dfm::Finding *f,
+                            double limit) {
+    clearMarker();
+    if (!controller_->current(record))
+        return;
+    setStep(layer.stepId);
+    for (auto &key : {layer.layer, layer.target}) {
+        auto name = QString::fromStdString(key);
+        int row = layers_.rowOf(name);
+        if (row < 0)
+            continue;
+        if (!layers_.data(layers_.index(row), LayerListModel::VisibleRole).toBool()) {
+            temporaryLayers_ << name;
+            layers_.setVisible(row, true);
+        }
+        if (key == layer.layer)
+            activateLayer(row);
+    }
+    if (!f) {
+        Q_EMIT markerChanged();
+        return;
+    }
+    auto mm = [](auto p) { return QPointF(p.x() * db::kQ_MM, p.y() * db::kQ_MM); };
+    auto a = mm(f->a.point), b = f->line ? mm(f->b.point) : a;
+    QVariantList lines;
+    if (f->line)
+        for (auto side : {&f->a, &f->b})
+            if (side->edge.p1() != side->edge.p2())
+                lines << QVariantMap{{"a", mm(side->edge.p1())}, {"b", mm(side->edge.p2())}};
+    marker_ = {{"a", a}, {"b", b}, {"lines", lines}, {"value", f->value}, {"limit", limit}};
+    Q_EMIT markerChanged();
+    if (canvas_)
+        canvas_->camera((a + b) / 2, std::min(canvas_->width(), canvas_->height()) / std::max(.8, 4 * f->value));
 }
 
 void ProjectSession::attachCanvas(QObject* canvas) {
@@ -341,6 +396,7 @@ void ProjectSession::activateStep(const QString& name) {
 void ProjectSession::setStep(db::EntityId step) {
     if (!step.valid() || step == step_)
         return;
+    clearMarker();
     step_ = step;
     rebuildLayers();
     computeStatus();

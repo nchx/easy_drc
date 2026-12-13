@@ -19,6 +19,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -49,7 +50,25 @@ double unit_factor(const std::string& units) {
     return parse_units(units) == db::Units::Inches ? 25.4 : 1.0;
 }
 
-db::FeatureAttributes read_attributes(const odb::FeaturesFile::FeatureRecord& feature) {
+using AttributeNames = std::map<std::string, std::string>;
+AttributeNames attribute_names(const db::SourceRecordStore::Files& files, const std::string& path) {
+    AttributeNames names;
+    auto file = files.find(path);
+    if (file == files.end() || !file->second.text)
+        return names;
+    std::istringstream input(*file->second.text);
+    for (std::string line; std::getline(input, line);) {
+        if (line.empty() || line.front() != '@')
+            continue;
+        std::istringstream row(line.substr(1));
+        std::string id, name;
+        if (row >> id >> name)
+            names[id] = lower_ascii(name);
+    }
+    return names;
+}
+
+db::FeatureAttributes read_attributes(const odb::FeaturesFile::FeatureRecord& feature, const AttributeNames& names = {}) {
     const auto& assignments = feature.GetAttributeLookupTable();
     if (assignments.empty())
         return {};
@@ -57,8 +76,19 @@ db::FeatureAttributes read_attributes(const odb::FeaturesFile::FeatureRecord& fe
     attributes.reserve(assignments.size());
     // OdbDesign exposes the assignments, while the source tables carry value types.
     // Keep unexpanded IDs and values verbatim for traceability.
-    for (const auto& [name, value] : assignments)
+    for (const auto& [name, value] : assignments) {
         attributes.push_back({name, value});
+        auto it = names.find(name);
+        if (it != names.end() && it->second == ".smd") {
+            if (value.empty() || value == "1" || lower_ascii(value) == "true")
+                attributes.push_back({".smd", true});
+            else if (value == "0" || lower_ascii(value) == "false")
+                attributes.push_back({".smd", false});
+            else
+                attributes.push_back({".smd", value});
+        } else if (it == names.end() && !name.empty() && name.find_first_not_of("0123456789") == std::string::npos)
+            attributes.push_back({".unresolved", name});
+    }
     return std::make_shared<const std::vector<db::FeatureAttribute>>(std::move(attributes));
 }
 
@@ -494,6 +524,7 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
         std::unordered_map<std::string, std::vector<db::EntityRef>> features_by_layer;
         std::vector<ImportedComponent> components;
         bool machining_complete = true;
+        std::set<std::string> incomplete_layers;
         std::map<std::tuple<bool, unsigned int, unsigned int>, db::EntityId> toeprint_pins; // bottom, comp, toe
         for (const auto& [directory_name, layer_ptr] : step_ptr->GetLayersByName()) {
             if (stop())
@@ -510,6 +541,8 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                                      matched->second->type == odb::MatrixFile::LayerRecord::Type::Drill;
 
             const auto& features = layer_ptr->GetFeaturesFile();
+            const auto feature_path = source_file(const_cast<odb::FeaturesFile&>(features).GetPath());
+            const auto names = attribute_names(source_files, feature_path);
             const double layer_factor = features.GetUnits().empty() ? factor : unit_factor(features.GetUnits());
             auto& layer_refs = features_by_layer[lookup_key];
             const auto records = features.GetFeatureRecords();
@@ -538,12 +571,16 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
             layer_refs.resize(records.size());
             for (size_t index = 0; index < records.size(); ++index) {
                 const auto& feature = records[index];
-                if (!feature)
+                if (!feature) {
+                    incomplete_layers.insert(layer_name);
+                    if (drill_layer)
+                        machining_complete = false;
                     continue;
+                }
                 db::EntityPayload payload;
                 bool produced = false;
                 const auto feature_source = db::SourceLocator{
-                    fingerprint, source_file(const_cast<odb::FeaturesFile&>(features).GetPath()), db::RecordCategory::Features,
+                    fingerprint, feature_path, db::RecordCategory::Features,
                     static_cast<int64_t>(index), -1, -1};
                 switch (feature->type) {
                 case odb::FeaturesFile::FeatureRecord::Type::Line: {
@@ -646,14 +683,22 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                     ++res.unknown_records;
                     break;
                 }
-                if (!produced)
+                if (!produced) {
+                    incomplete_layers.insert(layer_name);
+                    if (drill_layer)
+                        machining_complete = false;
                     continue;
+                }
                 if (auto* header = db::feature_header(payload))
-                    header->attributes = read_attributes(*feature);
+                    header->attributes = read_attributes(*feature, names);
                 const auto entity_type = db::payload_type(payload);
                 const auto id = builder.add(std::move(payload));
-                if (!id.valid())
+                if (!id.valid()) {
+                    incomplete_layers.insert(layer_name);
+                    if (drill_layer)
+                        machining_complete = false;
                     continue;
+                }
                 layer_refs[index] = db::EntityRef{entity_type, id};
                 if (++res.features % 4096 == 0 && stop())
                     return res;
@@ -669,6 +714,22 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                         drill.location = to_point(feature->x, feature->y, layer_factor);
                         const auto* brush = builder.store().find<db::SymbolDefinition>(definitions[feature->sym_num]);
                         drill.diameter_mm = brush && brush->decode_ok && brush->shape == db::SymbolDefinition::Shape::Circle ? brush->width_mm : 0.0;
+                        // A symbol number is not a tool number. Only assign cutter
+                        // size if the finished aperture matches an unambiguous tool.
+                        const auto& tools = layer_ptr->GetToolsFile();
+                        if (!tools.GetTools().empty()) {
+                            const auto scale = (tools.GetUnits().empty() ? layer_factor : unit_factor(tools.GetUnits())) / 1000;
+                            std::set<double> cutters;
+                            for (const auto& [number, tool] : tools.GetTools()) {
+                                if (tool && tool->finishSize > 0 &&
+                                    std::abs(tool->finishSize * scale - drill.diameter_mm) < db::kQ_MM / 2)
+                                    cutters.insert(tool->drillSize * scale);
+                            }
+                            if (cutters.empty())
+                                drill.diameter_mm = 0;
+                            else if (cutters.size() == 1 && *cutters.begin() > 0)
+                                drill.drill_diameter_mm = *cutters.begin();
+                        }
                         drill.kind = db::DrillKind::Through;
                     } else if (feature->type == odb::FeaturesFile::FeatureRecord::Type::Line) {
                         const auto a = to_point(feature->xs, feature->ys, layer_factor);
@@ -917,6 +978,7 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
         if (step_current) {
             auto updated = *step_current;
             updated.machining_complete = machining_complete;
+            updated.incomplete_layers.assign(incomplete_layers.begin(), incomplete_layers.end());
             builder.store().replace(step_id, db::EntityPayload{std::move(updated)});
         }
         step_builds.push_back(std::move(build));

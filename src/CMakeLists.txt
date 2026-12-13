@@ -8,6 +8,9 @@ add_library(easydrc_db STATIC
     io/odb_importer.cpp
 )
 target_include_directories(easydrc_db PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+add_library(easydrc_dfm STATIC dfm/ops/material.cpp dfm/ops/distance.cpp dfm/plan/plan.cpp dfm/runtime/run.cpp)
+target_compile_features(easydrc_dfm PUBLIC cxx_std_17)
+target_link_libraries(easydrc_dfm PUBLIC easydrc_db)
 # The Windows SDK does not export parse_error::getParseInfo().
 if(WIN32)
     target_sources(easydrc_db PRIVATE

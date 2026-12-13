@@ -126,6 +126,7 @@ void ProjectWorkspace::closeProject(int index) {
 
     // 让 QML 切换会话后再销毁关闭的会话。
     auto closed = std::move(projects_[index].session);
+    closed->closeDocument();
     projects_.erase(projects_.begin() + index);
     if (index == activeIndex_) {
         activeIndex_ = std::min(index, static_cast<int>(projects_.size()) - 1);

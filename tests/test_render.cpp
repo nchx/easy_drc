@@ -4,6 +4,18 @@
 #include "odb_fixture.hpp"
 #include "session/project_workspace.hpp"
 #include "main_window.hpp"
+#include "dfm/files.hpp"
+#include <QDialog>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QCheckBox>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QTableView>
+#include <QTreeWidget>
+#include <QJsonDocument>
+#include <QJsonArray>
+#include <QToolButton>
 #include "session/project_tree_model.hpp"
 #include <QApplication>
 #include <QComboBox>
@@ -541,6 +553,298 @@ TEST(Shell, OpensOdbDirectoryWhenSystemTempIsUnavailable) {
     std::ifstream input(features, std::ios::binary);
     const std::string contents((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
     EXPECT_EQ(contents, original);
+}
+
+TEST(Shell, DfmHistoryAndReopen) {
+    using namespace easydrc::app;
+    const auto path = fixture::make_f1("dfm-session");
+    fixture::write_file(path / "steps/pcb/layers/top/features",
+                        "UNITS=MM\n$1 r1000\nP 5 5 1 P 0 0;\nP 6.1 5 1 P 0 0;\n");
+    ProjectWorkspace workspace;
+    QQmlEngine engine;
+    MainWindow window(workspace, engine);
+    window.resize(1200, 700);
+    window.show();
+    const auto open = [&] { return workspace.openProject(QString::fromStdWString(path.wstring())); };
+    ASSERT_TRUE(open().isEmpty());
+    auto *s = workspace.currentSession();
+    auto &c = s->dfmController();
+    auto *button = window.findChild<QToolButton *>("executeDfm");
+    ASSERT_TRUE(button);
+    button->click();
+    EXPECT_TRUE(c.busy());
+    auto copy = c.group();
+    copy.id.clear();
+    c.save(copy);
+    EXPECT_EQ(c.groups().size(), 1);
+    ASSERT_TRUE(QTest::qWaitFor([&] { return !c.busy(); }));
+    ASSERT_EQ(c.history().size(), 1);
+    auto record = c.history().front();
+    ASSERT_TRUE(record->complete);
+    auto &layer = record->rules.at(0).layers.at(0);
+    ASSERT_EQ(layer.findings.size(), 1);
+    s->locate(*record, layer, &layer.findings.front(), .15);
+    EXPECT_FALSE(s->marker().isEmpty());
+    QApplication::processEvents();
+    s->clearMarker();
+    EXPECT_TRUE(s->marker().isEmpty());
+    QString notice;
+    auto group = decode(QJsonDocument(encode(c.group())).toJson(), notice);
+    EXPECT_EQ(group.entries.at(0).layer, "top");
+    auto json = report(*record);
+    EXPECT_EQ(json["rules"].toArray()[0].toObject()["layers"].toArray()[0].toObject()["findings"].toArray().size(), 1);
+    c.save(copy);
+    EXPECT_FALSE(c.current(*record));
+    c.start();
+    workspace.closeProject(0);
+    ASSERT_TRUE(open().isEmpty());
+    QTest::qWait(250);
+    EXPECT_TRUE(workspace.currentSession()->dfmController().history().empty());
+    EXPECT_FALSE(workspace.currentSession()->dfmController().current(*record));
+}
+
+TEST(Shell, DfmManagerAndCombinedResults) {
+    using namespace easydrc::app;
+    const auto path = fixture::make_f1("dfm-manager");
+    fixture::write_file(path / "steps/pcb/layers/top/features",
+                        "UNITS=MM\n$1 r1000\nP 5 5 1 P 0 0;\nP 6.1 5 1 P 0 0;\n");
+    fixture::write_file(path / "steps/pcb/layers/bot/features",
+                        "UNITS=MM\n$1 r1000\n@0 .smd\nP 5 5 1 P 0 0;0;ID=1\nP 6.18 5 1 P 0 0;0;ID=2\n");
+    ProjectWorkspace workspace;
+    QQmlEngine engine;
+    MainWindow window(workspace, engine);
+    window.resize(1260, 700);
+    window.show();
+    ASSERT_TRUE(workspace.openProject(QString::fromStdWString(path.wstring())).isEmpty());
+    auto *session = workspace.currentSession();
+    auto &controller = session->dfmController();
+    auto *manage = window.findChild<QToolButton *>("manageDfm");
+    ASSERT_TRUE(manage);
+    QTimer::singleShot(0, &window, [&] {
+        auto *dialog = window.findChild<QDialog *>("dfmManager");
+        ASSERT_TRUE(dialog);
+        const auto closeDialog = qScopeGuard([&] {
+            if (dialog->isVisible())
+                dialog->reject();
+        });
+        auto *rules = dialog->findChild<QTreeWidget *>("ruleList");
+        auto *red = dialog->findChild<QLineEdit *>("redLimit");
+        auto *save = dialog->findChild<QPushButton *>("saveGroup");
+        auto *source = dialog->findChild<QScrollArea *>("ruleSource");
+        ASSERT_TRUE(rules && red && save && source);
+        ASSERT_EQ(rules->topLevelItemCount(), 2);
+        EXPECT_TRUE(rules->findItems("丝印间距", Qt::MatchRecursive).empty());
+        for (auto &definition : easydrc::dfm::library())
+            ASSERT_EQ(rules->findItems(qs(definition.name), Qt::MatchRecursive).size(), 1);
+        auto *copper = rules->findItems("最小铜间距", Qt::MatchRecursive).first();
+        auto *smd = rules->findItems("SMD 间距", Qt::MatchRecursive).first();
+        auto *holes = rules->findItems("最小成品圆孔径", Qt::MatchRecursive).first();
+        EXPECT_EQ(copper->checkState(0), Qt::Checked);
+        EXPECT_EQ(smd->checkState(0), Qt::Unchecked);
+        auto selected = [&] {
+            QStringList layers;
+            for (auto box : source->findChildren<QCheckBox *>())
+                if (box->isChecked())
+                    layers << box->accessibleName();
+            return layers;
+        };
+        red->setText("0.3");
+        save->click();
+        EXPECT_TRUE(dialog->isVisible());
+        EXPECT_EQ(controller.group().revision, 1);
+        red->setText("0.14");
+        dialog->findChild<QPushButton *>("addScope")->click();
+        EXPECT_EQ(selected(), QStringList{"bot"});
+        red->setText("0.12");
+        dialog->findChild<QComboBox *>("ruleReport")->setCurrentText("仅红");
+        rules->setCurrentItem(holes);
+        EXPECT_EQ(holes->checkState(0), Qt::Unchecked);
+        EXPECT_TRUE(source->isHidden());
+        EXPECT_TRUE(dialog->findChild<QLabel *>("ruleDescription")->text().contains("成品直径"));
+        holes->setCheckState(0, Qt::Checked);
+        holes->setCheckState(0, Qt::Unchecked);
+        smd->setCheckState(0, Qt::Checked);
+        EXPECT_EQ(selected().size(), 2);
+        for (auto box : source->findChildren<QCheckBox *>())
+            if (box->accessibleName() == "top")
+                box->click();
+        EXPECT_EQ(selected(), QStringList{"bot"});
+        dialog->findChild<QLineEdit *>("yellowLimit")->setText("0.16");
+        rules->setCurrentItem(copper);
+        dialog->findChild<QComboBox *>("ruleScope")->setCurrentIndex(0);
+        EXPECT_EQ(red->text(), "0.14");
+        EXPECT_EQ(selected(), QStringList{"top"});
+        save->click();
+        EXPECT_FALSE(dialog->isVisible());
+    });
+    manage->click();
+    ASSERT_EQ(controller.group().entries.size(), 4);
+    EXPECT_EQ(controller.group().entries[1].layer, "bot");
+    EXPECT_FALSE(controller.group().entries[3].enabled);
+    QTimer::singleShot(0, &window, [&] {
+        auto *dialog = window.findChild<QDialog *>("dfmManager");
+        ASSERT_TRUE(dialog);
+        dialog->findChild<QLineEdit *>("redLimit")->setText("0.01");
+        dialog->reject();
+    });
+    manage->click();
+    EXPECT_DOUBLE_EQ(controller.group().entries[0].bands.red, 0.14);
+    EXPECT_EQ(controller.group().revision, 2);
+    window.findChild<QToolButton *>("executeDfm")->click();
+    ASSERT_TRUE(QTest::qWaitFor([&] { return !controller.busy(); }));
+    auto *dock = window.findChild<QDockWidget *>("dfmResults");
+    ASSERT_TRUE(dock);
+    EXPECT_EQ(dock->findChildren<QTableView *>().size(), 1);
+    auto *table = dock->findChild<QTableView *>("dfmFindings");
+    auto *scope = dock->findChild<QComboBox *>("dfmScope");
+    auto *filter = dock->findChild<QComboBox *>("dfmFilter");
+    ASSERT_TRUE(table && scope && filter);
+    auto *model = table->model();
+    EXPECT_EQ(scope->count(), 4);
+    EXPECT_EQ(model->rowCount(), 2);
+    filter->setCurrentText("全部");
+    ASSERT_EQ(model->rowCount(), 3);
+    auto cell = [&](int i, int j) { return model->index(i, j).data().toString(); };
+    EXPECT_EQ(cell(0, 2), "最小铜间距");
+    EXPECT_EQ(cell(0, 3), "pcb");
+    EXPECT_EQ(cell(0, 4), "top");
+    EXPECT_EQ(cell(0, 6), "0.1400");
+    EXPECT_EQ(cell(1, 6), "0.1200");
+    EXPECT_EQ(cell(2, 2), "SMD 间距");
+    EXPECT_EQ(cell(2, 6), "0.1524");
+    table->sortByColumn(6, Qt::AscendingOrder);
+    EXPECT_EQ(cell(0, 4), "bot");
+    table->clicked(model->index(0, 1));
+    EXPECT_EQ(session->activeLayer(), "bot");
+    EXPECT_DOUBLE_EQ(session->marker().value("limit").toDouble(), .12);
+    filter->setCurrentText("仅红");
+    ASSERT_EQ(model->rowCount(), 1);
+    EXPECT_EQ(cell(0, 4), "top");
+    scope->setCurrentIndex(2);
+    EXPECT_EQ(model->rowCount(), 0);
+    filter->setCurrentText("全部");
+    ASSERT_EQ(model->rowCount(), 1);
+    EXPECT_EQ(cell(0, 4), "bot");
+    workspace.setUnit("mil");
+    EXPECT_EQ(scope->currentIndex(), 2);
+    EXPECT_NEAR(cell(0, 6).toDouble(), .12 / .0254, .0001);
+}
+
+TEST(Shell, DfmMultiLayerScopeRoundTrip) {
+    using namespace easydrc::app;
+    ProjectWorkspace workspace;
+    QQmlEngine engine;
+    MainWindow window(workspace, engine);
+    auto path = fixture::make_f1("dfm-multilayer");
+    ASSERT_TRUE(workspace.openProject(QString::fromStdWString(path.wstring())).isEmpty());
+    auto &controller = workspace.currentSession()->dfmController();
+    auto *manage = window.findChild<QToolButton *>("manageDfm");
+    ASSERT_TRUE(manage);
+    for (int pass = 0; pass < 2; ++pass) {
+        QTimer::singleShot(0, &window, [&] {
+            auto *dialog = window.findChild<QDialog *>("dfmManager");
+            ASSERT_TRUE(dialog);
+            const auto cleanup = qScopeGuard([&] {
+                if (dialog->isVisible())
+                    dialog->reject();
+            });
+            auto *rules = dialog->findChild<QTreeWidget *>("ruleList");
+            auto *save = dialog->findChild<QPushButton *>("saveGroup");
+            auto *source = dialog->findChild<QScrollArea *>("ruleSource");
+            auto *scopes = dialog->findChild<QComboBox *>("ruleScope");
+            ASSERT_TRUE(rules && source && scopes && save);
+            if (!pass) {
+                dialog->findChild<QPushButton *>("clearLayers")->click();
+                save->click();
+                ASSERT_TRUE(dialog->isVisible());
+                EXPECT_TRUE(dialog->findChild<QLabel *>("ruleHint")->text().contains("铜层"));
+                dialog->findChild<QPushButton *>("selectAllLayers")->click();
+                auto *copper = rules->currentItem();
+                auto *smd = rules->findItems("SMD 间距", Qt::MatchRecursive).first();
+                smd->setCheckState(0, Qt::Checked);
+                rules->setCurrentItem(copper);
+                dialog->findChild<QLineEdit *>("groupName")->setText("双层板检查");
+            }
+            EXPECT_EQ(scopes->count(), 1);
+            auto boxes = source->findChildren<QCheckBox *>();
+            ASSERT_EQ(boxes.size(), 2);
+            for (auto box : boxes)
+                EXPECT_TRUE(box->isChecked());
+            save->click();
+            EXPECT_FALSE(dialog->isVisible());
+        });
+        manage->click();
+        auto &entries = controller.group().entries;
+        ASSERT_EQ(entries.size(), 3);
+        EXPECT_NE(entries[0].key, entries[1].key);
+        EXPECT_NE(entries[0].layer, entries[1].layer);
+        EXPECT_EQ(entries[2].id, "R2D-011");
+        EXPECT_TRUE(entries[2].layer.empty());
+    }
+    controller.start();
+    ASSERT_TRUE(QTest::qWaitFor([&] { return !controller.busy(); }));
+    auto &rules = controller.history().back()->rules;
+    ASSERT_EQ(rules.size(), 3);
+    EXPECT_EQ(rules[0].layers.size(), 1);
+    EXPECT_EQ(rules[1].layers.size(), 1);
+    EXPECT_EQ(rules[2].layers.size(), 2);
+}
+
+TEST(Shell, DfmScrollableLayerSelection) {
+    using namespace easydrc::app;
+    auto path = fixture::make_f1("dfm-many-layers");
+    auto matrix = fixture::f1_matrix();
+    for (int i = 1; i <= 10; ++i) {
+        auto name = "internal_copper_layer_" + std::to_string(i);
+        matrix += "LAYER {\nNAME=" + name + "\nROW=" + std::to_string(i + 3) +
+                  "\nCONTEXT=BOARD\nTYPE=SIGNAL\nPOLARITY=POSITIVE\n}\n";
+        fixture::write_file(path / "steps/pcb/layers" / name / "features", fixture::f1_top_features());
+    }
+    fixture::write_file(path / "matrix/matrix", matrix);
+    ProjectWorkspace workspace;
+    QQmlEngine engine;
+    MainWindow window(workspace, engine);
+    ASSERT_TRUE(workspace.openProject(QString::fromStdWString(path.wstring())).isEmpty());
+    std::string deselected;
+    QTimer::singleShot(0, &window, [&] {
+        auto *dialog = window.findChild<QDialog *>("dfmManager");
+        ASSERT_TRUE(dialog);
+        const auto cleanup = qScopeGuard([&] {
+            if (dialog->isVisible())
+                dialog->reject();
+        });
+        auto *source = dialog->findChild<QScrollArea *>("ruleSource");
+        auto boxes = source->findChildren<QCheckBox *>();
+        ASSERT_EQ(boxes.size(), 12);
+        dialog->findChild<QPushButton *>("selectAllLayers")->click();
+        QApplication::processEvents();
+        auto last = boxes.last();
+        deselected = last->accessibleName().toStdString();
+        source->ensureWidgetVisible(last);
+        EXPECT_GT(source->verticalScrollBar()->value(), 0);
+        EXPECT_TRUE(last->isChecked());
+        QTest::mouseClick(last, Qt::LeftButton, Qt::NoModifier, QPoint(last->width() - 4, last->height() / 2));
+        EXPECT_FALSE(last->isChecked());
+        dialog->findChild<QPushButton *>("saveGroup")->click();
+    });
+    window.findChild<QToolButton *>("manageDfm")->click();
+    const auto &entries = workspace.currentSession()->dfmController().group().entries;
+    ASSERT_EQ(entries.size(), 11);
+    EXPECT_TRUE(std::none_of(entries.begin(), entries.end(), [&](auto &e) { return e.layer == deselected; }));
+    EXPECT_TRUE(std::any_of(entries.begin(), entries.end(),
+                            [](auto &e) { return e.layer.find("internal_copper_layer_") == 0; }));
+}
+
+TEST(Shell, DfmLegacyGroups) {
+    using namespace easydrc::app;
+    QString message;
+    auto group = decode(
+        R"({"schema":"easydrc.rule-group/1.0","name":"legacy","entries":[{"id":"R2D-002","version":"2.0.0","layer":"top","step":"pcb","enabled":true,"parameters":{"red_mm":0.11}}]})",
+        message);
+    EXPECT_FALSE(message.isEmpty());
+    EXPECT_EQ(group.entries.at(0).version, "3.0.0");
+    EXPECT_EQ(group.entries.at(0).bands.red, .11);
+    EXPECT_THROW(decode(R"({"nodes":[]})", message), std::runtime_error);
 }
 
 TEST(Shell, NativeWindowAndMovableDocksStayInSync) {

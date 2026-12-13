@@ -32,6 +32,7 @@ foreach(_sdk OdbDesign KLayout)
 endforeach()
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/EasyDRCDependencies.cmake")
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/EasyDRCRuntime.cmake")
 
 add_subdirectory(src)
 if(EASYDRC_BUILD_VIEWER)

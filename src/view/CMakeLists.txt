@@ -10,4 +10,5 @@ qt_add_shaders(pcb_render pcb_shaders PREFIX "/pcb" GLSL "300es,330"
 if(EASYDRC_BUILD_TESTS)
     add_executable(render_tests ${PROJECT_SOURCE_DIR}/tests/test_render.cpp)
     target_link_libraries(render_tests PRIVATE pcb_render Qt6::GuiPrivate GTest::gtest)
+    easydrc_deploy_runtime(render_tests)
 endif()

@@ -3,3 +3,9 @@ target_link_libraries(easydrc_odb_inspect PRIVATE easydrc_db)
 
 add_executable(easydrc_db_bench db_bench.cpp)
 target_link_libraries(easydrc_db_bench PRIVATE easydrc_db)
+add_executable(easydrc_dfm_bench dfm_bench.cpp)
+target_link_libraries(easydrc_dfm_bench PRIVATE easydrc_dfm)
+
+easydrc_deploy_runtime(easydrc_odb_inspect)
+easydrc_deploy_runtime(easydrc_db_bench)
+easydrc_deploy_runtime(easydrc_dfm_bench)

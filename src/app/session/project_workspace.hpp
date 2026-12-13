@@ -36,6 +36,7 @@ public:
     void setLogVisible(bool visible);
     QString logText() const { return logEntries_.join(QLatin1Char('\n')); }
     void setUnit(const QString& unit);
+    void dfmLog(const QString& text) { appendLog("DFM", text); Q_EMIT logTextChanged(); }
 
     QString openProject(const QString& sourcePath, const QString& stepName = {},
                         const QString& preferredLayer = {});

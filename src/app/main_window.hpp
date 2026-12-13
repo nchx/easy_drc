@@ -16,6 +16,7 @@ class QToolButton;
 namespace easydrc::app {
 class ProjectSession;
 class ProjectWorkspace;
+class Results;
 
 class MainWindow final : public QMainWindow {
 public:
@@ -40,6 +41,10 @@ private:
     QAction* closeProject_;
     QComboBox* unit_;
     QToolButton* ruleGroup_;
+    QToolButton* execute_;
+    QToolButton* manage_;
+    Results* results_;
+    QDockWidget* logDock_;
     QLabel* statusText_;
     QLabel* zoomText_;
     QHash<QString, QMenu*> menus_;

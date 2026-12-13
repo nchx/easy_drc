@@ -11,6 +11,7 @@
 #pragma once
 
 #include "db/document.hpp"
+#include "dfm/controller.hpp"
 #include "layer_list_model.hpp"
 #include "project_tree_model.hpp"
 
@@ -47,6 +48,7 @@ class ProjectSession : public QObject {
     Q_PROPERTY(double unitsPerMm READ unitsPerMm NOTIFY unitChanged)
     Q_PROPERTY(bool linked READ linked WRITE setLinked NOTIFY linkedChanged)
     Q_PROPERTY(QVariantList selectionPoints READ selectionPoints NOTIFY selectionChanged)
+    Q_PROPERTY(QVariantMap marker READ marker NOTIFY markerChanged)
     Q_PROPERTY(QString ruleGroupName READ ruleGroupName NOTIFY ruleChanged)
     Q_PROPERTY(QString ruleButtonText READ ruleButtonText NOTIFY ruleChanged)
 
@@ -82,7 +84,13 @@ public:
     void setLinked(bool linked);
     QVariantList selectionPoints() const { return selectionPoints_; }
 
-    QString ruleGroupName() const { return ruleGroupName_; }
+    QString ruleGroupName() const { return QString::fromStdString(controller_->group().name); }
+    DfmController &dfmController() const { return *controller_; }
+    QVariantMap marker() const { return marker_; }
+    bool hasMarker() const { return !marker_.isEmpty() || !temporaryLayers_.isEmpty(); }
+    Q_INVOKABLE void clearMarker();
+    void locate(const dfm::Record &, const dfm::LayerResult &, const dfm::Finding *, double);
+    void closeDocument();
     QString ruleButtonText() const;
 
     // QML 入口 ------------------------------------------------------------
@@ -114,8 +122,9 @@ Q_SIGNALS:
     void linkedChanged();
     void selectionChanged();
     void ruleChanged();
+    void markerChanged();
 
-private:
+  private:
     void setProject(std::shared_ptr<db::PcbDocument> document, db::EntityId step,
                     QString displayName, QString sourcePath, const QString& preferredLayer);
     void rebuildLayers(const QString& preferred = QString());
@@ -142,7 +151,9 @@ private:
     db::EntityId selectionStep_;
     QVariantList selectionPoints_;
     QRectF selectionBounds_;
-    QString ruleGroupName_ = QStringLiteral("默认铜间距");
+    std::unique_ptr<DfmController> controller_;
+    QVariantMap marker_;
+    QStringList temporaryLayers_;
     db::RevisionId revision_ = 0;
     int visibleObjectCount_ = 0;
     int missingObjectCount_ = 0;

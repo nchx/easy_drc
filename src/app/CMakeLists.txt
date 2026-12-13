@@ -7,6 +7,8 @@
 find_package(Qt6 6.9 REQUIRED COMPONENTS Quick Qml QuickWidgets Widgets QuickControls2)
 
 add_library(pcb_app_session STATIC
+    dfm/controller.cpp
+    dfm/controller.hpp
     session/layer_list_model.cpp
     session/layer_list_model.hpp
     session/project_tree_model.cpp
@@ -17,35 +19,17 @@ add_library(pcb_app_session STATIC
     session/project_workspace.hpp
 )
 target_include_directories(pcb_app_session PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(pcb_app_session PUBLIC pcb_render)
+target_link_libraries(pcb_app_session PUBLIC pcb_render easydrc_dfm)
 set_target_properties(pcb_app_session PROPERTIES AUTOMOC ON)
 
-add_library(pcb_shell STATIC main_window.cpp main_window.hpp)
+add_library(pcb_shell STATIC dfm/files.cpp dfm/manage.cpp dfm/panel.cpp main_window.cpp main_window.hpp)
 target_link_libraries(pcb_shell PUBLIC pcb_app_session Qt6::QuickWidgets Qt6::Widgets)
 add_executable(easy_drc main.cpp)
 target_link_libraries(easy_drc PRIVATE pcb_shell Qt6::Qml Qt6::QuickControls2)
 set_target_properties(easy_drc PROPERTIES AUTOMOC ON WIN32_EXECUTABLE ON)
 
-# 预编译 SDK（KLayout / OdbDesign）不在 vcpkg 的 applocal 部署范围内，且
-# OdbDesign 的 protobuf/abseil 传递依赖也不会被自动复制。把运行库放到
-# 可执行文件旁后，VS Code 的启动按钮、F5 和直接双击都不再依赖 PATH 里的
-# SDK/vcpkg 目录（Qt 运行库仍由启动配置的 PATH 提供）。
-if(WIN32)
-    set(_vcpkg_runtime "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}")
-    add_custom_command(TARGET easy_drc POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "$<TARGET_FILE:KLayout::db>"
-            "$<TARGET_FILE:KLayout::tl>"
-            "$<TARGET_FILE:KLayout::gsi>"
-            "$<TARGET_FILE:OdbDesign::OdbDesign>"
-            "$<TARGET_FILE:OdbDesign::Utils>"
-            "$<IF:$<CONFIG:Debug>,$<TARGET_FILE_DIR:KLayout::db>/pthreadVC3d.dll,$<TARGET_FILE_DIR:KLayout::db>/pthreadVC3.dll>"
-            "$<IF:$<CONFIG:Debug>,${_vcpkg_runtime}/debug/bin/libprotobufd.dll,${_vcpkg_runtime}/bin/libprotobuf.dll>"
-            "$<IF:$<CONFIG:Debug>,${_vcpkg_runtime}/debug/bin/abseil_dll.dll,${_vcpkg_runtime}/bin/abseil_dll.dll>"
-            "$<TARGET_FILE_DIR:easy_drc>"
-        VERBATIM)
-
-endif()
+# 预编译 SDK 与 vcpkg 传递运行库统一放到 exe 同目录，F5/直接双击不再依赖 PATH。
+easydrc_deploy_runtime(easy_drc)
 
 set(_app_qml
         qml/Main.qml

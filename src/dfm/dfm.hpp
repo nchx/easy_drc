@@ -1,0 +1,114 @@
+#pragma once
+#include "db/document.hpp"
+#include <functional>
+#include <array>
+namespace easydrc::dfm {
+using namespace easydrc::db;
+enum class Grade { Red, Yellow, Green, Clear };
+enum class Status { Pass, Fail, Unknown, Empty, Error, Cancelled, Skipped };
+enum class Coverage { Layer, Pair, Hole };
+enum class Role { None, Copper, Silk, Mask };
+struct Bands {
+    double red = .15, yellow = .20, green = .25;
+};
+struct Definition {
+    std::string id, version, name;
+    Role source;
+    Coverage coverage;
+    Bands defaults;
+    std::vector<std::string> program;
+    std::string fingerprint() const;
+};
+const std::vector<Definition> &library();
+const Definition *lookup(const std::string &id);
+struct Entry {
+    std::string key, id, version, fingerprint, step = "*", layer, target;
+    Bands bands;
+    bool enabled = true, required = true, allowEmpty = false, redOnly = false, mask = false, redYellow = false;
+    uint64_t budget = 1000000;
+};
+Entry makeEntry(const Definition &, std::string key);
+struct Group {
+    std::string id, name;
+    uint64_t revision = 1;
+    std::vector<Entry> entries;
+};
+Group defaults(const ReadView &);
+struct Evidence {
+    EntityRef ref;
+    SourceLocator source;
+    Edge edge;
+    ::db::DPoint point;
+};
+struct Finding {
+    uint64_t number = 0;
+    std::string key;
+    double value = 0;
+    Grade grade = Grade::Clear;
+    Evidence a, b;
+    bool line = true;
+};
+Grade classify(double value, Bands);
+struct Counts {
+    uint64_t planned = 0;
+    std::array<uint64_t, 7> count{};
+    bool known = true;
+    void add(Status s, uint64_t n = 1) { count[size_t(s)] += n; }
+    uint64_t get(Status s) const { return count[size_t(s)]; }
+    uint64_t done() const;
+};
+struct LayerResult {
+    EntityId stepId, layerId, targetId;
+    std::string step, layer, target;
+    Status status = Status::Empty;
+    Counts units;
+    bool complete = false;
+    double search = 0;
+    std::optional<double> lower;
+    std::optional<Finding> minimum;
+    std::vector<Finding> findings;
+    std::array<uint64_t, 4> grades{};
+};
+struct Diagnostic {
+    std::string entry, field, code, message, step, layer;
+    Evidence source;
+};
+struct RuleResult {
+    Entry entry;
+    Coverage coverage{};
+    Counts units;
+    bool complete = false;
+    std::vector<LayerResult> layers;
+    std::string parameterKey;
+};
+struct Stat {
+    std::string op, step, layer;
+    uint64_t input = 0, output = 0;
+    double ms = 0;
+    std::vector<std::string> consumers;
+    std::string error;
+};
+struct Record {
+    uint64_t run = 0, session = 0, revision = 0, groupRevision = 0, content = 0;
+    std::string groupId, groupName, state;
+    int64_t started = 0, ended = 0;
+    double lockMs = 0;
+    bool complete = false, passed = false;
+    std::vector<std::string> unmet;
+    std::vector<Diagnostic> diagnostics;
+    std::vector<Stat> stats;
+    std::vector<RuleResult> rules;
+};
+struct Progress {
+    std::string stage;
+    size_t done = 0, total = 0;
+};
+struct Job {
+    std::shared_ptr<PcbDocument> doc;
+    std::shared_ptr<const Group> group;
+    uint64_t session = 0, revision = 0, run = 0;
+    std::atomic_bool cancel{false};
+    std::function<void(Progress)> progress;
+};
+Record execute(const Job &);
+} // namespace easydrc::dfm

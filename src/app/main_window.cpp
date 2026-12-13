@@ -1,5 +1,8 @@
 #include "main_window.hpp"
 #include "session/project_workspace.hpp"
+#include "dfm/panel.hpp"
+#include "dfm/files.hpp"
+#include <QShortcut>
 
 #include <QAction>
 #include <QComboBox>
@@ -90,6 +93,15 @@ MainWindow::MainWindow(ProjectWorkspace& workspace, QQmlEngine& engine)
                          &W::logVisible, &W::setLogVisible, &W::logVisibleChanged);
     resizeDocks({left}, {268}, Qt::Horizontal);
     resizeDocks({log}, {184}, Qt::Vertical);
+    logDock_ = log;
+    results_ = new Results(this);
+    addDockWidget(Qt::BottomDockWidgetArea, results_);
+    tabifyDockWidget(log, results_);
+    results_->hide();
+    auto *escape = new QShortcut(Qt::Key_Escape, this);
+    escape->setEnabled(false);
+    connect(escape, &QShortcut::activated, this, [this] { workspace_.currentSession()->clearMarker(); });
+    escape->setObjectName("clearDfmMarker");
     buildMenus(left->toggleViewAction(), log->toggleViewAction());
 
     statusText_ = new QLabel(this);
@@ -151,6 +163,7 @@ void MainWindow::buildMenus(QAction* projectDock, QAction* logDock) {
 
     view->addAction(projectDock);
     view->addAction(logDock);
+    view->addAction(results_->toggleViewAction());
     view->addSeparator();
     view->addAction(QStringLiteral("平铺视图"), documents_, &QMdiArea::tileSubWindows);
     view->addAction(QStringLiteral("层叠视图"), documents_, &QMdiArea::cascadeSubWindows);
@@ -186,19 +199,50 @@ void MainWindow::buildMenus(QAction* projectDock, QAction* logDock) {
 
     ruleGroup_ = new QToolButton(controls);
     auto* rules = new QMenu(ruleGroup_);
-    for (const auto& name : {QStringLiteral("默认铜间距"), QStringLiteral("电源铜间距"),
-                            QStringLiteral("信号线间距")}) {
-        rules->addAction(name, this, [this, name] { workspace_.currentSession()->setRuleGroup(name); });
-    }
+    connect(rules, &QMenu::aboutToShow, this, [this, rules] {
+        rules->clear();
+        auto &c = workspace_.currentSession()->dfmController();
+        for (size_t i = 0; i < c.groups().size(); ++i) {
+            auto a = rules->addAction(qs(c.groups()[i]->name), this, [this, i] {
+                auto s = workspace_.currentSession();
+                s->clearMarker();
+                s->dfmController().select(i);
+                results_->bind(s);
+            });
+            a->setCheckable(true);
+            a->setChecked(c.groups()[i].get() == &c.group());
+        }
+    });
     ruleGroup_->setMenu(rules);
     ruleGroup_->setPopupMode(QToolButton::InstantPopup);
     row->addWidget(ruleGroup_);
-    for (const auto& label : {QStringLiteral("执行"), QStringLiteral("规则组管理")}) {
-        auto* button = new QToolButton(controls);
-        button->setText(label);
-        button->setEnabled(false);
-        row->addWidget(button);
-    }
+    execute_ = new QToolButton(controls);
+    execute_->setObjectName("executeDfm");
+    manage_ = new QToolButton(controls);
+    manage_->setObjectName("manageDfm");
+    manage_->setText("规则管理器");
+    manage_->setToolTip("配置当前工程的 DFM 规则组、检查范围和阈值");
+    row->addWidget(execute_);
+    row->addWidget(manage_);
+    connect(manage_, &QToolButton::clicked, this, [this] {
+        manage(this, workspace_.currentSession());
+        results_->bind(workspace_.currentSession());
+    });
+    connect(execute_, &QToolButton::clicked, this, [this] {
+        auto s = workspace_.currentSession();
+        auto &c = s->dfmController();
+        if (c.busy()) {
+            c.cancel();
+            updateStatus();
+            return;
+        }
+        s->clearMarker();
+        workspace_.setLogVisible(true);
+        logDock_->show();
+        logDock_->raise();
+        workspace_.dfmLog(s->documentTitle() + " · " + c.title() + " · 按 Step 定义检查，不展开拼板");
+        c.start();
+    });
     bar->setCornerWidget(controls);
 }
 
@@ -231,6 +275,36 @@ void MainWindow::syncDocuments() {
         content->setMinimumSize(230, 110);
         auto* window = documents_->addSubWindow(content, Qt::FramelessWindowHint);
         windows_.insert(session, window);
+        connect(session, &ProjectSession::markerChanged, this, &MainWindow::updateStatus);
+        connect(&session->dfmController(), &DfmController::finished, this, [this, session] {
+            const auto &r = *session->dfmController().history().back();
+            QStringList lines{session->documentTitle() +
+                              QString(" · #%1 · %2 · %3 ms").arg(r.run).arg(qs(r.state)).arg(r.ended - r.started)};
+            for (auto &d : r.diagnostics)
+                lines << qs(d.entry + " " + d.field + " " + d.step + " " + d.layer + " " + d.message + " " +
+                            d.source.source.file);
+            for (auto &stat : r.stats)
+                lines << QString("%1 / %2 · %3 · %4 → %5 · %6 ms")
+                             .arg(qs(stat.step), qs(stat.layer), qs(stat.op))
+                             .arg(stat.input)
+                             .arg(stat.output)
+                             .arg(stat.ms, 0, 'f', 2);
+            workspace_.dfmLog(lines.join("\n"));
+            if (session != workspace_.currentSession())
+                return;
+            results_->bind(session);
+            if (r.state == "完成" && !logDock_->visibleRegion().isEmpty()) {
+                results_->show();
+                results_->raise();
+                resizeDocks({results_}, {224}, Qt::Vertical);
+            }
+        });
+        auto refresh = [this, session] {
+            if (session == workspace_.currentSession())
+                results_->bind(session);
+        };
+        connect(session, &ProjectSession::unitChanged, this, refresh);
+        connect(session, &ProjectSession::revisionChanged, this, refresh);
         const int tab = documentTabs_->addTab(session->documentTitle());
         documentTabs_->setTabData(tab, QVariant::fromValue(session));
         documentTabs_->setTabToolTip(tab, session->sourcePath());
@@ -259,14 +333,23 @@ void MainWindow::syncActiveDocument() {
     setWindowTitle(session->hasProject() ? session->documentTitle() + QStringLiteral(" - EasyDRC")
                                          : QStringLiteral("EasyDRC"));
     closeProject_->setEnabled(session->hasProject());
+    results_->bind(session);
     updateStatus();
 }
 
 void MainWindow::updateStatus() {
     const auto* session = workspace_.currentSession();
+    findChild<QShortcut *>("clearDfmMarker")->setEnabled(session->hasMarker());
     const QSignalBlocker block(unit_);
     unit_->setCurrentText(session->unit());
-    ruleGroup_->setText(session->ruleButtonText());
+    auto &controller = session->dfmController();
+    auto title = session->ruleButtonText();
+    ruleGroup_->setToolTip(title);
+    ruleGroup_->setText(ruleGroup_->fontMetrics().elidedText(title, Qt::ElideRight, 300));
+    execute_->setText(controller.busy() ? "取消" : "执行");
+    execute_->setEnabled(session->hasProject());
+    manage_->setEnabled(session->hasProject() && !controller.busy());
+    ruleGroup_->setEnabled(manage_->isEnabled());
     if (!session->hasProject()) {
         statusText_->setText(QStringLiteral("未打开工程"));
         zoomText_->clear();
@@ -275,7 +358,7 @@ void MainWindow::updateStatus() {
     auto status = QStringLiteral("%1  ·  %2 个对象").arg(session->stepName()).arg(session->visibleObjectCount());
     if (session->missingObjectCount() > 0)
         status += QStringLiteral("  ·  %1 个显示缺失").arg(session->missingObjectCount());
-    statusText_->setText(status);
+    statusText_->setText(controller.busy() ? controller.progress() : status);
     zoomText_->setText(QStringLiteral("%1 px/%2")
         .arg(session->viewZoom() / session->unitsPerMm(), 0, 'f', 2).arg(session->unit()));
 }

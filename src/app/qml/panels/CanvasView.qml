@@ -51,10 +51,14 @@ Item {
     }
 
     onMeasureModeChanged: cancelMeasurement()
-    Keys.onEscapePressed: cancelMeasurement()
+    Keys.onEscapePressed: { cancelMeasurement(); session.clearMarker() }
     Connections {
         target: view.session
         function onStepChanged() { view.cancelMeasurement(); }
+        function onMarkerChanged() {
+            if (view.session.marker.a !== undefined)
+                view.followingFit = false
+        }
         function onLinkedChanged() { stopFittingToShowSelection(); }
         function onSelectionChanged() { stopFittingToShowSelection(); }
 
@@ -256,6 +260,63 @@ Item {
         }
     }
 
+    Item {
+        id: issue
+        anchors.fill: parent
+        readonly property var dataPoint: view.session.marker
+        visible: dataPoint.a !== undefined
+        readonly property point start: visible ? view.screenAt(dataPoint.a) : Qt.point(0,0)
+        readonly property point end: visible ? view.screenAt(dataPoint.b) : start
+        Repeater {
+            model: issue.visible ? issue.dataPoint.lines : []
+            Rectangle {
+                required property var modelData
+                readonly property point a: view.screenAt(modelData.a)
+                readonly property point b: view.screenAt(modelData.b)
+                x: a.x
+                y: a.y - 2
+                height: 4
+                width: Math.hypot(b.x-a.x, b.y-a.y)
+                transformOrigin: Item.Left
+                rotation: Math.atan2(b.y-a.y,b.x-a.x)*180/Math.PI
+                color: "#ff7259"
+                antialiasing: true
+            }
+        }
+        Rectangle {
+            x: issue.start.x
+            y: issue.start.y - 1
+            width: Math.hypot(issue.end.x-issue.start.x, issue.end.y-issue.start.y)
+            height: 2
+            transformOrigin: Item.Left
+            rotation: Math.atan2(issue.end.y-issue.start.y,issue.end.x-issue.start.x)*180/Math.PI
+            color: "#ffdf70"
+            antialiasing: true
+        }
+        Repeater {
+            model: [issue.start, issue.end]
+            Rectangle {
+                required property point modelData
+                width: 10; height: 10; radius: 5
+                x: modelData.x-5; y: modelData.y-5
+                color: "#ffdf70"; border.color: "#162433"
+            }
+        }
+        Rectangle {
+            x: (issue.start.x+issue.end.x-width)/2
+            y: (issue.start.y+issue.end.y)/2-height-14
+            color: "#e6151f29"; radius: 4
+            width: caption.implicitWidth+16; height: caption.implicitHeight+10
+            Text {
+                id: caption
+                anchors.centerIn: parent
+                color: "#ffdf70"
+                text: issue.visible ? (issue.dataPoint.value * view.session.unitsPerMm).toFixed(4)
+                    + " " + view.session.unit + "  Δ "
+                    + ((issue.dataPoint.value-issue.dataPoint.limit)*view.session.unitsPerMm).toFixed(4) : ""
+            }
+        }
+    }
     Flow {
         id: toolbar
         anchors.top: parent.top
