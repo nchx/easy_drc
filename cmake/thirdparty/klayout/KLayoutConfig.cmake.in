@@ -3,27 +3,18 @@
 #
 # 由 build_klayout_sdk.ps1 生成到 <sdk>/lib/cmake/KLayout/。
 # 暴露目标: KLayout::tl, KLayout::gsi, KLayout::db（gsi 依赖 tl，db 依赖 gsi）。
-#
-# 坐标位宽（32/64）记录在 KLayout_COORD_BITS；消费方应据此 static_assert。
+# 坐标位宽（32/64）记录在 KLayout_COORD_BITS。
 # ============================================================================
 
-@PACKAGE_INIT@
-
-include(CMakeFindDependencyMacro)
-
-# 运行依赖：pthread + zlib（由 vcpkg 提供）
-find_dependency(Threads)
-find_dependency(ZLIB)
-
-set(_klayout_coord_bits @KLAYOUT_COORD_BITS@)
+get_filename_component(_KLAYOUT_PREFIX "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
 
 # tl
 if(NOT TARGET KLayout::tl)
     add_library(KLayout::tl SHARED IMPORTED)
     set_target_properties(KLayout::tl PROPERTIES
-        IMPORTED_LOCATION "${CMAKE_CURRENT_LIST_DIR}/../../../bin/klayout_tl.dll"
-        IMPORTED_IMPLIB     "${CMAKE_CURRENT_LIST_DIR}/../../../lib/klayout_tl.lib"
-        INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_LIST_DIR}/../../../include/klayout/tl"
+        IMPORTED_LOCATION "${_KLAYOUT_PREFIX}/bin/klayout_tl.dll"
+        IMPORTED_IMPLIB     "${_KLAYOUT_PREFIX}/lib/klayout_tl.lib"
+        INTERFACE_INCLUDE_DIRECTORIES "${_KLAYOUT_PREFIX}/include/klayout/tl"
     )
 endif()
 
@@ -31,9 +22,9 @@ endif()
 if(NOT TARGET KLayout::gsi)
     add_library(KLayout::gsi SHARED IMPORTED)
     set_target_properties(KLayout::gsi PROPERTIES
-        IMPORTED_LOCATION "${CMAKE_CURRENT_LIST_DIR}/../../../bin/klayout_gsi.dll"
-        IMPORTED_IMPLIB     "${CMAKE_CURRENT_LIST_DIR}/../../../lib/klayout_gsi.lib"
-        INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_LIST_DIR}/../../../include/klayout/gsi;${CMAKE_CURRENT_LIST_DIR}/../../../include/klayout/tl"
+        IMPORTED_LOCATION "${_KLAYOUT_PREFIX}/bin/klayout_gsi.dll"
+        IMPORTED_IMPLIB     "${_KLAYOUT_PREFIX}/lib/klayout_gsi.lib"
+        INTERFACE_INCLUDE_DIRECTORIES "${_KLAYOUT_PREFIX}/include/klayout/gsi;${_KLAYOUT_PREFIX}/include/klayout/tl"
         INTERFACE_LINK_LIBRARIES "KLayout::tl"
     )
 endif()
@@ -42,15 +33,13 @@ endif()
 if(NOT TARGET KLayout::db)
     add_library(KLayout::db SHARED IMPORTED)
     set_target_properties(KLayout::db PROPERTIES
-        IMPORTED_LOCATION "${CMAKE_CURRENT_LIST_DIR}/../../../bin/klayout_db.dll"
-        IMPORTED_IMPLIB     "${CMAKE_CURRENT_LIST_DIR}/../../../lib/klayout_db.lib"
-        INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_LIST_DIR}/../../../include/klayout/db;${CMAKE_CURRENT_LIST_DIR}/../../../include/klayout/gsi;${CMAKE_CURRENT_LIST_DIR}/../../../include/klayout/tl"
+        IMPORTED_LOCATION "${_KLAYOUT_PREFIX}/bin/klayout_db.dll"
+        IMPORTED_IMPLIB     "${_KLAYOUT_PREFIX}/lib/klayout_db.lib"
+        INTERFACE_INCLUDE_DIRECTORIES "${_KLAYOUT_PREFIX}/include/klayout/db;${_KLAYOUT_PREFIX}/include/klayout/gsi;${_KLAYOUT_PREFIX}/include/klayout/tl"
         INTERFACE_LINK_LIBRARIES "KLayout::gsi"
     )
 endif()
 
 set(KLayout_VERSION "0.30.12")
-set(KLayout_COORD_BITS "${_klayout_coord_bits}")
+set(KLayout_COORD_BITS "@KLAYOUT_COORD_BITS@")
 set(KLayout_FOUND TRUE)
-
-check_required_components(KLayout)

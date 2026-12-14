@@ -27,6 +27,7 @@ kl::Region hole(const Drill &);
 Finding distance(const kl::Region &, const kl::Region &, bool, const Job &);
 using Emit = std::function<void(Finding)>;
 void gaps(const kl::Region &, const Material &, double, const Job &, Stat &, const Emit &);
+void mergeGapMarkers(const std::vector<Polygon> &, Coord cellWidth, const Job &, GapMerge, GapStats &, kl::Region &);
 class Index {
     struct Node {
         Box box;

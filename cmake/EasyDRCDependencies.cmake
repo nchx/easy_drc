@@ -13,8 +13,8 @@ endif()
 
 # OdbDesign Core 的传递依赖
 find_package(protobuf CONFIG REQUIRED)
-find_package(LibArchive REQUIRED)
 find_package(ZLIB REQUIRED)
+include("${CMAKE_CURRENT_LIST_DIR}/EasyDRCLibArchive.cmake")
 
 find_package(OdbDesign CONFIG REQUIRED)
 find_package(KLayout CONFIG REQUIRED)

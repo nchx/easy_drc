@@ -1,4 +1,5 @@
 #include "dfm/dfm.hpp"
+#include "dfm/ops/geometry.hpp"
 #include "db/builder.hpp"
 #include "io/odb_importer.hpp"
 #include <gtest/gtest.h>
@@ -126,6 +127,135 @@ TEST(Dfm, SameNetNotCopperSpacing) {
     EXPECT_EQ(l.minimum->grade, Grade::Green);
     ASSERT_EQ(l.findings.size(), 1u);
     EXPECT_NEAR(l.findings.front().value, .20, 1e-8);
+}
+TEST(Dfm, GroupedGapReplayAndBudget) {
+    Board b;
+    auto layer = b.layer("top");
+    // Each row has two equal gaps with a third island between the outer
+    // two. A separate gap just above green must still be measured.
+    for (int y : {-60000, -20000, 20000, 60000}) {
+        b.add(layer, {-15100, y, -1100, y + 12000});
+        b.add(layer, {0, y, 100, y + 12000});
+        b.add(layer, {1200, y, 16000, y + 12000});
+        b.add(layer, {18510, y, 23000, y + 12000});
+    }
+    auto doc = b.document();
+    auto group = defaults(doc->read());
+    auto measure = [&](GapMerge mode, unsigned workers) {
+        Job job{doc, std::make_shared<Group>(group), 1, doc->current_revision(), 1};
+        job.gap = {mode, workers, mode == GapMerge::Grouped};
+        return execute(job);
+    };
+    for (auto budget : {100u, 3u}) {
+        group.entries[0].budget = budget;
+        auto reference = measure(GapMerge::Global, 1);
+        auto &a = reference.rules.at(0).layers.at(0);
+        ASSERT_EQ(a.complete, budget == 100);
+        if (a.complete) {
+            EXPECT_EQ(a.grades[0], 8u);
+            EXPECT_EQ(a.grades[3], 4u);
+        }
+        for (auto workers : {1u, 2u, 4u}) {
+            auto result = measure(GapMerge::Grouped, workers);
+            ASSERT_TRUE(result.stats.back().gap);
+            auto &stats = *result.stats.back().gap;
+            EXPECT_GE(stats.groups, 4u);
+            EXPECT_EQ(stats.workers, workers);
+            EXPECT_TRUE(stats.fallback.empty());
+            auto &c = result.rules.at(0).layers.at(0);
+            EXPECT_EQ(a.complete, c.complete);
+            EXPECT_EQ(a.units.count, c.units.count);
+            EXPECT_EQ(a.grades, c.grades);
+            ASSERT_TRUE(a.minimum && c.minimum);
+            EXPECT_EQ(a.minimum->key, c.minimum->key);
+            ASSERT_EQ(a.findings.size(), c.findings.size());
+            for (size_t i = 0; i < a.findings.size(); ++i) {
+                auto &x = a.findings[i], &y = c.findings[i];
+                EXPECT_EQ(x.number, y.number);
+                EXPECT_EQ(x.key, y.key);
+                EXPECT_EQ(x.value, y.value);
+                EXPECT_TRUE(x.a.edge == y.a.edge && x.b.edge == y.b.edge);
+                EXPECT_TRUE(x.a.source == y.a.source && x.b.source == y.b.source);
+            }
+        }
+    }
+}
+TEST(Dfm, MarkerGridBoundariesAndFallback) {
+    Job job;
+    job.gap.workers = 2;
+    std::vector<Polygon> polys;
+    // Bridge the first two groups with a late, long polygon. The fourth
+    // touches only at a corner and the last is an independent component.
+    for (Box box : {Box(-420, -10, -390, 20), Box(390, 0, 420, 20), Box(-400, -4, 400, 2),
+                    Box(420, 20, 450, 40), Box(1000, 0, 1030, 2)})
+        polys.emplace_back(box);
+    auto compare = [&](GapMerge mode, Coord width) {
+        GapStats stats, baseline;
+        kl::Region grouped, global;
+        mergeGapMarkers(polys, width, job, mode, stats, grouped);
+        mergeGapMarkers(polys, width, job, GapMerge::Global, baseline, global);
+        EXPECT_TRUE((grouped ^ global).empty());
+        EXPECT_EQ(grouped.count(), global.count());
+        return stats;
+    };
+    auto stats = compare(GapMerge::Grouped, 100);
+    EXPECT_EQ(stats.groups, 2u);
+    EXPECT_EQ(stats.largestGroup, 4u);
+    EXPECT_TRUE(stats.fallback.empty());
+    EXPECT_EQ(compare(GapMerge::Auto, 100).fallback, "small-input");
+    EXPECT_EQ(compare(GapMerge::Grouped, 2000).fallback, "dominant-group");
+    polys.emplace_back(Box(-1000000, 0, 1000000, 1));
+    EXPECT_EQ(compare(GapMerge::Grouped, 1).fallback, "grid-budget");
+    job.cancel = true;
+    EXPECT_THROW(compare(GapMerge::Grouped, 100), Cancelled);
+}
+TEST(Dfm, SeparateGapsOnSameSourcePair) {
+    Board b;
+    auto layer = b.layer("top");
+    b.add(layer, {-20000, 0, 0, 60000});
+    b.add(layer, {1200, 0, 20000, 60000});
+    // Recess the middle of the right pour without severing it. Both gaps
+    // have identical source objects but must survive as distinct witnesses.
+    b.add(layer, {1000, 10000, 12000, 50000}, true);
+    b.add(layer, {-10000, -20000, 0, -10000}, false, "GND");
+    b.add(layer, {1, -20000, 10000, -10000}); // unknown net, one DBU
+    auto doc = b.document();
+    Job job{doc, std::make_shared<Group>(defaults(doc->read())), 1, doc->current_revision(), 1};
+    job.gap = {GapMerge::Grouped, 2, true};
+    auto result = execute(job);
+    ASSERT_TRUE(result.complete);
+    auto &findings = result.rules.at(0).layers.at(0).findings;
+    ASSERT_EQ(findings.size(), 3u);
+    EXPECT_DOUBLE_EQ(findings[0].value, kQ_MM);
+    EXPECT_NEAR(findings[1].value, .12, 1e-8);
+    EXPECT_NEAR(findings[2].value, .12, 1e-8);
+    EXPECT_NE(findings[1].key, findings[2].key);
+    EXPECT_TRUE(findings[1].a.ref == findings[2].a.ref && findings[1].b.ref == findings[2].b.ref);
+}
+TEST(Dfm, AutomaticGapMergeWithSlantedMarkers) {
+    // Exercise Auto above the threshold with overlapping, angled edges and
+    // integer intersections. Every cluster crosses multiple grid cells.
+    std::vector<Polygon> polys;
+    for (int i = -32; i < 32; ++i) {
+        int x = i * 1000;
+        for (int j = 0; j < 65; ++j) {
+            Point pts[] = {{x, -70 + j}, {x + 40, 90 - j}, {x + 140, 60 + j}, {x + 110, -40 - j}};
+            Polygon p;
+            p.assign_hull(pts, pts + 4);
+            polys.push_back(p);
+        }
+    }
+    Job job;
+    job.gap.workers = 4;
+    GapStats stats, original;
+    kl::Region grouped, global;
+    mergeGapMarkers(polys, 100, job, GapMerge::Auto, stats, grouped);
+    mergeGapMarkers(polys, 100, job, GapMerge::Global, original, global);
+    EXPECT_EQ(stats.groups, 64u);
+    EXPECT_EQ(stats.workers, 4u);
+    EXPECT_EQ(stats.largestGroup, 65u);
+    EXPECT_EQ(grouped.count(), global.count());
+    EXPECT_TRUE((grouped ^ global).empty());
 }
 TEST(Dfm, ExposureConflictAndBudget) {
     Board b;

@@ -81,12 +81,28 @@ struct RuleResult {
     std::vector<LayerResult> layers;
     std::string parameterKey;
 };
+// Execution policy only. These options never change rule binding or thresholds.
+enum class GapMerge { Auto, Global, Grouped };
+struct GapOptions {
+    GapMerge merge = GapMerge::Auto;
+    unsigned workers = 0; // 0 = bounded hardware default
+    bool verify = false;  // replay the same candidates through the global reference
+};
+struct GapStats {
+    size_t uniquePairs = 0, markers = 0, cellVisits = 0, groups = 0, largestGroup = 0;
+    size_t mergedPolygons = 0, voids = 0, unassigned = 0, multiAssigned = 0;
+    unsigned workers = 0;
+    double scanMs = 0, prepareMs = 0, groupMs = 0, mergeMs = 0, longestMergeMs = 0;
+    double subtractMs = 0, voidMergeMs = 0, assignMs = 0, emitMs = 0, referenceMs = 0;
+    std::string fallback;
+};
 struct Stat {
     std::string op, step, layer;
     uint64_t input = 0, output = 0;
     double ms = 0;
     std::vector<std::string> consumers;
     std::string error;
+    std::optional<GapStats> gap;
 };
 struct Record {
     uint64_t run = 0, session = 0, revision = 0, groupRevision = 0, content = 0;
@@ -109,6 +125,7 @@ struct Job {
     uint64_t session = 0, revision = 0, run = 0;
     std::atomic_bool cancel{false};
     std::function<void(Progress)> progress;
+    GapOptions gap;
 };
 Record execute(const Job &);
 } // namespace easydrc::dfm

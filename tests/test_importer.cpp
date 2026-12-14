@@ -241,15 +241,17 @@ TEST(Importer, StandardSymbolsPreserveArcsAndRejectImpossibleDimensions) {
     fixture::write_file(root / "steps" / "pcb" / "layers" / "top" / "features",
         "UNITS=MM\n$1 oval500x1500\n$2 rect2000x1000xr250x12\n$3 ths1600x800x0x4x200\n"
         "$4 rect1000x500xr400\n$5 ths1000x1200x0x4x100\n$6 r0\n"
+        "$7 rect4000x3000xc500\n$8 r0.0001\n"
         "P 1 1 1 P 0 0;\nP 2 2 2 P 0 0;\nP 3 3 3 P 0 0;\n"
-        "P 4 4 4 P 0 0;\nP 5 5 5 P 0 0;\nP 6 6 6 P 0 0;\n");
+        "P 4 4 4 P 0 0;\nP 5 5 5 P 0 0;\nP 6 6 6 P 0 0;\n"
+        "P 7 7 7 P 0 0;\nP 8 8 8 P 0 0;\n");
     edb::PcbDocument doc;
     const auto result = io::import_odb_directory(doc, root);
     ASSERT_TRUE(result.ok) << result.error;
     const auto view = doc.read();
     const auto* refs = view.by_layer("top");
     ASSERT_NE(refs, nullptr);
-    ASSERT_EQ(refs->size(), 6u);
+    ASSERT_EQ(refs->size(), 8u);
     for (const auto& ref : *refs) {
         const auto* flash = view.find<edb::Flash>(ref.id);
         ASSERT_NE(flash, nullptr);
@@ -262,7 +264,7 @@ TEST(Importer, StandardSymbolsPreserveArcsAndRejectImpossibleDimensions) {
             continue;
         }
         ASSERT_TRUE(symbol->decode_ok) << symbol->name;
-        if (ordinal == 5) {
+        if (ordinal == 5 || ordinal == 7) {
             EXPECT_TRUE(symbol->zero_aperture());
             continue;
         }
@@ -272,12 +274,128 @@ TEST(Importer, StandardSymbolsPreserveArcsAndRejectImpossibleDimensions) {
         ASSERT_EQ(outline->islands().size(), ordinal == 2 ? 4u : 1u);
         if (ordinal == 0)
             EXPECT_EQ(outline->bbox(), edb::Box(-2500, -7500, 2500, 7500));
+        if (ordinal == 6)
+            EXPECT_EQ(outline->bbox(), edb::Box(-20000, -15000, 20000, 15000));
         const auto& ring = outline->islands().front().outer;
         const auto arcs = std::count_if(ring.begin(), ring.end(), [](const auto& part) {
             return std::holds_alternative<edb::Arc>(part);
         });
-        EXPECT_EQ(arcs, ordinal == 0 ? 4 : 2);
+        if (ordinal == 6) {
+            EXPECT_EQ(arcs, 0);
+            EXPECT_EQ(ring.size(), 8u);
+        } else {
+            EXPECT_EQ(arcs, ordinal == 0 ? 4 : 2);
+        }
     }
+}
+
+TEST(Importer, DegenerateDocumentSurfaceDoesNotAbortJob) {
+    const auto root = fixture::make_f1("degenerate_surface");
+    fixture::write_file(root / "steps" / "pcb" / "layers" / "top" / "features",
+        "UNITS=MM\n"
+        "S P 0;ID=1\nOB 10 10 I\nOS 10 10\nOE\nSE\n"
+        "S P 0;ID=2\nOB 0 0 I\nOS 10 0\nOS 10 10\nOS 0 10\nOS 0 0\nOE\nSE\n");
+
+    edb::PcbDocument doc;
+    const auto result = io::import_odb_directory(doc, root);
+    ASSERT_TRUE(result.ok) << result.error;
+    const auto view = doc.read();
+    const auto* refs = view.by_layer("top");
+    ASSERT_NE(refs, nullptr);
+    const auto surfaces = std::count_if(refs->begin(), refs->end(), [](const edb::EntityRef& ref) {
+        return ref.type == edb::EntityType::Surface;
+    });
+    EXPECT_EQ(surfaces, 1);
+}
+
+TEST(Importer, PadArbitraryOrientationIsPreserved) {
+    const auto root = fixture::make_f1("pad_arbitrary_orientation");
+    fixture::write_file(root / "steps" / "pcb" / "layers" / "top" / "features",
+        "UNITS=MM\n$1 rect400x200\n"
+        "P 10 10 1 P 0 8 180;\n"
+        "P 12 10 1 P 0 9 -90;\n");
+    edb::PcbDocument doc;
+    const auto result = io::import_odb_directory(doc, root);
+    ASSERT_TRUE(result.ok) << result.error;
+
+    const auto view = doc.read();
+    const auto* refs = view.by_layer("top");
+    ASSERT_NE(refs, nullptr);
+    const edb::Flash* rotated = nullptr;
+    const edb::Flash* mirrored = nullptr;
+    for (const auto& ref : *refs) {
+        const auto* flash = view.find<edb::Flash>(ref.id);
+        if (!flash)
+            continue;
+        if (flash->location == edb::Point(edb::round_mm_to_coord(10), edb::round_mm_to_coord(10)))
+            rotated = flash;
+        if (flash->location == edb::Point(edb::round_mm_to_coord(12), edb::round_mm_to_coord(10)))
+            mirrored = flash;
+    }
+    ASSERT_NE(rotated, nullptr);
+    ASSERT_NE(mirrored, nullptr);
+    EXPECT_DOUBLE_EQ(rotated->rotation_deg, 180.0);
+    EXPECT_FALSE(rotated->mirror);
+    EXPECT_DOUBLE_EQ(mirrored->rotation_deg, -90.0);
+    EXPECT_TRUE(mirrored->mirror);
+}
+
+TEST(Importer, CustomStrokeApertureAndDocumentLayer) {
+    const auto root = fixture::make_f1("custom_stroke_aperture");
+    auto matrix = fixture::f1_matrix();
+    matrix += "LAYER {\nNAME=drill.doc\nROW=20\nCONTEXT=MISC\nTYPE=DOCUMENT\n"
+              "POLARITY=POSITIVE\n}\n";
+    fixture::write_file(root / "matrix" / "matrix", matrix);
+    fixture::write_file(root / "symbols" / "drill_symbol1" / "features",
+        "UNITS=MM\nF 2\n$0 r254\n"
+        "L 0 -1.016 0 1.016 0 P 0;;ID=1\n"
+        "L -1.016 0 1.016 0 0 P 0;;ID=2\n");
+    fixture::write_file(root / "steps" / "pcb" / "layers" / "drill.doc" / "features",
+        "UNITS=MM\n$1 drill_symbol1\n"
+        "P 10 10 1 P 0 8 0;\n"
+        "L 0 0 5 0 1 P 0;\n");
+
+    edb::PcbDocument doc;
+    const auto result = io::import_odb_directory(doc, root);
+    ASSERT_TRUE(result.ok) << result.error;
+    EXPECT_TRUE(result.all_parsed());
+    for (const auto& item : result.items)
+        EXPECT_NE(item.status, edb::ParseStatus::OkWithUnknown)
+            << item.file << ": " << item.diagnostic;
+
+    const auto view = doc.read();
+    const auto* refs = view.by_layer("drill.doc");
+    ASSERT_NE(refs, nullptr);
+    ASSERT_EQ(refs->size(), 2u);
+    const edb::Flash* flash = nullptr;
+    for (const auto& ref : *refs) {
+        if (ref.type == edb::EntityType::Flash)
+            flash = view.find<edb::Flash>(ref.id);
+    }
+    ASSERT_NE(flash, nullptr);
+    const auto* symbol = view.find<edb::SymbolDefinition>(flash->symbol_id);
+    ASSERT_NE(symbol, nullptr);
+    EXPECT_TRUE(symbol->decode_ok) << symbol->diagnostic;
+    EXPECT_EQ(symbol->shape, edb::SymbolDefinition::Shape::Outline);
+    ASSERT_EQ(symbol->exposures.size(), 1u);
+    ASSERT_TRUE(symbol->exposures.front().outline);
+    const auto box = symbol->exposures.front().outline->bbox();
+    EXPECT_NEAR(edb::coord_to_mm(box.left()), -1.143, 0.002);
+    EXPECT_NEAR(edb::coord_to_mm(box.right()), 1.143, 0.002);
+    EXPECT_NEAR(edb::coord_to_mm(box.bottom()), -1.143, 0.002);
+    EXPECT_NEAR(edb::coord_to_mm(box.top()), 1.143, 0.002);
+
+    const auto* layers = view.by_type(edb::EntityType::LayerDefinition);
+    ASSERT_NE(layers, nullptr);
+    const edb::LayerDefinition* document_layer = nullptr;
+    for (const auto id : *layers) {
+        const auto* layer = view.find<edb::LayerDefinition>(id);
+        if (layer && layer->name == "drill.doc")
+            document_layer = layer;
+    }
+    ASSERT_NE(document_layer, nullptr);
+    EXPECT_EQ(document_layer->matrix_context, edb::LayerContext::Misc);
+    EXPECT_EQ(document_layer->matrix_type, edb::LayerType::Document);
 }
 
 TEST(Importer, I01_ImportF2PanelAndInstanceEdit) {

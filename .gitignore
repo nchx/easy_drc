@@ -13,3 +13,6 @@ easydrc-odb-*
 
 /vcpkg_installed/
 .vscode/
+data/*
+docs/*
+AGENTS.md

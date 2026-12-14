@@ -1,17 +1,9 @@
 # ============================================================================
 # OdbDesign Core SDK overlay — 独立 CMake 工程
 #
-# 依据 docs/技术方案/build.md §6：
-#   - 不直接 add_subdirectory(3rdParty/OdbDesign)（会拉取 Crow/gRPC/App/Server）。
-#   - 显式列 FileModel、ProductModel、必要 Utils 源文件。
-#   - 保留 protobuf 生成（proto import 闭包），保留 libarchive/zlib。
-#   - 设置 OdbDesign_EXPORTS / Utils_EXPORTS 控制 Windows DLL 导出。
-#
-# 裁剪说明（见 docs/status/决议记录.md ADR-014）：
-#   核心解析/模型依赖链（FileArchive → StepDirectory → EdaDataFile → DesignCache）
-#   不含 Crow；Crow 仅存在于 App 服务端文件（IOdbServerApp/RouteController/
-#   RequestAuthentication*/crow_win.h/CrowReturnable）。Core 目标不编译这些文件，
-#   故无需 Crow/gRPC 依赖。
+# 不直接 add_subdirectory(3rdParty/OdbDesign)（会拉取 Crow/gRPC/App/Server）；
+# 显式列出 FileModel、ProductModel 和无 Crow 的 Utils/App 子集。
+# 核心解析/模型依赖链不包含 Crow，故无需 Crow/gRPC 依赖。
 # ============================================================================
 
 cmake_minimum_required(VERSION 3.25)
@@ -32,8 +24,8 @@ set(ODBDESIGN_SRC_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../../3rdParty/OdbDesign")
 
 # ── 依赖 ──────────────────────────────────────────────────────────────
 find_package(protobuf CONFIG REQUIRED)
-find_package(LibArchive REQUIRED)
 find_package(ZLIB REQUIRED)
+include("${CMAKE_CURRENT_LIST_DIR}/../../EasyDRCLibArchive.cmake")
 
 # ── protobuf 生成 ─────────────────────────────────────────────────────
 set(PROTO_DIR "${ODBDESIGN_SRC_ROOT}/OdbDesignLib/protoc")
@@ -41,9 +33,6 @@ file(GLOB PROTO_FILES "${PROTO_DIR}/*.proto")
 
 set(PROTO_BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/protoc")
 file(MAKE_DIRECTORY "${PROTO_BINARY_DIR}")
-
-# 依赖 protobuf::libprotobuf 以使用 protobuf_generate
-find_package(Protobuf CONFIG REQUIRED)
 
 # 用上游同名函数生成 .pb.h/.pb.cc（EXPORT_MACRO 为空：Core 内生成文件本身不使用导出宏）
 protobuf_generate(
@@ -88,6 +77,7 @@ target_include_directories(Utils
         $<BUILD_INTERFACE:${UTILS_SRC_ROOT}>
     INTERFACE
         $<INSTALL_INTERFACE:include>
+        $<INSTALL_INTERFACE:include/Utils>
 )
 target_link_libraries(Utils PRIVATE LibArchive::LibArchive)
 set_target_properties(Utils PROPERTIES OUTPUT_NAME "odbdesign_utils")
@@ -148,6 +138,7 @@ target_include_directories(OdbDesign
         $<BUILD_INTERFACE:${PROTO_BINARY_DIR}>
     INTERFACE
         $<INSTALL_INTERFACE:include>
+        $<INSTALL_INTERFACE:include/protoc>
 )
 target_link_libraries(OdbDesign PUBLIC Utils protobuf::libprotobuf)
 target_link_libraries(OdbDesign PRIVATE ZLIB::ZLIB)

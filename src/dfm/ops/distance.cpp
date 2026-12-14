@@ -2,6 +2,7 @@
 #include "dbEdges.h"
 #include "dbEdgePairs.h"
 #include "dbPolygonTools.h"
+#include <chrono>
 #include <cmath>
 #include <set>
 namespace easydrc::dfm {
@@ -195,6 +196,85 @@ static void scan(const kl::Region &copper, Coord limit, const Job &job, std::vec
         ordered.emplace_back(i->lesser(), i->greater(), true);
     }
 }
+namespace {
+struct GapTimer {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point last = Clock::now();
+    double operator()() {
+        auto now = Clock::now();
+        auto ms = std::chrono::duration<double, std::milli>(now - last).count();
+        last = now;
+        return ms;
+    }
+};
+
+using Membership = std::vector<std::vector<size_t>>;
+std::vector<size_t> selectGaps(const kl::Region &copper, const std::vector<Polygon> &polys,
+                               const std::vector<Nearest> &candidates, Coord width, const Job &job,
+                               GapMerge mode, GapStats &stats, Membership *trace) {
+    kl::Region markers;
+    mergeGapMarkers(polys, width, job, mode, stats, markers);
+    stats.mergedPolygons = markers.count();
+    // Keep subtraction and witness assignment global, even for grouped unions.
+    GapTimer tick;
+    auto voids = markers - copper;
+    stats.subtractMs = tick();
+    check(job);
+    voids.merge(true);
+    stats.voidMergeMs = tick();
+    check(job);
+    std::vector<VoidTest> clusters;
+    Items boxes;
+    std::vector<Coord> left;
+    for (auto it = voids.begin(); !it.at_end(); ++it) {
+        check(job);
+        boxes.emplace_back(it->box(), clusters.size());
+        left.push_back(it->box().left());
+        clusters.emplace_back(*it);
+    }
+    stats.voids = clusters.size();
+    if (trace)
+        trace->resize(clusters.size());
+    voids.clear();
+    Index index(std::move(boxes));
+    std::vector<size_t> best(clusters.size(), candidates.size());
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        check(job);
+        auto &n = candidates[i];
+        Point mid(P((n.a.x() + n.b.x()) / 2, (n.a.y() + n.b.y()) / 2));
+        size_t hits = 0;
+        index.query(Box(mid, mid), [&](size_t j) {
+            if (!clusters[j].contains(mid, left[j]))
+                return;
+            ++hits;
+            if (trace)
+                (*trace)[j].push_back(i);
+            if (best[j] == candidates.size() || n.d < candidates[best[j]].d)
+                best[j] = i;
+        });
+        if (!hits) {
+            ++stats.unassigned;
+            best.push_back(i);
+        } else if (hits > 1)
+            ++stats.multiAssigned;
+    }
+    clusters.clear();
+    std::set<std::array<double, 4>> seen;
+    std::vector<size_t> winners;
+    for (auto i : best) {
+        check(job);
+        if (i == candidates.size())
+            continue;
+        auto a = candidates[i].a, c = candidates[i].b;
+        if (!seen.insert({a.x(), a.y(), c.x(), c.y()}).second)
+            continue;
+        winners.push_back(i);
+    }
+    stats.assignMs = tick();
+    return winners;
+}
+} // namespace
+
 void gaps(const kl::Region &copper, const Material &material, double radius, const Job &job, Stat &stat,
           const Emit &emitFinding) {
     auto b = copper.bbox();
@@ -203,13 +283,19 @@ void gaps(const kl::Region &copper, const Material &material, double radius, con
                           std::abs(double(b.top()))}) >=
         kCoordMax)
         throw std::range_error("间距搜索范围超限");
+    auto &stats = stat.gap.emplace();
+    GapTimer tick;
     std::vector<kl::EdgePair> ordered;
     scan(copper, Coord(limit), job, ordered);
+    stats.scanMs = tick();
     stat.input = ordered.size();
     std::sort(ordered.begin(), ordered.end());
     ordered.erase(std::unique(ordered.begin(), ordered.end()), ordered.end());
     std::vector<Nearest> candidates;
-    kl::Region markers;
+    stats.uniquePairs = ordered.size();
+    std::vector<Polygon> markers;
+    markers.reserve(ordered.size());
+    candidates.reserve(ordered.size());
     Items sourceBoxes;
     Sources edges;
     for (size_t i = 0; i < material.objects.size(); ++i) {
@@ -237,64 +323,61 @@ void gaps(const kl::Region &copper, const Material &material, double radius, con
         if (oa < material.objects.size() && ob < material.objects.size() &&
             !material.objects[oa].net.empty() && material.objects[oa].net == material.objects[ob].net)
             continue;
-        markers.insert(pair.normalized().to_polygon(1));
+        markers.push_back(pair.normalized().to_polygon(1));
         candidates.push_back(n);
     }
+    stats.markers = markers.size();
+    stats.prepareMs = tick();
     if (candidates.empty())
         return;
     ordered.clear();
     ordered.shrink_to_fit();
     check(job);
-    // (markers - copper) merged is identical to (markers merged) - copper.
-    // Merging the heavily overlapping witness polygons first reduces the
-    // boolean input from hundreds of thousands of strips to the local gaps.
-    markers.merge(true);
-    check(job);
-    auto voids = markers - copper;
-    check(job);
-    voids.merge(true);
-    check(job);
-    std::vector<VoidTest> clusters;
-    Items boxes;
-    std::vector<Coord> left;
-    for (auto it = voids.begin(); !it.at_end(); ++it) {
-        check(job);
-        boxes.emplace_back(it->box(), clusters.size());
-        left.push_back(it->box().left());
-        clusters.emplace_back(*it);
+    Membership trace;
+    auto winners = selectGaps(copper, markers, candidates, Coord(limit), job, job.gap.merge, stats,
+                              job.gap.verify ? &trace : nullptr);
+    if (job.gap.verify) {
+        // Same immutable candidate array and source index. Equal ordered IDs
+        // imply identical distances, edges, evidence and budget prefixes,
+        // including measurements later suppressed as Grade::Clear.
+        GapStats reference;
+        GapTimer replay;
+        Membership original;
+        auto expected = selectGaps(copper, markers, candidates, Coord(limit), job, GapMerge::Global, reference, &original);
+        stats.referenceMs = replay();
+        auto diff = std::mismatch(expected.begin(), expected.end(), winners.begin(), winners.end());
+        if (diff.first != expected.end() || diff.second != winners.end()) {
+            auto describe = [&](auto i, auto end) {
+                if (i == end)
+                    return std::string("end");
+                auto &n = candidates[*i];
+                return std::to_string(*i) + " A(mm)=(" + std::to_string(n.a.x() * kQ_MM) + "," +
+                       std::to_string(n.a.y() * kQ_MM) + ") B(mm)=(" + std::to_string(n.b.x() * kQ_MM) + "," +
+                       std::to_string(n.b.y() * kQ_MM) + ")";
+            };
+            throw std::runtime_error("gap replay mismatch at " + std::to_string(diff.first - expected.begin()) +
+                                     ": expected " + describe(diff.first, expected.end()) +
+                                     ", got " + describe(diff.second, winners.end()));
+        }
+        // Each list is already in candidate order. Compare the partition
+        // independently of the polygon order returned by KLayout.
+        std::sort(trace.begin(), trace.end());
+        std::sort(original.begin(), original.end());
+        if (trace != original) {
+            auto mismatch = std::mismatch(original.begin(), original.end(), trace.begin(), trace.end());
+            throw std::runtime_error("gap replay void membership mismatch at sorted group " +
+                                     std::to_string(mismatch.first - original.begin()));
+        }
     }
-    voids.clear();
-    Index index(std::move(boxes));
-    std::vector<size_t> best(clusters.size(), candidates.size());
-    for (size_t i = 0; i < candidates.size(); ++i) {
+    tick();
+    for (auto i : winners) {
         check(job);
-        auto &n = candidates[i];
-        Point mid(P((n.a.x() + n.b.x()) / 2, (n.a.y() + n.b.y()) / 2));
-        bool found = false;
-        index.query(Box(mid, mid), [&](size_t j) {
-            if (!clusters[j].contains(mid, left[j]))
-                return;
-            found = true;
-            if (best[j] == candidates.size() || n.d < candidates[best[j]].d)
-                best[j] = i;
-        });
-        if (!found)
-            best.push_back(i);
-    }
-    clusters.clear();
-    std::set<std::array<double, 4>> seen;
-    for (auto i : best) {
-        check(job);
-        if (i == candidates.size())
-            continue;
         auto x = candidates[i].result();
-        auto a = x.a.point, c = x.b.point;
-        if (!seen.insert({a.x(), a.y(), c.x(), c.y()}).second)
-            continue;
         source(x.a, material, lookup, edges);
         source(x.b, material, lookup, edges);
         ++stat.output;
         emitFinding(std::move(x));
     }
+    stats.emitMs = tick();
 }
 } // namespace easydrc::dfm

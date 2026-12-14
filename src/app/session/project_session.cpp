@@ -25,7 +25,8 @@ using db::EntityType;
 bool is_panel_layer(const db::LayerDefinition& definition) {
     if (definition.matrix_type == db::LayerType::Dielectric)
         return false;
-    if (definition.matrix_context == db::LayerContext::Misc)
+    if (definition.matrix_context == db::LayerContext::Misc &&
+        definition.matrix_type != db::LayerType::Document)
         return false;
     return definition.valid;
 }

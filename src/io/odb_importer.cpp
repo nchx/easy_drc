@@ -11,6 +11,7 @@
 #include "../db/geometry_types.hpp"
 
 #include <OdbDesign.h>
+#include <dbPolygonTools.h>
 #include <dbRegion.h>
 
 #include <algorithm>
@@ -185,24 +186,166 @@ db::Contour read_ring(const odb::ContourPolygon& contour, double factor) {
     return ring;
 }
 
+bool degenerate_ring(const db::Contour& ring) {
+    if (ring.empty())
+        return true;
+    db::Box box;
+    db::Point initial;
+    db::Point previous;
+    bool first = true;
+    for (const auto& segment : ring) {
+        const auto* edge = std::get_if<db::Edge>(&segment);
+        const auto* arc = std::get_if<db::Arc>(&segment);
+        if (!edge && !arc)
+            return true;
+        const auto start = edge ? edge->p1() : arc->start;
+        const auto end = edge ? edge->p2() : arc->end;
+        if (!first && start != previous)
+            return true;
+        if (arc && arc->start == arc->center)
+            return true;
+        box += edge ? edge->bbox() : arc->bbox();
+        previous = end;
+        if (first)
+            initial = start;
+        first = false;
+    }
+    return first || previous != initial || box.left() == box.right() || box.bottom() == box.top();
+}
+
 db::Outline read_contours(const odb::FeaturesFile::FeatureRecord& feature, double factor) {
     std::vector<db::SurfaceIsland> islands;
+    bool have_outer = false;
+    bool current_island_valid = false;
     for (const auto& contour : feature.m_contourPolygons) {
         if (!contour)
             throw std::invalid_argument("missing surface contour");
         auto ring = read_ring(*contour, factor);
         if (contour->type == odb::ContourPolygon::Type::Hole) {
-            if (islands.empty())
+            if (!have_outer)
                 throw std::invalid_argument("surface hole has no outer contour");
-            islands.back().holes.push_back(std::move(ring));
+            if (current_island_valid && !degenerate_ring(ring))
+                islands.back().holes.push_back(std::move(ring));
         } else {
-            islands.push_back({std::move(ring), {}});
+            have_outer = true;
+            current_island_valid = !degenerate_ring(ring);
+            if (current_island_valid)
+                islands.push_back({std::move(ring), {}});
         }
     }
     return islands.empty() ? nullptr : std::make_shared<const db::OutlineBlock>(std::move(islands));
 }
 
-// Decode each aperture in its declared units once, including all islands of custom surfaces.
+template <class Iterator>
+db::Contour ring_from_points(Iterator first, Iterator last) {
+    db::Contour ring;
+    if (first == last)
+        return ring;
+    const db::Point start = *first;
+    db::Point previous = start;
+    for (++first; first != last; ++first) {
+        if (*first != previous) {
+            ring.emplace_back(db::Edge(previous, *first));
+            previous = *first;
+        }
+    }
+    if (previous != start)
+        ring.emplace_back(db::Edge(previous, start));
+    return ring;
+}
+
+db::Outline outline_from_polygons(const std::vector<db::Polygon>& polygons) {
+    std::vector<db::SurfaceIsland> islands;
+    for (const auto& polygon : polygons) {
+        auto outer = ring_from_points(polygon.begin_hull(), polygon.end_hull());
+        if (outer.empty())
+            continue;
+        db::SurfaceIsland island{std::move(outer), {}};
+        for (unsigned int hole = 0; hole < polygon.holes(); ++hole) {
+            auto ring = ring_from_points(polygon.begin_hole(hole), polygon.end_hole(hole));
+            if (!ring.empty())
+                island.holes.push_back(std::move(ring));
+        }
+        islands.push_back(std::move(island));
+    }
+    if (islands.empty())
+        throw std::invalid_argument("empty custom aperture region");
+    return std::make_shared<const db::OutlineBlock>(std::move(islands));
+}
+
+db::Outline outline_from_region(const ::db::Region& region) {
+    std::vector<db::Polygon> polygons;
+    for (auto it = region.begin_merged(); !it.at_end(); ++it)
+        polygons.push_back(*it);
+    return outline_from_polygons(polygons);
+}
+
+db::Polygon disk_polygon(double diameter_mm) {
+    const auto radius = db::round_mm_to_coord(diameter_mm / 2);
+    if (radius <= 0)
+        throw std::invalid_argument("non-positive circular aperture");
+    auto samples = db::tessellate_arc(
+        db::Arc{db::Point(radius, 0), db::Point(radius, 0), {}, false},
+        db::kOutlineToleranceMm);
+    if (samples.size() > 1 && samples.front() == samples.back())
+        samples.pop_back();
+    if (samples.size() < 3)
+        throw std::invalid_argument("degenerate circular aperture");
+    db::Polygon polygon;
+    polygon.assign_hull(samples.begin(), samples.end());
+    return polygon;
+}
+
+::db::Region symbol_material(const db::SymbolDefinition& symbol) {
+    if (!symbol.decode_ok)
+        throw std::invalid_argument("referenced aperture is not decoded");
+    if (symbol.zero_aperture())
+        return {};
+    ::db::Region material;
+    switch (symbol.shape) {
+    case db::SymbolDefinition::Shape::Circle:
+        if (!(symbol.width_mm > 0))
+            throw std::invalid_argument("invalid circular aperture width");
+        material.insert(disk_polygon(symbol.width_mm));
+        break;
+    case db::SymbolDefinition::Shape::Rectangle: {
+        const auto x = db::round_mm_to_coord(symbol.width_mm / 2);
+        const auto y = db::round_mm_to_coord(symbol.height_mm / 2);
+        if (x <= 0 || y <= 0)
+            throw std::invalid_argument("invalid rectangular aperture size");
+        material.insert(db::Box(-x, -y, x, y));
+        break;
+    }
+    case db::SymbolDefinition::Shape::Outline:
+        for (const auto& exposure : symbol.exposures) {
+            if (!exposure.outline)
+                continue;
+            ::db::Region part;
+            for (const auto& polygon : exposure.outline->polygons())
+                part.insert(polygon);
+            if (exposure.polarity == db::Polarity::Negative)
+                material -= part;
+            else
+                material += part;
+        }
+        break;
+    }
+    if (material.empty())
+        throw std::invalid_argument("empty referenced aperture");
+    material.merge();
+    return material;
+}
+
+::db::Region sweep(const ::db::Region& brush, const db::Edge& spine) {
+    ::db::Region result;
+    for (auto it = brush.begin_merged(); !it.at_end(); ++it)
+        result.insert(::db::minkowski_sum(*it, spine));
+    return result;
+}
+
+// Decode custom apertures by composing their Line/Arc/Pad/Surface records.
+// drill_symbol* in vendor jobs are stroke-font glyphs made of round lines,
+// so rejecting every non-Surface record drops the complete symbol.
 db::SymbolDefinition decode_symbol(const std::string& name, double unit,
                                    const odb::SymbolsDirectory::StringMap& custom) {
     db::SymbolDefinition def;
@@ -213,21 +356,110 @@ db::SymbolDefinition decode_symbol(const std::string& name, double unit,
         const auto& file = found->second->GetFeaturesFile();
         const double factor = file.GetUnits().empty() ? unit : unit_factor(file.GetUnits());
         def.units = factor == 25.4 ? db::Units::Inches : db::Units::Millimeters;
-        bool positive = false;
         try {
-            for (const auto& feature : file.GetFeatureRecords()) {
-                if (!feature || feature->type != odb::FeaturesFile::FeatureRecord::Type::Surface)
-                    throw std::invalid_argument("unsupported custom aperture feature");
-                auto outline = read_contours(*feature, factor);
-                if (!outline)
-                    throw std::invalid_argument("empty custom aperture contour");
-                const auto polarity = to_polarity(feature->polarity);
-                positive |= polarity == db::Polarity::Positive;
-                def.exposures.push_back({std::move(outline), polarity});
+            std::unordered_map<int, db::SymbolDefinition> brushes;
+            for (const auto& symbol : odb::collect_symbols(file)) {
+                if (!symbol)
+                    continue;
+                db::SymbolDefinition brush;
+                if (!standard_symbols::decode(lower_ascii(symbol->GetName()), factor, brush)) {
+                    brush.decode_ok = false;
+                    brush.diagnostic = "Unsupported custom aperture brush: " + symbol->GetName();
+                }
+                brushes.emplace(symbol->GetIndex(), std::move(brush));
             }
-            if (positive)
-                return def;
-        } catch (const std::invalid_argument& e) {
+            const auto brush_for = [&](int index) -> const db::SymbolDefinition& {
+                const auto it = brushes.find(index);
+                if (it == brushes.end())
+                    throw std::invalid_argument("custom aperture references unknown brush: " +
+                                                std::to_string(index));
+                if (!it->second.decode_ok)
+                    throw std::invalid_argument(it->second.diagnostic);
+                return it->second;
+            };
+
+            ::db::Region material;
+            const auto apply = [&](::db::Region part, db::Polarity polarity) {
+                if (part.empty())
+                    return;
+                if (polarity == db::Polarity::Negative)
+                    material -= part;
+                else
+                    material += part;
+            };
+            for (const auto& feature : file.GetFeatureRecords()) {
+                if (!feature)
+                    throw std::invalid_argument("missing custom aperture feature");
+                const auto polarity = to_polarity(feature->polarity);
+                switch (feature->type) {
+                case odb::FeaturesFile::FeatureRecord::Type::Line: {
+                    const auto& brush = brush_for(feature->sym_num);
+                    const auto shape = sweep(symbol_material(brush),
+                                             db::Edge(to_point(feature->xs, feature->ys, factor),
+                                                      to_point(feature->xe, feature->ye, factor)));
+                    apply(shape, polarity);
+                    break;
+                }
+                case odb::FeaturesFile::FeatureRecord::Type::Arc: {
+                    const auto& brush = brush_for(feature->sym_num);
+                    const auto arc = db::Arc{to_point(feature->xs, feature->ys, factor),
+                                             to_point(feature->xe, feature->ye, factor),
+                                             to_point(feature->xc, feature->yc, factor),
+                                             feature->cw};
+                    const auto points = db::tessellate_arc(arc, db::kOutlineToleranceMm);
+                    ::db::Region shape;
+                    for (size_t i = 1; i < points.size(); ++i) {
+                        auto segment = sweep(symbol_material(brush), db::Edge(points[i - 1], points[i]));
+                        shape += segment;
+                    }
+                    apply(std::move(shape), polarity);
+                    break;
+                }
+                case odb::FeaturesFile::FeatureRecord::Type::Pad: {
+                    const auto& brush = brush_for(feature->sym_num);
+                    auto shape = symbol_material(brush);
+                    const int orientation = feature->orient_def;
+                    double rotation = 0;
+                    bool mirror = false;
+                    if (orientation >= 0 && orientation <= 7) {
+                        mirror = orientation >= 4;
+                        rotation = (orientation % 4) * 90.0;
+                    } else if (orientation == 8 || orientation == 9) {
+                        mirror = orientation == 9;
+                        rotation = feature->orient_def_rotation;
+                    }
+                    const double scale =
+                        feature->apt_def_symbol_num < 0 && feature->apt_def_resize_factor > 0
+                            ? feature->apt_def_resize_factor : 1.0;
+                    shape.transform(::db::ICplxTrans(scale, mirror ? -rotation : rotation, mirror,
+                                                    to_point(feature->x, feature->y, factor) -
+                                                        db::Point()));
+                    apply(std::move(shape), polarity);
+                    break;
+                }
+                case odb::FeaturesFile::FeatureRecord::Type::Surface: {
+                    auto outline = read_contours(*feature, factor);
+                    if (!outline)
+                        throw std::invalid_argument("empty custom aperture contour");
+                    ::db::Region shape;
+                    for (const auto& polygon : outline->polygons())
+                        shape.insert(polygon);
+                    apply(std::move(shape), polarity);
+                    break;
+                }
+                default:
+                    throw std::invalid_argument("unsupported custom aperture feature");
+                }
+            }
+            if (material.empty())
+                throw std::invalid_argument("empty custom aperture");
+            def.shape = db::SymbolDefinition::Shape::Outline;
+            def.exposures.push_back({outline_from_region(material), db::Polarity::Positive});
+            const auto box = def.exposures.front().outline->bbox();
+            def.width_mm = db::coord_to_mm(box.width());
+            def.height_mm = db::coord_to_mm(box.height());
+            return def;
+        } catch (const std::exception& e) {
             def.diagnostic = e.what();
         }
         def.exposures.clear();

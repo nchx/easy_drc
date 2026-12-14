@@ -30,6 +30,8 @@ set_target_properties(easy_drc PROPERTIES AUTOMOC ON WIN32_EXECUTABLE ON)
 
 # 预编译 SDK 与 vcpkg 传递运行库统一放到 exe 同目录，F5/直接双击不再依赖 PATH。
 easydrc_deploy_runtime(easy_drc)
+# Qt DLL / 平台插件 / QML 模块同样部署到 exe 同目录。
+easydrc_deploy_qt(easy_drc "${CMAKE_CURRENT_SOURCE_DIR}/qml")
 
 set(_app_qml
         qml/Main.qml

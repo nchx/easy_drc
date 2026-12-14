@@ -40,6 +40,44 @@ inline db::Outline rounded_rectangle(double width, double height, double radius,
     return std::make_shared<const db::OutlineBlock>(std::vector<db::SurfaceIsland>{{std::move(ring), {}}});
 }
 
+// xc chamfers each selected corner by cutting the adjacent edges at distance
+// `size`. Corner numbering follows the ODB++ convention documented above.
+inline db::Outline chamfered_rectangle(double width, double height, double size, const std::string& corners) {
+    const auto x = db::round_mm_to_coord(width / 2);
+    const auto y = db::round_mm_to_coord(height / 2);
+    const auto c = db::round_mm_to_coord(size);
+    if (c <= 0 || c > std::min(x, y) || size > std::min(width, height) / 2)
+        throw std::invalid_argument("invalid chamfer size");
+
+    std::vector<db::Point> vertices;
+    constexpr int sx[] = {1, -1, -1, 1};
+    constexpr int sy[] = {1, 1, -1, -1};
+    for (int i = 0; i < 4; ++i) {
+        const int dx = sx[i], dy = sy[i];
+        const bool chamfered = corners.empty() || corners.find(char('1' + i)) != std::string::npos;
+        if (!chamfered)
+            vertices.emplace_back(dx * x, dy * y);
+        else if (i == 0)
+            vertices.insert(vertices.end(), {{x, y - c}, {x - c, y}});
+        else if (i == 1)
+            vertices.insert(vertices.end(), {{-x + c, y}, {-x, y - c}});
+        else if (i == 2)
+            vertices.insert(vertices.end(), {{-x, -y + c}, {-x + c, -y}});
+        else
+            vertices.insert(vertices.end(), {{x - c, -y}, {x, -y + c}});
+    }
+    db::Contour ring;
+    for (size_t i = 0; i < vertices.size(); ++i) {
+        const auto& start = vertices[i];
+        const auto& end = vertices[(i + 1) % vertices.size()];
+        if (start != end)
+            ring.emplace_back(db::Edge(start, end));
+    }
+    if (ring.size() < 3)
+        throw std::invalid_argument("degenerate chamfered rectangle");
+    return std::make_shared<const db::OutlineBlock>(std::vector<db::SurfaceIsland>{{std::move(ring), {}}});
+}
+
 // ths has straight, parallel gap edges. The two radii therefore subtend
 // different angles at the edge of the same gap.
 inline db::Outline thermal(double od, double id, double degrees, int count, double gap) {
@@ -73,7 +111,9 @@ inline bool decode(const std::string& key, double unit, db::SymbolDefinition& de
     using Shape = db::SymbolDefinition::Shape;
     static const std::string number = R"(([0-9]+(?:\.[0-9]+)?))";
     static const std::regex basic("(r|s)" + number);
-    static const std::regex rect("(rect|oval)" + number + "x" + number + "(?:xr" + number + "(?:x([1-4]{1,4}))?)?");
+    static const std::regex rect("(rect|oval)" + number + "x" + number +
+                                 "(?:xr" + number + "(?:x([1-4]{1,4}))?|xc" + number +
+                                 "(?:x([1-4]{1,4}))?)?");
     static const std::regex ths("ths" + number + "x" + number + "x" + number + "x([0-9]+)x" + number);
     std::smatch fields;
     const auto parse = [&](int index) {
@@ -94,6 +134,8 @@ inline bool decode(const std::string& key, double unit, db::SymbolDefinition& de
         def.shape = fields[1] == "r" ? Shape::Circle : Shape::Rectangle;
         if (def.shape == Shape::Circle && parse(2) == 0)
             return true; // r0 carries source identity but exposes no area.
+        if (def.shape == Shape::Circle && parse(2) * unit / 1000 < db::kQ_MM)
+            return true; // A sub-resolution round aperture has no visible area.
         def.width_mm = def.height_mm = length(2);
         return true;
     }
@@ -103,13 +145,18 @@ inline bool decode(const std::string& key, double unit, db::SymbolDefinition& de
         def.width_mm = w;
         def.height_mm = h;
         if (fields[1] == "oval") {
-            if (fields[4].matched) return false;
+            if (fields[4].matched || fields[6].matched) return false;
             outline = rounded_rectangle(w, h, std::min(w, h) / 2, {});
         } else if (fields[4].matched) {
             const auto corners = fields[5].str();
             if (std::adjacent_find(corners.begin(), corners.end(), std::greater_equal<char>()) != corners.end())
                 return false;
             outline = rounded_rectangle(w, h, length(4), corners);
+        } else if (fields[6].matched) {
+            const auto corners = fields[7].str();
+            if (std::adjacent_find(corners.begin(), corners.end(), std::greater_equal<char>()) != corners.end())
+                return false;
+            outline = chamfered_rectangle(w, h, length(6), corners);
         } else {
             def.shape = Shape::Rectangle;
             return true;

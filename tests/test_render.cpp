@@ -439,6 +439,26 @@ TEST(Render, LayerPanelVisibilityComposesIndependentFilms) {
     EXPECT_EQ(doc->current_revision(), revision);
 }
 
+TEST(Render, MiscDocumentLayerRemainsInPanel) {
+    const auto root = fixture::make_f1("render_document_layer");
+    auto matrix = fixture::f1_matrix();
+    matrix += "LAYER {\nNAME=drill.doc\nROW=20\nCONTEXT=MISC\nTYPE=DOCUMENT\n"
+              "POLARITY=POSITIVE\n}\n";
+    fixture::write_file(root / "matrix" / "matrix", matrix);
+    fixture::write_file(root / "steps" / "pcb" / "layers" / "drill.doc" / "features",
+        "UNITS=MM\n$1 r1000\nP 10 5 1 P 0 8 0;\n");
+
+    auto doc = std::make_shared<edb::PcbDocument>();
+    ASSERT_TRUE(easydrc::io::import_odb_directory(*doc, root).ok);
+    easydrc::app::ProjectSession session(doc, doc->current_root_step(), "test", "", "top");
+    auto* model = session.layers();
+    const int document = model->rowOf("drill.doc");
+    ASSERT_GE(document, 0);
+    EXPECT_EQ(model->data(model->index(document), easydrc::app::LayerListModel::TypeRole).toString(),
+              "DOCUMENT");
+    EXPECT_EQ(model->data(model->index(document), easydrc::app::LayerListModel::CountRole).toInt(), 1);
+}
+
 
 TEST(Render, SwitchingProjectsRestoresTheActiveCanvas) {
     using easydrc::app::ProjectWorkspace;
