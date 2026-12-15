@@ -24,7 +24,6 @@
         "CMAKE_PREFIX_PATH": "$env{EASYDRC_QT_PREFIX}",
         "CMAKE_INSTALL_PREFIX": "${sourceDir}/build/install",
         "KLayout_ROOT": "${sourceDir}/build/sdk/klayout/Debug",
-        "OdbDesign_ROOT": "${sourceDir}/build/sdk/odbdesign/Debug",
         "EASYDRC_BUILD_VIEWER": "ON",
         "EASYDRC_BUILD_TESTS": "ON",
         "EASYDRC_BUILD_TOOLS": "ON"
@@ -52,7 +51,6 @@
         "CMAKE_PREFIX_PATH": "$env{EASYDRC_QT_PREFIX}",
         "CMAKE_INSTALL_PREFIX": "${sourceDir}/build/install",
         "KLayout_ROOT": "${sourceDir}/build/sdk/klayout/Release",
-        "OdbDesign_ROOT": "${sourceDir}/build/sdk/odbdesign/Release",
         "EASYDRC_BUILD_VIEWER": "ON",
         "EASYDRC_BUILD_TESTS": "ON",
         "EASYDRC_BUILD_TOOLS": "ON"

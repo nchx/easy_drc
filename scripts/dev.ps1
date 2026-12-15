@@ -48,7 +48,7 @@ $RuntimeLoadFailure = -1073741502
 function Test-RuntimeLoadFailure {
     param([int]$ExitCode)
     if ($ExitCode -eq $RuntimeLoadFailure) {
-        throw "运行库加载失败（0xC0000142）。Codex 默认沙箱会阻止 KLayout/OdbDesign DLL 初始化；" +
+        throw "运行库加载失败（0xC0000142）。Codex 默认沙箱会阻止 KLayout/ODB 核心 DLL 初始化；" +
               "请在 escalated/GUI 权限下重新运行，不要通过修改 PATH 规避。"
     }
 }
@@ -81,12 +81,8 @@ function Join-Arguments {
 
 function Assert-Prerequisites {
     $klayoutConfig = Join-Path $RepoRoot "build\sdk\klayout\$Configuration\lib\cmake\KLayout\KLayoutConfig.cmake"
-    $odbdesignConfig = Join-Path $RepoRoot "build\sdk\odbdesign\$Configuration\lib\cmake\OdbDesign\OdbDesignConfig.cmake"
     if (-not (Test-Path $klayoutConfig)) {
         throw "缺少 $Configuration KLayout SDK：$klayoutConfig`n先运行 .\scripts\build_klayout_sdk.ps1 -Configuration $Configuration"
-    }
-    if (-not (Test-Path $odbdesignConfig)) {
-        throw "缺少 $Configuration OdbDesign SDK：$odbdesignConfig`n先运行 .\scripts\build_odbdesign_sdk.ps1 -Configuration $Configuration"
     }
 }
 

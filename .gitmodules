@@ -2,7 +2,3 @@
 	path = 3rdParty/klayout
 	url = https://github.com/KLayout/klayout.git
 	branch = v0.30.12
-[submodule "3rdParty/OdbDesign"]
-	path = 3rdParty/OdbDesign
-	url = https://github.com/nam20485/OdbDesign.git
-	branch = development

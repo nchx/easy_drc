@@ -8,7 +8,7 @@ file(MAKE_DIRECTORY "${DEST}")
 
 set(_patterns
     "klayout_.*\\.dll$"
-    "odbdesign_.*\\.dll$"
+    "easydrc_odb_.*\\.dll$"
     "pthreadVC3.*\\.dll$"
     "z\\.dll$"
     "zd\\.dll$"
@@ -49,7 +49,8 @@ function(_copy_runtime_dlls dir)
 endfunction()
 
 _copy_runtime_dlls("${KLAYOUT_BIN}")
-_copy_runtime_dlls("${ODBDESIGN_BIN}")
+_copy_runtime_dlls("${ODBCORE_BIN}")
+_copy_runtime_dlls("${ODBUTILS_BIN}")
 if(DEFINED VCPKG_BIN AND NOT VCPKG_BIN STREQUAL "")
     _copy_runtime_dlls("${VCPKG_BIN}")
 endif()

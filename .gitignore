@@ -16,3 +16,6 @@ easydrc-odb-*
 data/*
 docs/*
 AGENTS.md
+
+# Migration rollback baseline; do not commit the old upstream source tree.
+/3rdParty/OdbDesign/

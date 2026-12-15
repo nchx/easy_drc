@@ -20,8 +20,8 @@ option(EASYDRC_BUILD_TESTS "Build unit/integration tests" ON)
 option(EASYDRC_BUILD_TOOLS "Build diagnostic tools" ON)
 option(EASYDRC_BUILD_VIEWER "Build the Qt Quick PCB layer viewer" OFF)
 
-# SDK 根目录：优先显式 -D<Package>_ROOT，其次仓库内 build/sdk（脚本产物）。
-foreach(_sdk OdbDesign KLayout)
+# KLayout SDK 根目录：优先显式 -DKLayout_ROOT，其次仓库内 build/sdk（脚本产物）。
+foreach(_sdk KLayout)
     if(NOT ${_sdk}_ROOT)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/build/sdk/${_sdk}/Release/lib/cmake/${_sdk}")
             set(${_sdk}_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/build/sdk/${_sdk}/Release" CACHE PATH "${_sdk} SDK root")
@@ -34,6 +34,7 @@ endforeach()
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/EasyDRCDependencies.cmake")
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/EasyDRCRuntime.cmake")
 
+add_subdirectory(3rdParty/odb_core)
 add_subdirectory(src)
 if(EASYDRC_BUILD_VIEWER)
     add_subdirectory(src/view)

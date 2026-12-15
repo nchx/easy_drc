@@ -121,9 +121,10 @@ cmake --build build/msvc-release --config Release --target easy_drc
 - **Qt not found**：`qt-core.additionalQtPaths` 已指向本机
   `.../6.9.3/msvc2022_64/bin/qtpaths.exe`，重载 VS Code 窗口后 Qt 状态栏
   会重新识别。
-- **运行库**：`easy_drc` 的 POST_BUILD 会把 KLayout / OdbDesign /
-  protobuf / abseil 复制到 exe 旁，因此不再依赖 PATH 里的 SDK/vcpkg 目录；
-  Qt DLL 仍由启动配置的 PATH 或系统 PATH 提供。
+- **运行库**：`easy_drc` 的 POST_BUILD 会把 KLayout、
+  `easydrc_odb_core.dll` / `easydrc_odb_utils.dll`、protobuf / abseil
+  复制到 exe 旁，因此不再依赖 PATH 里的 SDK/vcpkg 目录；Qt DLL 由
+  `windeployqt` 部署到同一目录。
 - 构建任务：`Ctrl+Shift+B` 默认执行 `build easy_drc (Release)`。
 
 调试/截图选项：

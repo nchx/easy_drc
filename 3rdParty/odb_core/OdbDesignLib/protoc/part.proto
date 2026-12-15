@@ -1,0 +1,16 @@
+syntax = "proto3";
+option cc_enable_arenas = true;
+
+//// https://protobuf.dev/reference/cpp/cpp-generated/#message
+
+package Odb.Lib.Protobuf.ProductModel;
+
+//
+//  Part.h
+//
+
+message Part {
+
+    optional string name = 1;
+    
+}

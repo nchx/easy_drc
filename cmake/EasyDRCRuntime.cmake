@@ -1,16 +1,16 @@
 # ============================================================================
 # Windows 运行库部署
 #
-# KLayout / OdbDesign 是外部 SDK，vcpkg applocal 不会自动复制它们以及
-# protobuf/abseil/libarchive 的传递运行库。所有可执行目标统一调用本函数，
-# 把当前配置的运行库放到 exe 同目录，避免依赖启动器的 PATH。
+# KLayout 是外部 SDK，项目内 ODB 核心 DLL 与 vcpkg 传递运行库也不会自动
+# 出现在每个可执行目标旁。所有可执行目标统一调用本函数，把当前配置的
+# 运行库放到 exe 同目录，避免依赖启动器的 PATH。
 # ============================================================================
 
 function(easydrc_deploy_runtime target)
     if(NOT WIN32 OR NOT TARGET ${target})
         return()
     endif()
-    if(NOT TARGET KLayout::db OR NOT TARGET OdbDesign::OdbDesign)
+    if(NOT TARGET KLayout::db OR NOT TARGET easydrc_odb_core)
         return()
     endif()
 
@@ -24,7 +24,8 @@ function(easydrc_deploy_runtime target)
         COMMAND ${CMAKE_COMMAND}
             "-DDEST=$<TARGET_FILE_DIR:${target}>"
             "-DKLAYOUT_BIN=$<TARGET_FILE_DIR:KLayout::db>"
-            "-DODBDESIGN_BIN=$<TARGET_FILE_DIR:OdbDesign::OdbDesign>"
+            "-DODBCORE_BIN=$<TARGET_FILE_DIR:easydrc_odb_core>"
+            "-DODBUTILS_BIN=$<TARGET_FILE_DIR:easydrc_odb_utils>"
             "-DVCPKG_BIN=${_vcpkg_bin}"
             -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/DeployRuntime.cmake"
         VERBATIM)
