@@ -2,6 +2,7 @@
 #include "dfm/dfm.hpp"
 #include <QObject>
 #include <QTimer>
+#include <atomic>
 namespace easydrc::app {
 class DfmController : public QObject {
     Q_OBJECT
@@ -12,16 +13,16 @@ class DfmController : public QObject {
     void start();
     void cancel();
     bool current(const dfm::Record &) const;
-    QString title() const;
     QString progress() const { return progress_; }
     const auto &history() const { return history_; }
     const auto &groups() const { return groups_; }
     const dfm::Group &group() const { return *groups_[active_]; }
     void select(size_t);
     void save(dfm::Group);
-    db::ReadView read() const { return doc_->read(); }
+    db::ReadView read() const { return doc_ ? doc_->read() : db::ReadView{}; }
   Q_SIGNALS:
     void changed();
+    void progressChanged();
     void finished();
 
   private:

@@ -33,29 +33,15 @@ DfmController::DfmController(std::shared_ptr<db::PcbDocument> doc) : doc_(std::m
     groups_.push_back(std::make_shared<Group>(defaultGroup(doc_ ? doc_->read() : ReadView{}, doc_ != nullptr)));
 }
 DfmController::~DfmController() {
-    cancel();
+    if (job_)
+        job_->cancel = true;
 }
 void DfmController::cancel() {
     if (job_) {
         job_->cancel = true;
         progress_ = "正在取消…";
+        Q_EMIT progressChanged();
     }
-}
-QString DfmController::title() const {
-    auto text = QString::fromStdString(group().name);
-    QStringList bindings;
-    for (auto &e : group().entries)
-        if (e.enabled) {
-            auto d = lookup(e.id);
-            std::string layer = e.layer;
-            if (layer.empty())
-                layer = d && d->source == Role::None                                      ? "孔槽"
-                        : d && d->coverage == Coverage::Pair && d->source == Role::Copper ? "全部铜层"
-                                                                                          : "未绑定";
-            bindings << QString::fromStdString(e.step + "/" + layer + (e.target.empty() ? "" : " → " + e.target));
-        }
-    bindings.removeDuplicates();
-    return text + " · " + (bindings.isEmpty() ? QString("请配置") : bindings.join("、"));
 }
 void DfmController::select(size_t i) {
     if (busy() || i >= groups_.size())
@@ -121,7 +107,7 @@ void DfmController::start() {
                                 .arg(QString::fromStdString(p.stage),
                                      p.total ? QString("%1/%2").arg(p.done).arg(p.total) : QString("…"))
                                 .arg(state->time.elapsed() / 1000.);
-            Q_EMIT changed();
+            Q_EMIT progressChanged();
             return;
         }
         timer_.stop();

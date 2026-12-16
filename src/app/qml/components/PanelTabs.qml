@@ -1,12 +1,12 @@
 import QtQuick
 import EasyDRC 1.0
 
-// 侧栏的“工程 / 图层”标签条。纯受控组件：activeTab 由 Session 驱动，
-// 切换以信号抛给外层，便于以后增加第三个面板。
+// 紧凑文字标签条。当前标签由业务状态驱动，点击后通过信号交给外层处理。
 Item {
     id: root
-    property string activeTab: "工程"
-    signal tabRequested(string name)
+    property var tabTitles: ["工程", "图层"]
+    property int currentIndex: 0
+    signal tabRequested(int index)
 
     implicitHeight: Theme.dockTabHeight
     height: Theme.dockTabHeight
@@ -18,13 +18,16 @@ Item {
         spacing: 22
 
         Repeater {
-            model: ["工程", "图层"]
+            model: root.tabTitles
 
             delegate: Item {
                 id: tab
+                required property int index
+                required property string modelData
+
                 width: tabLabel.implicitWidth + 10
                 height: root.height
-                property bool active: root.activeTab === modelData
+                property bool active: root.currentIndex === index
 
                 Text {
                     id: tabLabel
@@ -50,7 +53,7 @@ Item {
                 MouseArea {
                     anchors.fill: parent
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: root.tabRequested(modelData)
+                    onClicked: root.tabRequested(index)
                 }
             }
         }

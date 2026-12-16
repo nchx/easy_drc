@@ -22,15 +22,19 @@ QtObject {
     readonly property color checkBorder: "#57c9da"
     readonly property color checkBorderMuted: "#3f5f6a"
     readonly property color controlBorder: "#31414e"
-    readonly property color menuSeparator: "#324450"
     readonly property color accent: "#5ac8da"
     readonly property color accentBorder: "#3b6f7d"
     readonly property color success: "#6cc7a8"
     readonly property color danger: "#e06c75"
-    readonly property color dangerHover: "#b5453f"
     readonly property color textOnAccent: "#ffffff"
-    readonly property color executeBg: "#16262e"
-    readonly property color executeBgHover: "#1e343d"
+    readonly property color enabledBg: "#1c3a37"
+    readonly property color dfmRed: "#ff858c"
+    readonly property color dfmYellow: "#eac372"
+    readonly property color dfmGreen: "#6cc7a8"
+    readonly property color markerLine: "#ff7259"
+    readonly property color markerText: "#ffdf70"
+    readonly property color markerLabelBorder: "#162433"
+    readonly property color markerLabelBg: "#e6151f29"
 
     // 文本 ------------------------------------------------------------------
     readonly property color textPrimary: "#e8eef2"
@@ -55,5 +59,4 @@ QtObject {
     readonly property int menuWidth: 214
     readonly property int radius: 4
     readonly property int radiusLarge: 6
-    readonly property int gap: 8
 }

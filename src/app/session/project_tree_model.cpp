@@ -15,7 +15,6 @@ QVariant ProjectTreeModel::data(const QModelIndex& index, int role) const {
     const auto* node = row.node;
     switch (role) {
     case LabelRole: return node->label;
-    case DetailRole: return node->detail;
     case BadgeRole: return node->badge;
     case KindRole: return node->kind;
     case DepthRole: return row.depth;
@@ -32,7 +31,6 @@ QVariant ProjectTreeModel::data(const QModelIndex& index, int role) const {
 QHash<int, QByteArray> ProjectTreeModel::roleNames() const {
     return {
         {LabelRole, "label"},
-        {DetailRole, "detail"},
         {BadgeRole, "badge"},
         {KindRole, "kind"},
         {DepthRole, "depth"},

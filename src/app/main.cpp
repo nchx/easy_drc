@@ -1,30 +1,28 @@
 // ============================================================================
-// src/app/main.cpp — EasyDRC 应用入口
+// src/app/main.cpp — EasyDRC 纯 QML 应用入口
 //
-// 负责命令行参数、QML 类型注册和原生主窗口启动。
+// Qt Widgets 不参与应用启动、窗口管理或界面绘制。C++ 只负责注册领域类型、
+// 解析命令行、创建工程工作区并加载 qrc:/app/qml/Shell.qml。
 // ============================================================================
-#include "canvas.hpp"
-#include "session/layer_list_model.hpp"
+#include "qml_types.hpp"
 #include "session/project_workspace.hpp"
-#include "session/project_tree_model.hpp"
-#include "main_window.hpp"
 
 #include <QCommandLineParser>
+#include <QDebug>
 #include <QDir>
 #include <QFileInfo>
 #include <QFont>
-#include <QApplication>
-#include <QMenu>
-#include <QScreen>
-#include <QPainter>
-#include <QQmlEngine>
+#include <QGuiApplication>
+#include <QImage>
+#include <QPointer>
+#include <QQmlApplicationEngine>
 #include <QQuickStyle>
-#include <QPixmap>
+#include <QQuickWindow>
 #include <QRegularExpression>
+#include <QScreen>
 #include <QTimer>
 
 namespace eapp = easydrc::app;
-using easydrc::view::Canvas;
 
 namespace {
 
@@ -39,9 +37,9 @@ QSize parse_size(const QString& value, const QSize& fallback) {
 } // namespace
 
 int main(int argc, char** argv) {
-    QApplication app(argc, argv);
-    QApplication::setApplicationName(QStringLiteral("EasyDRC"));
-    QApplication::setOrganizationName(QStringLiteral("EasyDRC"));
+    QGuiApplication app(argc, argv);
+    QGuiApplication::setApplicationName(QStringLiteral("EasyDRC"));
+    QGuiApplication::setOrganizationName(QStringLiteral("EasyDRC"));
     QQuickStyle::setStyle(QStringLiteral("Basic"));
 
     QCommandLineParser parser;
@@ -59,25 +57,23 @@ int main(int argc, char** argv) {
     parser.addOption({QStringLiteral("panel"), QStringLiteral("Initial sidebar tab (工程|图层)"),
                       QStringLiteral("name")});
     parser.addOption({QStringLiteral("hide-dock"), QStringLiteral("Start with the sidebar hidden")});
+    parser.addOption({QStringLiteral("show-log"), QStringLiteral("Open the log panel after startup")});
+    parser.addOption({QStringLiteral("run-dfm"), QStringLiteral("Run one DFM check after startup")});
     parser.addOption({QStringLiteral("open-menu"), QStringLiteral("Open a title-bar menu (file|view|help)"),
                       QStringLiteral("menu")});
+    parser.addOption({QStringLiteral("open-dfm"),
+                      QStringLiteral("Open the DFM rule manager after startup")});
+    parser.addOption({QStringLiteral("dfm-rule"),
+                      QStringLiteral("Select a DFM rule by name or index in the manager"),
+                      QStringLiteral("name")});
     parser.process(app);
     const QSize windowSize = parse_size(parser.value(QStringLiteral("size")), QSize(1600, 930));
 
     QFont font(QStringLiteral("Microsoft YaHei UI"));
     font.setPixelSize(13);
-    QApplication::setFont(font);
+    QGuiApplication::setFont(font);
 
-    qmlRegisterType<Canvas>("EasyDRC", 1, 0, "BoardLayer");
-    qmlRegisterUncreatableType<eapp::ProjectSession>(
-        "EasyDRC", 1, 0, "ProjectSession", QStringLiteral("ProjectSession is created by the application"));
-    qmlRegisterUncreatableType<eapp::ProjectWorkspace>(
-        "EasyDRC", 1, 0, "ProjectWorkspace", QStringLiteral("ProjectWorkspace is created by the application"));
-    qmlRegisterUncreatableType<eapp::LayerListModel>(
-        "EasyDRC", 1, 0, "LayerListModel", QStringLiteral("Read the model from ProjectSession.layers"));
-    qmlRegisterUncreatableType<eapp::ProjectTreeModel>(
-        "EasyDRC", 1, 0, "ProjectTreeModel", QStringLiteral("Read the model from ProjectSession.tree"));
-    qmlRegisterSingletonType(QUrl(QStringLiteral("qrc:/app/qml/Theme.qml")), "EasyDRC", 1, 0, "Theme");
+    eapp::registerQmlTypes();
 
     eapp::ProjectWorkspace workspace;
     for (const auto& path : parser.positionalArguments()) {
@@ -93,33 +89,58 @@ int main(int argc, char** argv) {
         workspace.setActivePanel(parser.value(QStringLiteral("panel")));
     if (parser.isSet(QStringLiteral("hide-dock")))
         workspace.setLeftDockVisible(false);
+    if (parser.isSet(QStringLiteral("show-log")))
+        workspace.showOutput(eapp::ProjectWorkspace::LogTab);
 
-    QQmlEngine engine;
-    eapp::MainWindow mainWindow(workspace, engine);
-    auto* window = &mainWindow;
+    QQmlApplicationEngine engine;
+    engine.setInitialProperties({{QStringLiteral("workspace"), QVariant::fromValue(&workspace)}});
+    engine.load(QUrl(QStringLiteral("qrc:/app/qml/Shell.qml")));
+    if (engine.rootObjects().isEmpty())
+        return 1;
+    auto* window = qobject_cast<QQuickWindow*>(engine.rootObjects().constFirst());
+    if (!window) {
+        qCritical("EasyDRC shell root is not a QQuickWindow");
+        return 1;
+    }
+
     const auto available = window->screen()->availableGeometry().size();
-    window->resize(windowSize.boundedTo(available * 0.9));
+    window->resize(windowSize.boundedTo(QSize(static_cast<int>(available.width() * 0.9),
+                                              static_cast<int>(available.height() * 0.9))));
     if (parser.isSet(QStringLiteral("size")))
         window->showNormal();
     else
         window->showMaximized();
-
-    QMenu* screenshotMenu = nullptr;
-    if (parser.isSet(QStringLiteral("screenshot"))) {
-        const QString file = parser.value(QStringLiteral("screenshot"));
-        if (parser.isSet(QStringLiteral("open-menu"))) {
-            const QString key = parser.value(QStringLiteral("open-menu")).toLower();
-            QTimer::singleShot(900, window, [window, key, &screenshotMenu] {
-                screenshotMenu = window->openMenu(key);
+    if (parser.isSet(QStringLiteral("run-dfm"))) {
+        QPointer<eapp::ProjectSession> session = workspace.currentSession();
+        if (session && session->hasProject()) {
+            QTimer::singleShot(600, window, [session] {
+                if (session)
+                    session->toggleDfm();
             });
         }
-        QTimer::singleShot(1800, window, [window, file, &screenshotMenu] {
-            QPixmap image = window->grab();
-            if (screenshotMenu && screenshotMenu->isVisible()) {
-                QPainter painter(&image);
-                const auto position = window->mapFromGlobal(screenshotMenu->mapToGlobal(QPoint()));
-                painter.drawPixmap(position, screenshotMenu->grab());
-            }
+    }
+    if (parser.isSet(QStringLiteral("open-menu"))) {
+        const QString key = parser.value(QStringLiteral("open-menu")).toLower();
+        QTimer::singleShot(900, window, [window, key] {
+            QMetaObject::invokeMethod(window, "openMenu", Q_ARG(QVariant, key));
+        });
+    }
+    if (parser.isSet(QStringLiteral("open-dfm")) || parser.isSet(QStringLiteral("dfm-rule"))) {
+        QTimer::singleShot(900, window, [window] {
+            QMetaObject::invokeMethod(window, "openDfmManager");
+        });
+    }
+    if (parser.isSet(QStringLiteral("dfm-rule"))) {
+        const QString rule = parser.value(QStringLiteral("dfm-rule"));
+        QTimer::singleShot(1200, window, [window, rule] {
+            QMetaObject::invokeMethod(window, "selectDfmRule", Q_ARG(QVariant, rule));
+        });
+    }
+    if (parser.isSet(QStringLiteral("screenshot"))) {
+        const QString file = parser.value(QStringLiteral("screenshot"));
+        const int delay = parser.isSet(QStringLiteral("run-dfm")) ? 5000 : 1800;
+        QTimer::singleShot(delay, window, [window, file] {
+            const QImage image = window->grabWindow();
             QDir().mkpath(QFileInfo(file).absolutePath());
             if (image.isNull() || !image.save(file))
                 qCritical("Failed to save screenshot: %s", qPrintable(file));

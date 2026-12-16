@@ -18,7 +18,6 @@ class ProjectTreeModel : public QAbstractListModel {
 public:
     struct Node {
         QString label;
-        QString detail;
         QString badge;
         QString kind; // job / group / step / item / placeholder
         QString key;
@@ -32,7 +31,6 @@ public:
 
     enum Roles {
         LabelRole = Qt::UserRole + 1,
-        DetailRole,
         BadgeRole,
         KindRole,
         DepthRole,
@@ -54,7 +52,7 @@ public:
     void setRoots(QVector<Node> roots);
     void setSelected(const QString& key);
     void setBadge(const QString& key, const QString& badge);
-    Q_INVOKABLE void toggle(int row);
+    void toggle(int row);
 
 private:
     struct Row {

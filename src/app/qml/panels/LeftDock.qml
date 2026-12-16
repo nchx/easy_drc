@@ -5,10 +5,11 @@ import "../components"
 import "."
 
 // 左侧停靠栏：标签条 + 可保留状态的 StackLayout。
-// 停靠、浮动和关闭由外层 QDockWidget 管理。
+// 显隐和分隔条由外层 QML DockPanel/SplitView 管理。
 Item {
     id: dock
     required property ProjectWorkspace workspace
+    readonly property int panelIndex: workspace.activePanel === "图层" ? 1 : 0
     implicitWidth: Theme.dockWidth
 
     Rectangle {
@@ -29,8 +30,10 @@ Item {
         anchors.top: parent.top
         anchors.left: parent.left
         anchors.right: parent.right
-        activeTab: dock.workspace.activePanel
-        onTabRequested: function(name) { dock.workspace.activePanel = name; }
+        currentIndex: dock.panelIndex
+        onTabRequested: function(index) {
+            dock.workspace.activePanel = index === 1 ? "图层" : "工程";
+        }
     }
 
     StackLayout {
@@ -38,13 +41,13 @@ Item {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        currentIndex: dock.workspace.activePanel === "工程" ? 0 : 1
+        currentIndex: dock.panelIndex
 
         ProjectPanel {
-            session: dock.workspace.currentSession
-            onCloseProjectRequested: dock.workspace.closeProject(dock.workspace.activeIndex)
+            workspace: dock.workspace
         }
         LayerPanel {
+            objectName: "layerPanel"
             session: dock.workspace.currentSession
         }
     }

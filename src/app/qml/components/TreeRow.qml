@@ -7,7 +7,6 @@ import EasyDRC 1.0
 Item {
     id: root
     property string label
-    property string detail
     property string badge
     property string nodeKind: "item"
     property int depth: 0
@@ -16,6 +15,7 @@ Item {
     property bool selected: false
     property bool muted: false
     property bool dot: false
+    property bool projectActive: false
     signal toggled()
     signal activated()
     signal closeRequested()
@@ -30,7 +30,9 @@ Item {
         anchors.rightMargin: 8
         radius: Theme.radiusLarge
         color: root.selected ? Theme.selectedBg
-                             : (pointer.containsMouse ? Theme.hoverBg : "transparent")
+                             : (pointer.containsMouse ? Theme.hoverBg
+                                : (root.projectActive && root.nodeKind === "job"
+                                   ? Theme.panelBandBg : "transparent"))
         antialiasing: true
     }
 
@@ -47,7 +49,6 @@ Item {
     }
 
     RowLayout {
-        id: content
         x: 12 + root.depth * 16
         width: root.width - x - 10
         height: root.height
@@ -124,26 +125,11 @@ Item {
             }
         }
 
-        Item {
+        CloseIconButton {
             visible: root.nodeKind === "job"
             Layout.preferredWidth: 16
             Layout.preferredHeight: 16
-
-            Text {
-                anchors.centerIn: parent
-                text: "×"
-                color: closePointer.containsMouse ? Theme.textPrimary : Theme.textMuted
-                font.family: Theme.fontFamily
-                font.pixelSize: 14
-            }
-
-            MouseArea {
-                id: closePointer
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.closeRequested()
-            }
+            onClicked: root.closeRequested()
         }
     }
 }

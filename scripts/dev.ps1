@@ -101,16 +101,39 @@ function Invoke-Build {
 }
 
 function Assert-QtDeployed {
-    $qtCore = @("Qt6Core.dll", "Qt6Cored.dll") |
-        ForEach-Object { Join-Path $AppDir $_ } |
-        Where-Object { Test-Path $_ } |
-        Select-Object -First 1
+    $required = @(
+        "Qt6Core.dll",
+        "Qt6Gui.dll",
+        "Qt6Qml.dll",
+        "Qt6Quick.dll",
+        "Qt6QuickControls2.dll",
+        "Qt6QuickLayouts.dll",
+        "Qt6QuickDialogs2.dll"
+    )
+    foreach ($name in $required) {
+        $debugName = [System.IO.Path]::GetFileNameWithoutExtension($name) + "d.dll"
+        $candidate = @($name, $debugName) |
+            ForEach-Object { Join-Path $AppDir $_ } |
+            Where-Object { Test-Path $_ } |
+            Select-Object -First 1
+        if (-not $candidate) {
+            throw "Qt 运行库未部署到 ${AppDir}：缺少 $name；重新执行 -Task Build。"
+        }
+    }
     $qwindows = @("qwindows.dll", "qwindowsd.dll") |
         ForEach-Object { Join-Path $AppDir "platforms\$_" } |
         Where-Object { Test-Path $_ } |
         Select-Object -First 1
-    if (-not $qtCore -or -not $qwindows) {
+    if (-not $qwindows) {
         throw "Qt 运行库未部署到 $AppDir；重新执行 -Task Build，确认 windeployqt 成功。"
+    }
+    $controls = Join-Path $AppDir "qml\QtQuick\Controls\Basic\qmldir"
+    if (-not (Test-Path $controls)) {
+        throw "Qt Quick Controls 未部署到 $AppDir；重新执行 -Task Build，确认 windeployqt 成功。"
+    }
+    $dialogs = Join-Path $AppDir "qml\QtQuick\Dialogs\qmldir"
+    if (-not (Test-Path $dialogs)) {
+        throw "Qt Quick Dialogs 未部署到 $AppDir；重新执行 -Task Build，确认 windeployqt 成功。"
     }
 }
 

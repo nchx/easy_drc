@@ -29,28 +29,32 @@ class Canvas;
 
 namespace easydrc::app {
 
+class DfmResultsModel;
+class DfmRuleEditorModel;
+
 class ProjectSession : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString jobName READ jobName NOTIFY projectChanged)
     Q_PROPERTY(QString documentTitle READ documentTitle NOTIFY projectChanged)
-    Q_PROPERTY(QString sourcePath READ sourcePath NOTIFY projectChanged)
     Q_PROPERTY(bool hasProject READ hasProject NOTIFY projectChanged)
     Q_PROPERTY(QString stepName READ stepName NOTIFY stepChanged)
     Q_PROPERTY(QString revisionLabel READ revisionLabel NOTIFY revisionChanged)
-    Q_PROPERTY(QString activeLayer READ activeLayer NOTIFY activeLayerChanged)
-    Q_PROPERTY(bool canvasAttached READ canvasAttached NOTIFY canvasAttachedChanged)
     Q_PROPERTY(LayerListModel* layers READ layers CONSTANT)
-    Q_PROPERTY(ProjectTreeModel* tree READ tree CONSTANT)
     Q_PROPERTY(QRectF boardBoundsMm READ boardBoundsMm NOTIFY stepChanged)
     Q_PROPERTY(int visibleObjectCount READ visibleObjectCount NOTIFY statusChanged)
     Q_PROPERTY(int missingObjectCount READ missingObjectCount NOTIFY statusChanged)
-    Q_PROPERTY(QString statusSummary READ statusSummary NOTIFY statusChanged)
     Q_PROPERTY(QString unit READ unit WRITE setUnit NOTIFY unitChanged)
     Q_PROPERTY(bool linked READ linked WRITE setLinked NOTIFY linkedChanged)
     Q_PROPERTY(QVariantList selectionPoints READ selectionPoints NOTIFY selectionChanged)
     Q_PROPERTY(QVariantMap marker READ marker NOTIFY markerChanged)
     Q_PROPERTY(QString ruleGroupName READ ruleGroupName NOTIFY ruleChanged)
-    Q_PROPERTY(QString ruleButtonText READ ruleButtonText NOTIFY ruleChanged)
+    Q_PROPERTY(QVariantList ruleGroupChoices READ ruleGroupChoices NOTIFY ruleChanged)
+    Q_PROPERTY(bool dfmBusy READ dfmBusy NOTIFY ruleChanged)
+    Q_PROPERTY(QString dfmProgress READ dfmProgress NOTIFY ruleChanged)
+    Q_PROPERTY(bool hasMarker READ hasMarker NOTIFY markerChanged)
+    Q_PROPERTY(QString zoomText READ zoomText NOTIFY cameraChanged)
+    Q_PROPERTY(DfmResultsModel* results READ results CONSTANT)
+    Q_PROPERTY(DfmRuleEditorModel* ruleEditor READ ruleEditor CONSTANT)
 
 public:
     explicit ProjectSession(QObject* parent = nullptr) : ProjectSession({}, {}, {}, {}, {}, parent) {}
@@ -85,6 +89,12 @@ public:
     QVariantList selectionPoints() const { return selectionPoints_; }
 
     QString ruleGroupName() const { return QString::fromStdString(controller_->group().name); }
+    QVariantList ruleGroupChoices() const;
+    bool dfmBusy() const;
+    QString dfmProgress() const;
+    QString zoomText() const;
+    DfmResultsModel* results() const;
+    DfmRuleEditorModel* ruleEditor() const;
     DfmController &dfmController() const { return *controller_; }
     QVariantMap marker() const { return marker_; }
     bool hasMarker() const { return !marker_.isEmpty() || !temporaryLayers_.isEmpty(); }
@@ -92,7 +102,6 @@ public:
     void locate(const dfm::Record &, const dfm::LayerResult &, const dfm::Finding *, double limitDbu,
                 const QString &kind = {});
     void closeDocument();
-    QString ruleButtonText() const;
 
     // QML 入口 ------------------------------------------------------------
     QString openProject(const QString& sourcePath, const QString& stepName, const QString& preferredLayer,
@@ -107,17 +116,15 @@ public:
     Q_INVOKABLE void hideAllLayers();
     Q_INVOKABLE void invertLayers();
     Q_INVOKABLE double canvasLengthToDisplay(double value) const;
-    Q_INVOKABLE void toggleTreeNode(int row);
     Q_INVOKABLE void activateStep(const QString& name);
     Q_INVOKABLE void selectTreeObject(const QString& key);
     Q_INVOKABLE void setRuleGroup(const QString& name);
+    Q_INVOKABLE void toggleDfm();
 
 Q_SIGNALS:
     void projectChanged();
     void stepChanged();
     void revisionChanged();
-    void activeLayerChanged();
-    void canvasAttachedChanged();
     void statusChanged();
     void unitChanged();
     void cameraChanged();
@@ -125,6 +132,7 @@ Q_SIGNALS:
     void selectionChanged();
     void ruleChanged();
     void markerChanged();
+    void dfmFinished();
 
   private:
     void setProject(std::shared_ptr<db::PcbDocument> document, db::EntityId step,
@@ -155,6 +163,8 @@ Q_SIGNALS:
     QVariantList selectionPoints_;
     QRectF selectionBounds_;
     std::unique_ptr<DfmController> controller_;
+    std::unique_ptr<DfmResultsModel> results_;
+    std::unique_ptr<DfmRuleEditorModel> ruleEditor_;
     QVariantMap marker_;
     QStringList temporaryLayers_;
     db::RevisionId revision_ = 0;
@@ -169,4 +179,3 @@ Q_SIGNALS:
 
 Q_DECLARE_METATYPE(easydrc::app::ProjectSession*)
 Q_DECLARE_METATYPE(easydrc::app::LayerListModel*)
-Q_DECLARE_METATYPE(easydrc::app::ProjectTreeModel*)

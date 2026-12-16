@@ -100,16 +100,6 @@ Item {
             onActivated: root.session.activateLayer(index)
         }
 
-        ScrollBar.vertical: ScrollBar {
-            width: 6
-            policy: ScrollBar.AsNeeded
-            background: Item {}
-            contentItem: Rectangle {
-                implicitWidth: 4
-                radius: 2
-                color: Theme.controlBorder
-                opacity: parent && parent.pressed ? 0.95 : 0.6
-            }
-        }
+        ScrollBar.vertical: PanelScrollBar { flickable: list }
     }
 }

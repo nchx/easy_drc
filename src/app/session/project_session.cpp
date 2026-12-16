@@ -4,6 +4,8 @@
 #include "db/entities.hpp"
 #include "db/feature_bounds.hpp"
 #include "db/units.hpp"
+#include "dfm/results_model.hpp"
+#include "dfm/rule_editor.hpp"
 #include "io/odb_importer.hpp"
 
 #include <QDir>
@@ -66,13 +68,6 @@ QString short_name(const std::string& path) {
     return slash >= 0 ? value.mid(slash + 1) : value;
 }
 
-QString display_part(const db::Component& component) {
-    if (!component.part_name.empty())
-        return QString::fromStdString(component.part_name);
-    const auto number = db::effective_part_number(component);
-    return number.empty() ? QString() : QString::fromStdString(number);
-}
-
 } // namespace
 
 ProjectSession::ProjectSession(std::shared_ptr<db::PcbDocument> document, db::EntityId step,
@@ -80,6 +75,8 @@ ProjectSession::ProjectSession(std::shared_ptr<db::PcbDocument> document, db::En
                                QObject* parent)
     : QObject(parent), layers_(this), tree_(this) {
     setProject(std::move(document), step, std::move(displayName), std::move(sourcePath), preferredLayer);
+    results_ = std::make_unique<DfmResultsModel>(this);
+    ruleEditor_ = std::make_unique<DfmRuleEditorModel>(this);
 }
 
 QString ProjectSession::openProject(const QString& sourcePath, const QString& stepName,
@@ -134,10 +131,14 @@ void ProjectSession::setProject(std::shared_ptr<db::PcbDocument> document, db::E
         document_->unsubscribe(subscription_);
     subscription_ = 0;
     clearMarker();
+    if (controller_)
+        disconnect(controller_.get(), nullptr, this, nullptr);
     controller_.reset();
     document_ = std::move(document);
     controller_ = std::make_unique<DfmController>(document_);
     connect(controller_.get(), &DfmController::changed, this, &ProjectSession::ruleChanged);
+    connect(controller_.get(), &DfmController::progressChanged, this, &ProjectSession::ruleChanged);
+    connect(controller_.get(), &DfmController::finished, this, &ProjectSession::dfmFinished);
     step_ = step;
     displayName_ = std::move(displayName);
     sourcePath_ = std::move(sourcePath);
@@ -180,11 +181,14 @@ void ProjectSession::setProject(std::shared_ptr<db::PcbDocument> document, db::E
     Q_EMIT projectChanged();
     Q_EMIT stepChanged();
     Q_EMIT revisionChanged();
+    Q_EMIT ruleChanged();
     if (canvas_)
         QTimer::singleShot(0, this, &ProjectSession::fitView);
 }
 
 ProjectSession::~ProjectSession() {
+    if (controller_)
+        disconnect(controller_.get(), nullptr, this, nullptr);
     if (document_ && subscription_ != 0)
         document_->unsubscribe(subscription_);
 }
@@ -208,8 +212,41 @@ QString ProjectSession::statusSummary() const {
         .arg(missingObjectCount_);
 }
 
-QString ProjectSession::ruleButtonText() const {
-    return hasProject() ? controller_->title() : ruleGroupName();
+QVariantList ProjectSession::ruleGroupChoices() const {
+    QVariantList choices;
+    if (!controller_)
+        return choices;
+    for (const auto& group : controller_->groups()) {
+        choices.append(QVariantMap{
+            {QStringLiteral("name"), QString::fromStdString(group->name)},
+            {QStringLiteral("active"), group.get() == &controller_->group()},
+        });
+    }
+    return choices;
+}
+
+bool ProjectSession::dfmBusy() const {
+    return controller_ && controller_->busy();
+}
+
+QString ProjectSession::dfmProgress() const {
+    return controller_ ? controller_->progress() : QString();
+}
+
+QString ProjectSession::zoomText() const {
+    if (!hasProject())
+        return {};
+    return QStringLiteral("%1 px/%2")
+        .arg(displayUnit().scaleFromMillimeters(viewZoom()), 0, 'f', 2)
+        .arg(unit_);
+}
+
+DfmResultsModel* ProjectSession::results() const {
+    return results_.get();
+}
+
+DfmRuleEditorModel* ProjectSession::ruleEditor() const {
+    return ruleEditor_.get();
 }
 
 void ProjectSession::setUnit(const QString& unit) {
@@ -219,6 +256,7 @@ void ProjectSession::setUnit(const QString& unit) {
         return;
     unit_ = normalized;
     Q_EMIT unitChanged();
+    Q_EMIT cameraChanged();
     refreshMarkerDisplay();
 }
 
@@ -336,7 +374,6 @@ void ProjectSession::attachCanvas(QObject* canvas) {
     canvas_ = layer;
     if (canvas_)
         connect(canvas_, &view::Canvas::viewChanged, this, &ProjectSession::cameraChanged);
-    Q_EMIT canvasAttachedChanged();
     Q_EMIT cameraChanged();
 }
 
@@ -371,7 +408,6 @@ void ProjectSession::activateLayer(int row) {
         return;
     layers_.setActive(name);
     activeLayer_ = name;
-    Q_EMIT activeLayerChanged();
     Q_EMIT ruleChanged();
 }
 
@@ -389,10 +425,6 @@ void ProjectSession::hideAllLayers() {
 
 void ProjectSession::invertLayers() {
     layers_.invertVisibility();
-}
-
-void ProjectSession::toggleTreeNode(int row) {
-    tree_.toggle(row);
 }
 
 void ProjectSession::activateStep(const QString& name) {
@@ -584,7 +616,6 @@ void ProjectSession::rebuildLayers(const QString& preferred) {
     }
     layers_.reset(std::move(entries), active);
     activeLayer_ = layers_.activeName();
-    Q_EMIT activeLayerChanged();
     Q_EMIT ruleChanged();
 }
 
@@ -703,6 +734,17 @@ void ProjectSession::computeBounds() {
     }
 }
 
+void ProjectSession::toggleDfm() {
+    if (!hasProject() || !controller_)
+        return;
+    if (controller_->busy()) {
+        controller_->cancel();
+        return;
+    }
+    clearMarker();
+    controller_->start();
+}
+
 void ProjectSession::rebuildTree() {
     if (!hasProject()) {
         tree_.setRoots({});
@@ -777,7 +819,6 @@ void ProjectSession::rebuildTree() {
             node.label = QString::fromStdString(component->refdes);
             if (node.label.isEmpty())
                 continue;
-            node.detail = display_part(*component);
             node.kind = QStringLiteral("item");
             node.key = QStringLiteral("component:%1:%2").arg(component->header.id.slot)
                                                         .arg(component->header.id.generation);
@@ -839,7 +880,6 @@ void ProjectSession::rebuildTree() {
                                                  : QString::fromStdString(instance->step_name);
             if (node.label.isEmpty())
                 node.label = QStringLiteral("结构 %1").arg(++index);
-            node.detail = QStringLiteral("%1×%2").arg(instance->nx).arg(instance->ny);
             node.kind = QStringLiteral("item");
             node.key = QStringLiteral("reference:") + node.label + QString::number(index++);
             references.children.push_back(node);
@@ -859,7 +899,6 @@ void ProjectSession::rebuildTree() {
             node.label = QString::fromStdString(constraint->kind);
             if (node.label.isEmpty())
                 node.label = QStringLiteral("约束 %1").arg(++index);
-            node.detail = QString::fromStdString(constraint->applies_to);
             node.kind = QStringLiteral("item");
             node.key = QStringLiteral("constraint:") + node.label + QString::number(index++);
             constraints.children.push_back(node);

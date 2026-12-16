@@ -9,10 +9,12 @@ Item {
     id: view
     required property ProjectSession session
     clip: true
+    signal activated()
 
     readonly property alias board: boardItem
     property bool showBoardFrame: false
     property bool measureMode: false
+    property bool viewActive: false
     property ProjectSession attachedSession: null
     property bool viewReady: false
     property bool autoFitOnResize: false
@@ -92,6 +94,10 @@ Item {
     }
 
     Component.onCompleted: attachSession()
+    Component.onDestruction: {
+        if (attachedSession)
+            attachedSession.attachCanvas(null);
+    }
     onSessionChanged: {
         if (attachedSession)
             attachSession();
@@ -228,6 +234,7 @@ Item {
         cursorShape: view.measureMode ? Qt.CrossCursor : Qt.ArrowCursor
         property point last
         onPressed: function(mouse) {
+            view.activated();
             view.forceActiveFocus();
             last = Qt.point(mouse.x, mouse.y);
         }
@@ -248,6 +255,7 @@ Item {
                 view.cancelMeasurement();
         }
         onWheel: function(wheel) {
+            view.activated();
             view.followingFit = false;
             boardItem.zoomAt(wheel.x, wheel.y, Math.pow(1.2, wheel.angleDelta.y / 120));
         }
@@ -257,6 +265,24 @@ Item {
             else
                 mouse.accepted = false;
         }
+    }
+
+    Text {
+        objectName: "viewCaption"
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.topMargin: 12
+        anchors.leftMargin: 12
+        width: Math.max(0, Math.min(implicitWidth, view.width * 0.46))
+        text: view.session.hasProject
+              ? view.session.documentTitle + " · " + view.session.stepName
+                + " · " + view.session.revisionLabel
+              : ""
+        color: view.viewActive ? Theme.textSecondary : Theme.textMuted
+        font.family: Theme.fontFamily
+        font.pixelSize: Theme.fontSmall
+        elide: Text.ElideRight
+        z: 4
     }
 
     Item {
@@ -278,7 +304,7 @@ Item {
                 width: Math.hypot(b.x-a.x, b.y-a.y)
                 transformOrigin: Item.Left
                 rotation: Math.atan2(b.y-a.y,b.x-a.x)*180/Math.PI
-                color: "#ff7259"
+                color: Theme.markerLine
                 antialiasing: true
             }
         }
@@ -289,7 +315,7 @@ Item {
             height: 2
             transformOrigin: Item.Left
             rotation: Math.atan2(issue.end.y-issue.start.y,issue.end.x-issue.start.x)*180/Math.PI
-            color: "#ffdf70"
+            color: Theme.markerText
             antialiasing: true
         }
         Repeater {
@@ -298,18 +324,20 @@ Item {
                 required property point modelData
                 width: 10; height: 10; radius: 5
                 x: modelData.x-5; y: modelData.y-5
-                color: "#ffdf70"; border.color: "#162433"
+                color: Theme.markerText; border.color: Theme.markerLabelBorder
             }
         }
         Rectangle {
-            x: (issue.start.x+issue.end.x-width)/2
-            y: (issue.start.y+issue.end.y)/2-height-14
-            color: "#e6151f29"; radius: 4
+            x: Math.max(4, Math.min(parent.width - width - 4,
+                                    (issue.start.x + issue.end.x - width) / 2))
+            y: Math.max(4, Math.min(parent.height - height - 4,
+                                    (issue.start.y + issue.end.y) / 2 - height - 14))
+            color: Theme.markerLabelBg; radius: 4
             width: caption.implicitWidth+16; height: caption.implicitHeight+10
             Text {
                 id: caption
                 anchors.centerIn: parent
-                color: "#ffdf70"
+                color: Theme.markerText
                 text: issue.visible ? (issue.dataPoint.kind !== undefined
                     ? issue.dataPoint.kind + " · " : "")
                     + issue.dataPoint.value.toFixed(4)
@@ -335,32 +363,56 @@ Item {
             text: "联动"
             checkable: true
             checked: view.session.linked
-            onToggled: function(value) { view.session.linked = value; }
+            onToggled: function(value) {
+                view.activated();
+                view.session.linked = value;
+            }
         }
         ToolbarButton {
             objectName: "fitButton"
             text: "适配"
-            onClicked: view.fitToBoard()
+            onClicked: {
+                view.activated();
+                view.fitToBoard();
+            }
         }
         ToolbarButton {
             objectName: "measureButton"
             text: "测量"
             checkable: true
             checked: view.measureMode
-            onToggled: function(value) { view.measureMode = value; }
+            onToggled: function(value) {
+                view.activated();
+                view.measureMode = value;
+            }
+        }
+        ToolbarButton {
+            objectName: "clearDfmMarker"
+            text: "清除标记"
+            visible: view.session.hasMarker
+            onClicked: {
+                view.activated();
+                view.session.clearMarker();
+            }
         }
         ToolbarButton {
             objectName: "boardFrameButton"
             text: "参考板框"
             checkable: true
             checked: view.showBoardFrame
-            onToggled: function(value) { view.showBoardFrame = value; }
+            onToggled: function(value) {
+                view.activated();
+                view.showBoardFrame = value;
+            }
         }
         ToolbarButton {
             objectName: "orientationButton"
             text: boardItem.mirrored ? "底视" : "顶视"
             checked: boardItem.mirrored
-            onClicked: boardItem.mirrored = !boardItem.mirrored
+            onClicked: {
+                view.activated();
+                boardItem.mirrored = !boardItem.mirrored;
+            }
         }
     }
 }

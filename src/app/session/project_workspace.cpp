@@ -1,11 +1,22 @@
 #include "project_workspace.hpp"
 
+#include "dfm/files.hpp"
+
 #include <QFileInfo>
 #include <QDateTime>
+#include <QPointer>
 #include <QVariantMap>
 #include <algorithm>
 
 namespace easydrc::app {
+
+ProjectWorkspace::ProjectWorkspace(QObject* parent) : QObject(parent) {
+    connect(this, &ProjectWorkspace::projectsChanged,
+            &projectsTree_, &WorkspaceTreeModel::refresh);
+    connect(this, &ProjectWorkspace::activeProjectChanged,
+            &projectsTree_, &WorkspaceTreeModel::refresh);
+    projectsTree_.refresh();
+}
 
 void ProjectWorkspace::appendLog(const QString& level, const QString& message) {
     constexpr int maxEntries = 1000;
@@ -34,13 +45,6 @@ ProjectSession* ProjectWorkspace::sessionAt(int index) const {
     return index >= 0 && index < projectCount() ? projects_[index].session.get() : nullptr;
 }
 
-int ProjectWorkspace::indexOf(const ProjectSession* session) const {
-    const auto found = std::find_if(projects_.begin(), projects_.end(), [session](const Entry& entry) {
-        return entry.session.get() == session;
-    });
-    return found == projects_.end() ? -1 : static_cast<int>(found - projects_.begin());
-}
-
 void ProjectWorkspace::setActivePanel(const QString& panel) {
     if (activePanel_ == panel || (panel != QStringLiteral("工程") && panel != QStringLiteral("图层")))
         return;
@@ -55,17 +59,24 @@ void ProjectWorkspace::setLeftDockVisible(bool visible) {
     Q_EMIT leftDockVisibleChanged();
 }
 
-void ProjectWorkspace::setLogVisible(bool visible) {
-    if (logVisible_ == visible)
+void ProjectWorkspace::setOutputVisible(bool visible) {
+    if (outputVisible_ == visible)
         return;
-    logVisible_ = visible;
-    Q_EMIT logVisibleChanged();
+    outputVisible_ = visible;
+    Q_EMIT outputVisibleChanged();
 }
 
-void ProjectWorkspace::setUnit(const QString& unit) {
-    emptySession_.setUnit(unit);
-    for (const auto& entry : projects_)
-        entry.session->setUnit(emptySession_.unit());
+void ProjectWorkspace::setOutputTab(int tab) {
+    tab = tab == ResultsTab ? ResultsTab : LogTab;
+    if (outputTab_ == tab)
+        return;
+    outputTab_ = tab;
+    Q_EMIT outputTabChanged();
+}
+
+void ProjectWorkspace::showOutput(int tab) {
+    setOutputTab(tab);
+    setOutputVisible(true);
 }
 
 QString ProjectWorkspace::openProject(const QString& sourcePath, const QString& stepName,
@@ -80,7 +91,6 @@ QString ProjectWorkspace::openProject(const QString& sourcePath, const QString& 
     }
 
     auto session = std::make_unique<ProjectSession>(this);
-    session->setUnit(emptySession_.unit());
     appendLog(QStringLiteral("信息"), QStringLiteral("开始导入 %1").arg(sourcePath));
     QStringList diagnostics;
     const QString error = session->openProject(sourcePath, stepName, preferredLayer, diagnostics);
@@ -95,11 +105,43 @@ QString ProjectWorkspace::openProject(const QString& sourcePath, const QString& 
     appendLog(QStringLiteral("信息"), QStringLiteral("%1 · %2").arg(session->jobName(), session->statusSummary()));
     Q_EMIT logTextChanged();
 
+    auto* opened = session.get();
+    connectSession(opened);
     projects_.push_back({canonicalPath, std::move(session)});
     activeIndex_ = static_cast<int>(projects_.size()) - 1;
     Q_EMIT activeProjectChanged();
     Q_EMIT projectsChanged();
     return {};
+}
+
+void ProjectWorkspace::connectSession(ProjectSession* session) {
+    const QPointer<ProjectSession> guard(session);
+    connect(session, &ProjectSession::dfmFinished, this, [this, guard] {
+        auto* session = guard.data();
+        if (!session)
+            return;
+        const auto& history = session->dfmController().history();
+        if (history.empty())
+            return;
+        const auto& record = *history.back();
+        QStringList lines{session->documentTitle() +
+                          QStringLiteral(" · #%1 · %2 · %3 ms")
+                              .arg(record.run)
+                              .arg(qs(record.state))
+                              .arg(record.ended - record.started)};
+        for (const auto& diagnostic : record.diagnostics)
+            lines << qs(diagnostic.entry + " " + diagnostic.field + " " + diagnostic.step + " " +
+                         diagnostic.layer + " " + diagnostic.message + " " + diagnostic.source.source.file);
+        for (const auto& stat : record.stats)
+            lines << QStringLiteral("%1 / %2 · %3 · %4 → %5 · %6 ms")
+                         .arg(qs(stat.step), qs(stat.layer), qs(stat.op))
+                         .arg(stat.input)
+                         .arg(stat.output)
+                         .arg(stat.ms, 0, 'f', 2);
+        dfmLog(lines.join(QLatin1Char('\n')));
+        if (session == currentSession() && record.complete)
+            showOutput(ResultsTab);
+    });
 }
 
 QString ProjectWorkspace::openProjectUrl(const QUrl& url) {
@@ -124,7 +166,7 @@ void ProjectWorkspace::closeProject(int index) {
     if (index < 0 || index >= static_cast<int>(projects_.size()))
         return;
 
-    // 让 QML 切换会话后再销毁关闭的会话。
+    // 先释放文档资源，再移除标签并通知 QML 切换活动会话。
     auto closed = std::move(projects_[index].session);
     closed->closeDocument();
     projects_.erase(projects_.begin() + index);
@@ -136,6 +178,8 @@ void ProjectWorkspace::closeProject(int index) {
         Q_EMIT activeProjectChanged();
     }
     Q_EMIT projectsChanged();
+    if (projects_.empty())
+        setOutputVisible(false);
 }
 
 } // namespace easydrc::app
