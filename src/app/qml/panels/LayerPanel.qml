@@ -91,7 +91,6 @@ Item {
         delegate: LayerRow {
             width: ListView.view.width
             layerName: model.name
-            layerType: model.type
             layerVisible: model.visible
             active: model.active
             chipColor: model.color

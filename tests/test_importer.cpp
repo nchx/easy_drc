@@ -82,15 +82,6 @@ bool point_in_points(const std::vector<edb::Point>& points, edb::Point point) {
     return crossings % 2 == 1;
 }
 
-bool point_in_polygon(const edb::Polygon& polygon, edb::Point point) {
-    if (!point_in_points(hull_points(polygon), point))
-        return false;
-    for (unsigned int h = 0; h < polygon.holes(); ++h)
-        if (point_in_points(hole_points(polygon, h), point))
-            return false;
-    return true;
-}
-
 bool material_at(const edb::Surface& surface, edb::Point point) {
     for (const auto& island : surface.outline->polygons()) {
         if (!point_in_points(hull_points(island), point))

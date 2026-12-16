@@ -603,8 +603,11 @@ TEST(Shell, DfmHistoryAndReopen) {
     ASSERT_TRUE(record->complete);
     auto &layer = record->rules.at(0).layers.at(0);
     ASSERT_EQ(layer.findings.size(), 1);
-    s->locate(*record, layer, &layer.findings.front(), .15);
+    const auto kind = findingKindText(record->rules.front().entry, layer.findings.front());
+    EXPECT_EQ(kind, QStringLiteral("间距"));
+    s->locate(*record, layer, &layer.findings.front(), 1500, kind);
     EXPECT_FALSE(s->marker().isEmpty());
+    EXPECT_EQ(s->marker().value(QStringLiteral("kind")).toString(), kind);
     QApplication::processEvents();
     s->clearMarker();
     EXPECT_TRUE(s->marker().isEmpty());
@@ -698,9 +701,10 @@ TEST(Shell, DfmManagerAndCombinedResults) {
         EXPECT_FALSE(dialog->isVisible());
     });
     manage->click();
-    ASSERT_EQ(controller.group().entries.size(), 4);
+    ASSERT_EQ(controller.group().entries.size(), 5);
     EXPECT_EQ(controller.group().entries[1].layer, "bot");
-    EXPECT_FALSE(controller.group().entries[3].enabled);
+    EXPECT_EQ(controller.group().entries[3].id, "R2D-011");
+    EXPECT_FALSE(controller.group().entries[4].enabled);
     QTimer::singleShot(0, &window, [&] {
         auto *dialog = window.findChild<QDialog *>("dfmManager");
         ASSERT_TRUE(dialog);
@@ -708,7 +712,7 @@ TEST(Shell, DfmManagerAndCombinedResults) {
         dialog->reject();
     });
     manage->click();
-    EXPECT_DOUBLE_EQ(controller.group().entries[0].bands.red, 0.14);
+    EXPECT_DOUBLE_EQ(controller.group().entries[0].bands.red, 1400);
     EXPECT_EQ(controller.group().revision, 2);
     window.findChild<QToolButton *>("executeDfm")->click();
     ASSERT_TRUE(QTest::qWaitFor([&] { return !controller.busy(); }));
@@ -720,7 +724,7 @@ TEST(Shell, DfmManagerAndCombinedResults) {
     auto *filter = dock->findChild<QComboBox *>("dfmFilter");
     ASSERT_TRUE(table && scope && filter);
     auto *model = table->model();
-    EXPECT_EQ(scope->count(), 4);
+    EXPECT_EQ(scope->count(), 5);
     EXPECT_EQ(model->rowCount(), 2);
     filter->setCurrentText("全部");
     ASSERT_EQ(model->rowCount(), 3);
@@ -729,14 +733,16 @@ TEST(Shell, DfmManagerAndCombinedResults) {
     EXPECT_EQ(cell(0, 3), "pcb");
     EXPECT_EQ(cell(0, 4), "top");
     EXPECT_EQ(cell(0, 6), "0.1400");
-    EXPECT_EQ(cell(1, 6), "0.1200");
+    EXPECT_EQ(cell(0, 9), "间距");
+    EXPECT_EQ(cell(1, 6), "0.2000");
     EXPECT_EQ(cell(2, 2), "SMD 间距");
-    EXPECT_EQ(cell(2, 6), "0.1524");
+    EXPECT_EQ(cell(2, 6), "0.2540");
     table->sortByColumn(6, Qt::AscendingOrder);
-    EXPECT_EQ(cell(0, 4), "bot");
+    EXPECT_EQ(cell(0, 4), "top");
     table->clicked(model->index(0, 1));
-    EXPECT_EQ(session->activeLayer(), "bot");
-    EXPECT_DOUBLE_EQ(session->marker().value("limit").toDouble(), .12);
+    EXPECT_EQ(session->activeLayer(), "top");
+    EXPECT_NEAR(session->marker().value("limit").toDouble(), .14, 1e-12);
+    EXPECT_EQ(session->marker().value("kind").toString(), QStringLiteral("间距"));
     filter->setCurrentText("仅红");
     ASSERT_EQ(model->rowCount(), 1);
     EXPECT_EQ(cell(0, 4), "top");
@@ -747,7 +753,7 @@ TEST(Shell, DfmManagerAndCombinedResults) {
     EXPECT_EQ(cell(0, 4), "bot");
     workspace.setUnit("mil");
     EXPECT_EQ(scope->currentIndex(), 2);
-    EXPECT_NEAR(cell(0, 6).toDouble(), .12 / .0254, .0001);
+    EXPECT_NEAR(cell(0, 6).toDouble(), .2 / .0254, .0001);
 }
 
 TEST(Shell, DfmMultiLayerScopeRoundTrip) {
@@ -795,19 +801,24 @@ TEST(Shell, DfmMultiLayerScopeRoundTrip) {
         });
         manage->click();
         auto &entries = controller.group().entries;
-        ASSERT_EQ(entries.size(), 3);
+        ASSERT_EQ(entries.size(), 4);
         EXPECT_NE(entries[0].key, entries[1].key);
         EXPECT_NE(entries[0].layer, entries[1].layer);
-        EXPECT_EQ(entries[2].id, "R2D-011");
-        EXPECT_TRUE(entries[2].layer.empty());
+        EXPECT_EQ(entries[2].id, "R2D-001");
+        EXPECT_EQ(entries[2].layer, "top");
+        EXPECT_EQ(entries[3].id, "R2D-011");
+        EXPECT_TRUE(entries[3].layer.empty());
     }
     controller.start();
     ASSERT_TRUE(QTest::qWaitFor([&] { return !controller.busy(); }));
     auto &rules = controller.history().back()->rules;
-    ASSERT_EQ(rules.size(), 3);
+    ASSERT_EQ(rules.size(), 4);
     EXPECT_EQ(rules[0].layers.size(), 1);
     EXPECT_EQ(rules[1].layers.size(), 1);
-    EXPECT_EQ(rules[2].layers.size(), 2);
+    EXPECT_EQ(rules[2].entry.id, "R2D-001");
+    EXPECT_EQ(rules[2].layers.size(), 1);
+    EXPECT_EQ(rules[3].entry.id, "R2D-011");
+    EXPECT_EQ(rules[3].layers.size(), 2);
 }
 
 TEST(Shell, DfmScrollableLayerSelection) {
@@ -849,7 +860,7 @@ TEST(Shell, DfmScrollableLayerSelection) {
     });
     window.findChild<QToolButton *>("manageDfm")->click();
     const auto &entries = workspace.currentSession()->dfmController().group().entries;
-    ASSERT_EQ(entries.size(), 11);
+    ASSERT_EQ(entries.size(), 12);
     EXPECT_TRUE(std::none_of(entries.begin(), entries.end(), [&](auto &e) { return e.layer == deselected; }));
     EXPECT_TRUE(std::any_of(entries.begin(), entries.end(),
                             [](auto &e) { return e.layer.find("internal_copper_layer_") == 0; }));
@@ -863,7 +874,7 @@ TEST(Shell, DfmLegacyGroups) {
         message);
     EXPECT_FALSE(message.isEmpty());
     EXPECT_EQ(group.entries.at(0).version, "3.0.0");
-    EXPECT_EQ(group.entries.at(0).bands.red, .11);
+    EXPECT_EQ(group.entries.at(0).bands.red, 1100);
     EXPECT_THROW(decode(R"({"nodes":[]})", message), std::runtime_error);
 }
 

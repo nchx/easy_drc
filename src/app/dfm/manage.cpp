@@ -10,6 +10,7 @@
 #include <QJsonDocument>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLocale>
 #include <QScrollArea>
 #include <QMessageBox>
 #include <QPushButton>
@@ -18,6 +19,8 @@
 #include <QMap>
 #include <QUuid>
 #include <QVBoxLayout>
+#include <cmath>
+#include <limits>
 
 namespace easydrc::app {
 using namespace dfm;
@@ -34,6 +37,9 @@ struct RuleInfo {
     QString category, object, measurement, description;
 };
 RuleInfo info(const Definition &d) {
+    if (d.id == "R2D-001")
+        return {"铜层与焊盘", "独立铜区", "最小铜宽",
+                "在每个选中层内合并相连铜图形，按过滤区域检查颈缩和尖刺的最小铜宽。"};
     if (d.coverage == Coverage::Layer)
         return {"铜层与焊盘", "独立铜区", "边缘间距",
                 "在每个选中层内合并相连的铜图形，检查不同网络的独立铜区之间的间距。"};
@@ -52,19 +58,23 @@ struct Draft {
     QMap<QString, std::string> keys;
     bool allCopper = false, configured = false;
 
-    explicit Draft(const Entry &e)
-        : entry(e), red(decimal(e.bands.red)), yellow(decimal(e.bands.yellow)), green(decimal(e.bands.green)),
-          budget(QString::number(e.budget)) {}
-    std::optional<Bands> thresholds() const {
-        Bands b{red.toDouble(), yellow.toDouble(), green.toDouble()};
-        if (b.red > 0 && b.red <= b.yellow && b.yellow <= b.green && b.green < kCoordMax * kQ_MM / 4)
-            return b;
-        return {};
+    Draft(const Entry &e, const DisplayUnit &unit) : entry(e), budget(QString::number(e.budget)) {
+        displayBands(unit);
+    }
+    void displayBands(const DisplayUnit &unit) {
+        red = unit.lengthText(entry.bands.red);
+        yellow = unit.lengthText(entry.bands.yellow);
+        green = unit.lengthText(entry.bands.green);
+    }
+    bool validBands() const {
+        const auto &bands = entry.bands;
+        return bands.red > 0 && bands.red <= bands.yellow && bands.yellow <= bands.green && bands.green < kCoordMax / 4.;
     }
     bool sharesParameters(const Entry &e) const {
         auto settings = [](const Entry &x) {
             return std::tie(x.step, x.target, x.mask, x.enabled, x.required, x.allowEmpty, x.redOnly, x.redYellow,
-                            x.budget, x.bands.red, x.bands.yellow, x.bands.green);
+                            x.checkNecks, x.checkSpikes, x.failurePercent, x.budget, x.bands.red, x.bands.yellow,
+                            x.bands.green);
         };
         return !e.layer.empty() && !layers.isEmpty() && !layers.contains(qs(e.layer)) && settings(e) == settings(entry);
     }
@@ -135,9 +145,13 @@ class RuleManager final : public QDialog {
     QLabel *layerCount = label("");
     QPushButton *all = new QPushButton("全选"), *none = new QPushButton("清空");
     QLineEdit *red = new QLineEdit, *yellow = new QLineEdit, *green = new QLineEdit;
+    QLabel *caption = new QLabel;
     QLabel *ranges[3] = {label(""), label(""), label("")};
     QComboBox *report = new DfmComboBox;
     QLineEdit *budget = new QLineEdit;
+    QWidget *widthOptions = new QWidget;
+    QCheckBox *checkNecks = new QCheckBox("颈缩"), *checkSpikes = new QCheckBox("尖刺");
+    QLineEdit *failurePercent = new QLineEdit;
     QCheckBox *required = new QCheckBox("必检"), *allowEmpty = new QCheckBox("允许无适用对象");
     QLabel *hint = new QLabel;
 
@@ -248,6 +262,14 @@ class RuleManager final : public QDialog {
             updateDirectory();
         });
         load(controller.group());
+        connect(&session, &ProjectSession::unitChanged, this, [this] {
+            const auto unit = session.displayUnit();
+            for (auto &row : catalog)
+                for (auto &draft : row.scopes)
+                    draft.displayBands(unit);
+            showRule(current);
+            clearError();
+        });
     }
 
   private:
@@ -334,23 +356,25 @@ class RuleManager final : public QDialog {
         });
         auto thresholds = new QHBoxLayout;
         layout->addLayout(thresholds);
-        auto caption = new QLabel("分级阈值  ·  mm");
+        caption->setObjectName("bandUnit");
         caption->setProperty("heading", true);
         thresholds->addWidget(caption, 1);
         auto reset = new QPushButton("恢复默认阈值");
         reset->setAutoDefault(false);
         thresholds->addWidget(reset);
         connect(reset, &QPushButton::clicked, this, [this] {
-            auto defaults = rule().definition->defaults;
-            red->setText(decimal(defaults.red));
-            yellow->setText(decimal(defaults.yellow));
-            green->setText(decimal(defaults.green));
+            auto &currentDraft = draft();
+            currentDraft.entry.bands = rule().definition->defaults;
+            currentDraft.displayBands(session.displayUnit());
+            currentDraft.configured = true;
+            showRule(current);
+            clearError();
         });
         auto bands = new QGridLayout;
         layout->addLayout(bands);
         auto band = [&](int col, QLineEdit *input, QString id, QString label, QString color) {
             auto text = new QLabel(label);
-            text->setStyleSheet("color: " + color);
+            text->setStyleSheet(QStringLiteral("color: ") + color);
             bands->addWidget(text, 0, col);
             input->setObjectName(id);
             input->setAlignment(Qt::AlignRight);
@@ -384,6 +408,22 @@ class RuleManager final : public QDialog {
         options->addWidget(budget, 0, 3);
         options->addWidget(label("控制明细默认显示的等级"), 1, 0, 1, 2);
         options->addWidget(label("超过次数时标记检查未完成"), 1, 2, 1, 2);
+        widthOptions->setObjectName("minimumWidthOptions");
+        auto widthLayout = new QHBoxLayout(widthOptions);
+        widthLayout->setContentsMargins(0, 0, 0, 0);
+        widthLayout->setSpacing(8);
+        widthLayout->addWidget(checkNecks);
+        widthLayout->addWidget(checkSpikes);
+        widthLayout->addSpacing(8);
+        widthLayout->addWidget(new QLabel("过滤百分比"));
+        failurePercent->setObjectName("widthFailurePercent");
+        failurePercent->setAlignment(Qt::AlignRight);
+        failurePercent->setMaximumWidth(72);
+        failurePercent->setToolTip("按缺陷区域面积过滤，0 表示不过滤，允许 0–100。");
+        widthLayout->addWidget(failurePercent);
+        widthLayout->addWidget(new QLabel("%"));
+        widthLayout->addStretch();
+        layout->addWidget(widthOptions);
         auto flags = new QHBoxLayout;
         flags->addWidget(required);
         flags->addWidget(allowEmpty);
@@ -393,9 +433,9 @@ class RuleManager final : public QDialog {
         allowEmpty->setToolTip("允许必检项缺少适用对象，仍需满足其他通过条件。");
         layout->addWidget(label("必检项须完成检查。允许无适用对象时，空范围不影响该项完成判定。"));
         layout->addStretch();
-        for (auto input : {red, yellow, green, budget})
+        for (auto input : {red, yellow, green, budget, failurePercent})
             connect(input, &QLineEdit::textChanged, this, &RuleManager::edited);
-        for (auto flag : {required, allowEmpty, scopeEnabled})
+        for (auto flag : {required, allowEmpty, scopeEnabled, checkNecks, checkSpikes})
             connect(flag, &QCheckBox::toggled, this, &RuleManager::edited);
         connect(report, &QComboBox::currentIndexChanged, this, &RuleManager::edited);
     }
@@ -432,7 +472,7 @@ class RuleManager final : public QDialog {
     }
 
     Draft defaultScope(const Definition &def) const {
-        Draft d(makeEntry(def, newKey()));
+        Draft d(makeEntry(def, newKey()), session.displayUnit());
         auto currentStep = session.stepName();
         if (!currentStep.isEmpty())
             d.entry.step = currentStep.toStdString();
@@ -486,7 +526,7 @@ class RuleManager final : public QDialog {
                     firstEnabled = int(catalog.size());
                 auto found = std::find_if(row.scopes.begin(), row.scopes.end(),
                                           [&](auto &d) { return d.sharesParameters(entry); });
-                auto &d = found == row.scopes.end() ? row.scopes.emplace_back(entry) : *found;
+                auto &d = found == row.scopes.end() ? row.scopes.emplace_back(entry, session.displayUnit()) : *found;
                 d.configured = true;
                 d.keys[qs(entry.layer)] = entry.key;
                 if (!entry.layer.empty())
@@ -541,7 +581,16 @@ class RuleManager final : public QDialog {
         auto &d = rule().scopes[index];
         auto text = d.entry.step == "*" ? QString("全部 Step") : qs(d.entry.step);
         if (rule().definition->source != Role::None)
-            text += " / " + d.layerSummary();
+            text += QStringLiteral(" / ") + d.layerSummary();
+        if (rule().definition->id == "R2D-001") {
+            QStringList types;
+            if (d.entry.checkNecks)
+                types << "颈缩";
+            if (d.entry.checkSpikes)
+                types << "尖刺";
+            text += QStringLiteral("  ·  ") + types.join(QStringLiteral("+")) +
+                    QString("  ·  过滤 %1%").arg(decimal(d.entry.failurePercent));
+        }
         return QString("%1  ·  %2").arg(index + 1).arg(text);
     }
     void addScope() {
@@ -578,7 +627,8 @@ class RuleManager final : public QDialog {
         description->setText(details.description);
         object->setText(details.object);
         version->setText(qs(e.id + "  ·  v" + e.version));
-        measurement->setText(details.measurement + "  ·  mm");
+        measurement->setText(details.measurement + QStringLiteral("  ·  ") + session.unit());
+        caption->setText(QStringLiteral("分级阈值  ·  ") + session.unit());
         method->setText(r.definition->source == Role::None ? "按 Step 读取加工孔" : "逐层独立检查");
         scope->clear();
         for (int i = 0; i < int(r.scopes.size()); ++i)
@@ -607,6 +657,10 @@ class RuleManager final : public QDialog {
         required->setChecked(e.required);
         allowEmpty->setChecked(e.allowEmpty);
         report->setCurrentIndex(e.redOnly ? 2 : e.redYellow ? 1 : 0);
+        widthOptions->setVisible(e.id == "R2D-001");
+        checkNecks->setChecked(e.checkNecks);
+        checkSpikes->setChecked(e.checkSpikes);
+        failurePercent->setText(decimal(e.failurePercent));
         updateDirectory();
         updateRanges();
     }
@@ -685,10 +739,11 @@ class RuleManager final : public QDialog {
     }
     void updateRanges() {
         auto &d = draft();
-        bool valid = d.thresholds().has_value();
-        ranges[0]->setText(valid ? "实测 < " + d.red : "要求 0 < 红 ≤ 黄 ≤ 绿");
-        ranges[1]->setText(valid ? d.red + " ≤ 实测 < " + d.yellow : "");
-        ranges[2]->setText(valid ? d.yellow + " ≤ 实测 < " + d.green : "");
+        bool valid = d.validBands();
+        ranges[0]->setText(valid ? QStringLiteral("实测 < ") + d.red
+                                 : QStringLiteral("要求 0 < 红 ≤ 黄 ≤ 绿"));
+        ranges[1]->setText(valid ? d.red + QStringLiteral(" ≤ 实测 < ") + d.yellow : QString());
+        ranges[2]->setText(valid ? d.yellow + QStringLiteral(" ≤ 实测 < ") + d.green : QString());
         for (auto text : ranges)
             text->setToolTip(text->text());
     }
@@ -699,15 +754,28 @@ class RuleManager final : public QDialog {
         auto &d = draft();
         d.configured = true;
         auto &e = d.entry;
-        d.red = red->text();
-        d.yellow = yellow->text();
-        d.green = green->text();
+        const auto unit = session.displayUnit();
+        auto updateBand = [&](QLineEdit *input, QString &text, double &dbu) {
+            const auto converted = unit.editedDbu(input->text(), text, dbu);
+            text = input->text();
+            dbu = converted ? *converted : std::numeric_limits<double>::quiet_NaN();
+        };
+        updateBand(red, d.red, e.bands.red);
+        updateBand(yellow, d.yellow, e.bands.yellow);
+        updateBand(green, d.green, e.bands.green);
         d.budget = budget->text();
         e.enabled = scopeEnabled->isChecked();
         e.required = required->isChecked();
         e.allowEmpty = allowEmpty->isChecked();
         e.redOnly = report->currentIndex() == 2;
         e.redYellow = report->currentIndex() == 1;
+        if (rule().definition->id == "R2D-001") {
+            e.checkNecks = checkNecks->isChecked();
+            e.checkSpikes = checkSpikes->isChecked();
+            bool percentOk = false;
+            auto percent = failurePercent->text().toDouble(&percentOk);
+            e.failurePercent = percentOk ? percent : std::numeric_limits<double>::quiet_NaN();
+        }
         scope->setItemText(rule().selected, scopeText(rule().selected));
         updateDirectory();
         updateRanges();
@@ -732,14 +800,12 @@ class RuleManager final : public QDialog {
                 if (!d.configured)
                     continue;
                 auto e = d.entry;
-                auto bands = d.thresholds();
-                if (!bands) {
+                if (!d.validBands()) {
                     focusScope(r, i);
-                    message("阈值无效，请输入有效的 mm 数值，满足 0 < 红 ≤ 黄 ≤ 绿。", true);
+                    message(QString("阈值无效，请输入有效的 %1 数值，满足 0 < 红 ≤ 黄 ≤ 绿。").arg(session.unit()), true);
                     red->setFocus();
                     return {};
                 }
-                e.bands = *bands;
                 bool ok;
                 auto limit = d.budget.toLongLong(&ok);
                 if (!ok || limit < 0) {
@@ -749,6 +815,20 @@ class RuleManager final : public QDialog {
                     return {};
                 }
                 e.budget = limit;
+                if (r.definition->id == "R2D-001") {
+                    if (!std::isfinite(e.failurePercent) || e.failurePercent < 0 || e.failurePercent > 100) {
+                        focusScope(r, i);
+                        message("过滤百分比须为 0 到 100 之间的有限数值。", true);
+                        failurePercent->setFocus();
+                        return {};
+                    }
+                    if (!e.checkNecks && !e.checkSpikes) {
+                        focusScope(r, i);
+                        message("最小铜宽至少选择颈缩或尖刺中的一种。", true);
+                        checkNecks->setFocus();
+                        return {};
+                    }
+                }
                 if (r.definition->source != Role::None && !d.allCopper && d.layers.empty()) {
                     if (!e.enabled)
                         continue;
@@ -823,7 +903,7 @@ class RuleManager final : public QDialog {
                     if (r.scopes[i].keys.values().contains(diag.entry))
                         focusScope(r, i);
             message(diag.code == "conflict"
-                        ? qs(diag.step + " / " + diag.layer + " 铜间距配置冲突，请取消重复选层或统一参数")
+                        ? qs(diag.step + " / " + diag.layer + " 同层规则配置冲突，请取消重复选层或统一参数")
                         : qs(diag.message),
                     true);
             return;

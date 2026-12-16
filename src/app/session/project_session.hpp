@@ -12,6 +12,7 @@
 
 #include "db/document.hpp"
 #include "dfm/controller.hpp"
+#include "display_unit.hpp"
 #include "layer_list_model.hpp"
 #include "project_tree_model.hpp"
 
@@ -45,7 +46,6 @@ class ProjectSession : public QObject {
     Q_PROPERTY(int missingObjectCount READ missingObjectCount NOTIFY statusChanged)
     Q_PROPERTY(QString statusSummary READ statusSummary NOTIFY statusChanged)
     Q_PROPERTY(QString unit READ unit WRITE setUnit NOTIFY unitChanged)
-    Q_PROPERTY(double unitsPerMm READ unitsPerMm NOTIFY unitChanged)
     Q_PROPERTY(bool linked READ linked WRITE setLinked NOTIFY linkedChanged)
     Q_PROPERTY(QVariantList selectionPoints READ selectionPoints NOTIFY selectionChanged)
     Q_PROPERTY(QVariantMap marker READ marker NOTIFY markerChanged)
@@ -78,7 +78,7 @@ public:
 
     QString unit() const { return unit_; }
     void setUnit(const QString& unit);
-    double unitsPerMm() const;
+    DisplayUnit displayUnit() const;
     double viewZoom() const;
     bool linked() const { return linked_; }
     void setLinked(bool linked);
@@ -89,7 +89,8 @@ public:
     QVariantMap marker() const { return marker_; }
     bool hasMarker() const { return !marker_.isEmpty() || !temporaryLayers_.isEmpty(); }
     Q_INVOKABLE void clearMarker();
-    void locate(const dfm::Record &, const dfm::LayerResult &, const dfm::Finding *, double);
+    void locate(const dfm::Record &, const dfm::LayerResult &, const dfm::Finding *, double limitDbu,
+                const QString &kind = {});
     void closeDocument();
     QString ruleButtonText() const;
 
@@ -105,6 +106,7 @@ public:
     Q_INVOKABLE void showAllLayers();
     Q_INVOKABLE void hideAllLayers();
     Q_INVOKABLE void invertLayers();
+    Q_INVOKABLE double canvasLengthToDisplay(double value) const;
     Q_INVOKABLE void toggleTreeNode(int row);
     Q_INVOKABLE void activateStep(const QString& name);
     Q_INVOKABLE void selectTreeObject(const QString& key);
@@ -133,6 +135,7 @@ Q_SIGNALS:
     void computeBounds();
     void setStep(db::EntityId step);
     void focusSelection();
+    void refreshMarkerDisplay();
     db::ReadView view() const;
 
     std::shared_ptr<db::PcbDocument> document_;

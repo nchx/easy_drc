@@ -36,11 +36,8 @@ easydrc_deploy_qt(easy_drc "${CMAKE_CURRENT_SOURCE_DIR}/qml")
 set(_app_qml
         qml/Main.qml
         qml/Theme.qml
-        qml/components/LogoMark.qml
         qml/components/AppCheckBox.qml
         qml/components/TextButton.qml
-        qml/components/AppMenuItem.qml
-        qml/components/AppMenuButton.qml
         qml/components/ToolbarButton.qml
         qml/components/TreeRow.qml
         qml/components/LayerRow.qml

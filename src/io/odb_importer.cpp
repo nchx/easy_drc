@@ -477,26 +477,12 @@ db::SymbolDefinition decode_symbol(const std::string& name, double unit,
     return def;
 }
 
-struct ImportedFeature {
-    db::EntityRef ref;
-};
-
 struct ImportedPin {
     db::EntityId pin_id;
-    db::EntityId component_id;
     unsigned int net_number = 0;
-    unsigned int subnet_number = 0;
-    std::string name;
-};
-
-struct ImportedComponent {
-    db::EntityId id;
-    bool bottom = false;
-    unsigned int index = 0;
 };
 
 struct StepBuild {
-    db::EntityId step_id;
     std::string name;
     std::vector<std::pair<db::EntityId, std::shared_ptr<odb::StepHdrFile::StepRepeatRecord>>> repeats;
 };
@@ -622,7 +608,6 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
         }
         step_ids.emplace(step_key, step_id);
         StepBuild build;
-        build.step_id = step_id;
         build.name = step_name;
 
         // 板框
@@ -754,7 +739,6 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
 
         // 层 + 特征 + 器件
         std::unordered_map<std::string, std::vector<db::EntityRef>> features_by_layer;
-        std::vector<ImportedComponent> components;
         bool machining_complete = true;
         std::set<std::string> incomplete_layers;
         std::map<std::tuple<bool, unsigned int, unsigned int>, db::EntityId> toeprint_pins; // bottom, comp, toe
@@ -1030,7 +1014,6 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                 const auto component_id = builder.add(db::EntityPayload{std::move(component)});
                 if (!component_id.valid())
                     continue;
-                components.push_back({component_id, bottom, static_cast<unsigned int>(component_index)});
                 ++res.components;
 
                 for (const auto& toeprint : record->m_toeprintRecords) {
@@ -1051,8 +1034,7 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                     toeprint_pins.emplace(std::make_tuple(bottom, static_cast<unsigned int>(component_index),
                                                            static_cast<unsigned int>(toeprint->pinNumber)),
                                           pin_id);
-                    pins_by_step[step_key].push_back({pin_id, component_id, toeprint->netNumber,
-                                                      toeprint->subnetNumber, toeprint->name});
+                    pins_by_step[step_key].push_back({pin_id, toeprint->netNumber});
                 }
             }
         }
@@ -1137,7 +1119,6 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
         // EDA networks
         const auto& eda = step_ptr->GetEdaDataFile();
         const auto eda_layers = eda.GetLayerNames();
-        std::vector<db::EntityId> eda_net_ids;
         for (const auto& record : eda.GetNetRecords()) {
             if (!record)
                 continue;
@@ -1183,9 +1164,7 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                                            net.header.source, false});
                 }
             }
-            const auto id = add_net(std::move(net));
-            if (id.valid())
-                eda_net_ids.push_back(id);
+            add_net(std::move(net));
         }
         res.nets += net_ids.size();
 
@@ -1214,7 +1193,6 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
             builder.store().replace(step_id, db::EntityPayload{std::move(updated)});
         }
         step_builds.push_back(std::move(build));
-        (void)components;
     }
 
     // ── STEP-REPEAT 实例 ─────────────────────────────────────────────────

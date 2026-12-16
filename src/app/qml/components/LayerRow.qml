@@ -6,7 +6,6 @@ import EasyDRC 1.0
 Item {
     id: root
     property string layerName
-    property string layerType
     property bool layerVisible: true
     property bool active: false
     property color chipColor: "#7a8ee0"

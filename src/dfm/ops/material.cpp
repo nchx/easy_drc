@@ -16,14 +16,14 @@ Point point(double x, double y) {
 Region polygon(std::vector<Point> p) {
     Polygon poly;
     poly.assign_hull(p.begin(), p.end());
-    require(poly.area() > 0);
+    require(poly.area2() > 0);
     return Region(poly);
 }
-Region capsule(Point a, Point b, double width, double tol = chord) {
-    double r = width * kUnitsPerMm / 2;
+Region capsule(Point a, Point b, double width) {
+    double r = width / 2;
     require(r >= .5 && r < kCoordMax / 2);
     double angle = std::atan2(double(b.y()) - a.y(), double(b.x()) - a.x());
-    double count = std::ceil(kPi / (4 * std::asin(std::sqrt(std::min(.5, tol * kUnitsPerMm / (2 * r))))));
+    double count = std::ceil(kPi / (4 * std::asin(std::sqrt(std::min(.5, chordDbu / (2 * r))))));
     require(count <= kMaxSegments / 2);
     int n = std::max(12, int(count));
     n += n % 2;
@@ -37,11 +37,51 @@ Region capsule(Point a, Point b, double width, double tol = chord) {
     }
     return polygon(std::move(p));
 }
+// OutlineBlock::polygons and tessellate_arc take mm tolerances. Sample the
+// model's DBU contours directly, preserving endpoints and the DB segment cap.
+std::vector<Point> sampleArc(const Arc &arc, double tol) {
+    auto [start, sweep] = arc.angles();
+    double r = arc.radius();
+    require(r > 0 && tol > 0 && std::isfinite(tol));
+    double step = std::min(kMaxArcAngle * kPi / 180, 4 * std::asin(std::sqrt(std::min(1., tol / (2 * r)))));
+    double count = std::ceil(std::abs(sweep) / step);
+    require(count <= kMaxSegments);
+    int n = std::max(2, int(count));
+    std::vector<Point> points{arc.start};
+    for (int i = 1; i < n; ++i) {
+        double t = start + sweep * i / n;
+        points.push_back(point(arc.center.x() + r * cos(t), arc.center.y() + r * sin(t)));
+    }
+    points.push_back(arc.end);
+    return points;
+}
 Region outline(const Outline &o, double tol) {
     require(o != nullptr);
+    auto ring = [tol](const Contour &contour) {
+        std::vector<Point> points;
+        for (const auto &part : contour) {
+            if (auto line = std::get_if<Edge>(&part))
+                points.push_back(line->p1());
+            else {
+                auto arc = sampleArc(std::get<Arc>(part), tol);
+                points.insert(points.end(), arc.begin(), arc.end() - 1);
+            }
+        }
+        points.erase(std::unique(points.begin(), points.end()), points.end());
+        if (points.size() > 1 && points.front() == points.back())
+            points.pop_back();
+        return points;
+    };
     Region r;
-    for (auto &p : o->polygons(tol)) {
-        require(p.area() > 0);
+    for (const auto &island : o->islands()) {
+        Polygon p;
+        auto hull = ring(island.outer);
+        p.assign_hull(hull.begin(), hull.end());
+        for (const auto &inner : island.holes) {
+            auto hole = ring(inner);
+            p.insert_hole(hole.begin(), hole.end());
+        }
+        require(p.area2() > 0);
         r.insert(p);
     }
     require(!r.empty());
@@ -52,16 +92,16 @@ Region brush(const Symbol &s, double scale, const Job &job) {
     if (s.zero_aperture())
         return {};
     if (s.shape == Symbol::Shape::Circle)
-        return capsule({}, {}, s.width_mm * scale);
+        return capsule({}, {}, s.width_mm * kUnitsPerMm * scale);
     if (s.shape == Symbol::Shape::Rectangle) {
-        auto c = point(s.width_mm * scale * 5000, s.height_mm * scale * 5000);
+        auto c = point(s.width_mm * kUnitsPerMm * scale / 2, s.height_mm * kUnitsPerMm * scale / 2);
         require(c.x() > 0 && c.y() > 0);
         return Region(Box(-c.x(), -c.y(), c.x(), c.y()));
     }
     Region r;
     for (auto &e : s.exposures) {
         check(job);
-        auto part = outline(e.outline, chord / scale);
+        auto part = outline(e.outline, chordDbu / scale);
         if (e.polarity == Polarity::Negative)
             r -= part;
         else
@@ -74,13 +114,13 @@ Region brush(const Symbol &s, double scale, const Job &job) {
 // Sample both offset arcs directly. A chain of buffered chords introduces
 // artificial notches along the concave side of a circular trace.
 Region roundArc(const Arc &arc, double width) {
-    double r = arc.radius(), h = width * kUnitsPerMm / 2;
+    double r = arc.radius(), h = width / 2;
     require(h >= .5 && r + h < kCoordMax / 2);
     auto [start, sweep] = arc.angles();
     double end = start + sweep;
     const double turn = std::copysign(kPi, sweep);
     if (arc.start == arc.end) {
-        auto disk = capsule(arc.center, arc.center, 2 * (r + h) * kQ_MM);
+        auto disk = capsule(arc.center, arc.center, 2 * (r + h));
         if (r > h) {
             // For an inner radius below one DBU, quantizing absolute
             // coordinates can collapse every vertex onto the centre.
@@ -90,14 +130,14 @@ Region roundArc(const Arc &arc, double width) {
                 auto c = arc.center;
                 disk -= polygon({c + Vector(1, 0), c + Vector(0, 1), c - Vector(1, 0), c - Vector(0, 1)});
             } else {
-                disk -= capsule(arc.center, arc.center, 2 * (r - h) * kQ_MM);
+                disk -= capsule(arc.center, arc.center, 2 * (r - h));
             }
         }
         return disk;
     }
     std::vector<Point> points;
     auto append = [&](Point center, double radius, double angle, double delta) {
-        double step = std::min(kPi / 12, 4 * std::asin(std::sqrt(std::min(.5, chord * kUnitsPerMm / (2 * radius)))));
+        double step = std::min(kPi / 12, 4 * std::asin(std::sqrt(std::min(.5, chordDbu / (2 * radius)))));
         auto count = std::ceil(std::abs(delta) / step);
         require(count > 0 && count <= kMaxSegments);
         for (int i = 0; i <= int(count); ++i) {
@@ -133,11 +173,11 @@ Region stroke(const std::vector<Point> &path, double width, const Symbol *s, con
         check(job);
         Point a = path[i - 1], b = path[i];
         if (circular) {
-            double w = circular_width(width, s);
+            double w = width;
             if (a == b)
                 return capsule(a, a, w);
             auto delta = b - a;
-            double h = w * kUnitsPerMm / (2 * delta.double_length());
+            double h = w / (2 * delta.double_length());
             double x = -delta.y() * h, y = delta.x() * h;
             auto body = polygon({point(a.x() + x, a.y() + y), point(b.x() + x, b.y() + y), point(b.x() - x, b.y() - y),
                                  point(a.x() - x, a.y() - y)});
@@ -187,7 +227,7 @@ Region shape(const ReadView &v, EntityRef r, const Job &job) {
         auto s = symbol(f.symbol_id);
         require(s && std::isfinite(f.rotation_deg));
         if (s->shape == Symbol::Shape::Circle && s->decode_ok && s->width_mm > 0)
-            return capsule(f.location, f.location, s->width_mm * f.scale);
+            return capsule(f.location, f.location, s->width_mm * kUnitsPerMm * f.scale);
         auto b = flash_bounds(f, s);
         point(b.left(), b.bottom());
         point(b.right(), b.top());
@@ -198,7 +238,8 @@ Region shape(const ReadView &v, EntityRef r, const Job &job) {
     }
     case EntityType::LineStroke: {
         auto &l = *v.find<LineStroke>(r.id);
-        return stroke({l.seg.p1(), l.seg.p2()}, l.width_mm, symbol(l.symbol_id), job);
+        auto s = symbol(l.symbol_id);
+        return stroke({l.seg.p1(), l.seg.p2()}, circular_width(l.width_mm, s) * kUnitsPerMm, s, job);
     }
     case EntityType::ArcStroke: {
         auto &a = *v.find<ArcStroke>(r.id);
@@ -209,11 +250,11 @@ Region shape(const ReadView &v, EntityRef r, const Job &job) {
         if (s && s->zero_aperture())
             return {};
         if (!s || (s->decode_ok && s->shape == Symbol::Shape::Circle))
-            return roundArc(a.arc, circular_width(a.width_mm, s));
-        return stroke(tessellate_arc(a.arc, chord / 2), a.width_mm, s, job);
+            return roundArc(a.arc, circular_width(a.width_mm, s) * kUnitsPerMm);
+        return stroke(sampleArc(a.arc, chordDbu / 2), 0, s, job);
     }
     case EntityType::Surface:
-        return outline(v.find<Surface>(r.id)->outline, chord);
+        return outline(v.find<Surface>(r.id)->outline, chordDbu);
     default:
         throw std::runtime_error("文字或图元无法还原");
     }
@@ -308,7 +349,7 @@ kl::Region profile(const ReadView &v, EntityId step, const Job &job) {
     for (auto id : sorted) {
         check(job);
         auto s = get(id);
-        auto part = outline(s->outline, chord);
+        auto part = outline(s->outline, chordDbu);
         if (s->header.polarity == Polarity::Negative)
             r -= part;
         else
@@ -318,13 +359,19 @@ kl::Region profile(const ReadView &v, EntityId step, const Job &job) {
     require(!r.empty());
     return r;
 }
+double finishedDiameter(const Drill &d) {
+    double diameter = d.diameter_mm * kUnitsPerMm;
+    if (d.kind == DrillKind::Unknown || d.kind == DrillKind::Slot || !(diameter > 0 && diameter <= kCoordMax))
+        throw std::runtime_error("未确认成品孔径或类型，或孔径超限");
+    return diameter;
+}
 kl::Region hole(const Drill &d) {
-    require(d.kind != DrillKind::Unknown);
     if (d.kind != DrillKind::Slot)
-        return capsule(d.location, d.location, d.diameter_mm);
-    double length = (d.slot_height_mm - d.slot_width_mm) * 5000, angle = d.rotation_deg * kPi / 180;
-    require(length >= 0);
+        return capsule(d.location, d.location, finishedDiameter(d));
+    double width = d.slot_width_mm * kUnitsPerMm;
+    double length = (d.slot_height_mm * kUnitsPerMm - width) / 2, angle = d.rotation_deg * kPi / 180;
+    require(length >= 0 && std::isfinite(angle));
     auto end = [&](double t) { return point(d.location.x() - t * sin(angle), d.location.y() + t * cos(angle)); };
-    return capsule(end(-length), end(length), d.slot_width_mm);
+    return capsule(end(-length), end(length), width);
 }
 } // namespace easydrc::dfm

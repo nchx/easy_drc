@@ -84,7 +84,7 @@ struct Nearest {
         x.b.point = b;
         x.a.edge = first;
         x.b.edge = second;
-        x.value = d * kQ_MM;
+        x.value = d;
         return x;
     }
 };
@@ -278,7 +278,9 @@ std::vector<size_t> selectGaps(const kl::Region &copper, const std::vector<Polyg
 void gaps(const kl::Region &copper, const Material &material, double radius, const Job &job, Stat &stat,
           const Emit &emitFinding) {
     auto b = copper.bbox();
-    auto limit = std::ceil(radius / kQ_MM) + 1;
+    if (!std::isfinite(radius) || radius <= 0)
+        throw std::range_error("间距搜索半径无效");
+    auto limit = std::ceil(radius) + 1;
     if (limit + std::max({std::abs(double(b.left())), std::abs(double(b.bottom())), std::abs(double(b.right())),
                           std::abs(double(b.top()))}) >=
         kCoordMax)
@@ -351,9 +353,8 @@ void gaps(const kl::Region &copper, const Material &material, double radius, con
                 if (i == end)
                     return std::string("end");
                 auto &n = candidates[*i];
-                return std::to_string(*i) + " A(mm)=(" + std::to_string(n.a.x() * kQ_MM) + "," +
-                       std::to_string(n.a.y() * kQ_MM) + ") B(mm)=(" + std::to_string(n.b.x() * kQ_MM) + "," +
-                       std::to_string(n.b.y() * kQ_MM) + ")";
+                return std::to_string(*i) + " A(DBU)=(" + std::to_string(n.a.x()) + "," + std::to_string(n.a.y()) +
+                       ") B(DBU)=(" + std::to_string(n.b.x()) + "," + std::to_string(n.b.y()) + ")";
             };
             throw std::runtime_error("gap replay mismatch at " + std::to_string(diff.first - expected.begin()) +
                                      ": expected " + describe(diff.first, expected.end()) +

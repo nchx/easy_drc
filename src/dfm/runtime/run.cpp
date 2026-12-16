@@ -20,6 +20,15 @@ Grade classify(double value, Bands b) {
         return Grade::Green;
     return Grade::Clear;
 }
+double assignedLimit(double value, Bands b) {
+    if (value < b.red)
+        return b.red;
+    if (value < b.yellow)
+        return b.yellow;
+    if (value < b.green)
+        return b.green;
+    return 0;
+}
 uint64_t Counts::done() const {
     return std::accumulate(count.begin(), count.end(), uint64_t{});
 }
@@ -32,6 +41,9 @@ struct Missing {
 struct Cache {
     Material material;
     size_t stat = 0;
+    kl::Region copper;
+    size_t mergeStat = 0;
+    bool merged = false;
 };
 using Key = std::pair<EntityId, EntityId>;
 struct Runner {
@@ -86,6 +98,34 @@ struct Runner {
             throw Missing{layer.name + " " + c.material.issue, c.material.source};
         return c.material;
     }
+    const kl::Region &merged(const Entry &e, const LayerResult &l, const Material &material) {
+        Key key{l.stepId, l.layerId};
+        auto &c = cache.at(key);
+        if (!c.merged) {
+            auto &merge = start(e, l, "merge@1", material.objects.size());
+            auto begin = Clock::now();
+            kl::Region copper;
+            for (auto &o : material.objects) {
+                check(job);
+                for (auto it = o.shape.begin(); !it.at_end(); ++it)
+                    copper.insert(*it);
+            }
+            check(job);
+            // Joined-at-a-corner copper is one region. Both minimum-gap and
+            // minimum-width consume this same maximum-coherence extraction.
+            copper.merge(false);
+            check(job);
+            for (auto it = copper.begin(); !it.at_end(); ++it)
+                ++merge.output;
+            merge.ms = elapsed(begin);
+            c.copper = std::move(copper);
+            c.mergeStat = out.stats.size() - 1;
+            c.merged = true;
+        } else {
+            out.stats[c.mergeStat].consumers.push_back(e.key);
+        }
+        return c.copper;
+    }
     void run(const Task &t) {
         auto &r = out.rules[t.rule];
         auto &l = r.layers[t.scope];
@@ -102,11 +142,13 @@ struct Runner {
             ++consumed[t.rule];
         };
         auto submit = [&](Finding f) {
+            f.limitDbu = assignedLimit(f.value, e.bands);
             f.grade = classify(f.value, e.bands);
             f.number = ++sequence;
             std::ostringstream key;
             key.precision(17);
-            key << l.step << '/' << l.layer << '/' << l.target;
+            key << l.step << '/' << l.layer << '/' << l.target << '/' << int(f.widthKind) << '/' << f.areaDbu2 << '/'
+                << f.limitDbu;
             for (auto side : {&f.a, &f.b})
                 key << '/' << int(side->ref.type) << '.' << side->ref.id.to_string() << '/' << side->point.x() << ','
                     << side->point.y();
@@ -170,12 +212,9 @@ struct Runner {
                         spend();
                         Evidence src{{EntityType::Drill, id}, d.header.source, {}, kl::DPoint(d.location)};
                         try {
-                            if (d.kind == DrillKind::Unknown ||
-                                (d.kind != DrillKind::Slot && (!(d.diameter_mm > 0) || !std::isfinite(d.diameter_mm))))
-                                throw std::runtime_error("未确认成品孔径或类型");
                             Finding f;
                             if (round) {
-                                f.value = d.diameter_mm;
+                                f.value = finishedDiameter(d);
                                 f.a = src;
                                 f.line = false;
                                 ++out.stats[out.stats.size() - 2].output;
@@ -199,33 +238,36 @@ struct Runner {
                         finish(Status::Empty);
                         return;
                     }
-                    auto &merge = start(e, l, program[2], m.objects.size());
-                    begin = Clock::now();
-                    kl::Region copper;
-                    for (auto &o : m.objects) {
-                        check(job);
-                        for (auto it = o.shape.begin(); !it.at_end(); ++it)
-                            copper.insert(*it);
-                    }
-                    check(job);
-                    // min_coherence=false (maximum coherence): polygons that
-                    // touch at a corner are joined into one copper region
-                    // before spacing, matching CAM pour extraction.
-                    copper.merge(false);
-                    check(job);
-                    for (auto it = copper.begin(); !it.at_end(); ++it)
-                        ++merge.output;
-                    merge.ms = elapsed(begin);
+                    auto &copper = merged(e, l, m);
                     auto &stat = start(e, l, program.back(), 0);
                     begin = Clock::now();
-                    double margin = error + 2 * kQ_MM;
-                    l.search = (std::ceil((e.bands.green + margin) / kQ_MM) + 1) * kQ_MM;
+                    double margin = errorDbu + 2;
+                    l.search = std::ceil(e.bands.green + margin) + 1;
                     gaps(copper, m, e.bands.green + margin, job, stat, [&](Finding x) {
                         spend();
                         submit(std::move(x));
                     });
                     stat.ms = elapsed(begin);
                     if (!l.minimum)
+                        l.lower = e.bands.green;
+                    finish(l.grades[0] ? Status::Fail : Status::Pass);
+                    return;
+                }
+                if (program.back() == "minimum_width@1") {
+                    if (m.objects.empty()) {
+                        finish(Status::Empty);
+                        return;
+                    }
+                    auto &copper = merged(e, l, m);
+                    auto &stat = start(e, l, program.back(), 0);
+                    begin = Clock::now();
+                    l.search = std::ceil(e.bands.green);
+                    widths(copper, m, e, job, stat, [&](Finding x) {
+                        spend();
+                        submit(std::move(x));
+                    });
+                    stat.ms = elapsed(begin);
+                    if (!l.minimum && e.failurePercent == 0 && e.checkNecks)
                         l.lower = e.bands.green;
                     finish(l.grades[0] ? Status::Fail : Status::Pass);
                     return;
@@ -258,7 +300,8 @@ struct Runner {
                 pairs.ms = elapsed(begin);
                 auto &stat = start(e, l, program.back(), u.planned);
                 begin = Clock::now();
-                Coord margin = Coord(std::ceil((e.bands.green + error) / kQ_MM)) + 1;
+                Coord margin = Coord(std::ceil(e.bands.green + errorDbu)) + 1;
+                l.search = margin;
                 for (size_t i = 0; i < a.size(); ++i) {
                     check(job);
                     auto &x = *a[i];
@@ -344,6 +387,8 @@ void summarize(Record &out) {
         key.precision(17);
         key << e.fingerprint << '/' << e.step << '/' << e.layer << '/' << e.target << '/' << e.mask << '/'
             << e.bands.red << '/' << e.bands.yellow << '/' << e.bands.green;
+        if (e.id == "R2D-001")
+            key << '/' << e.checkNecks << '/' << e.checkSpikes << '/' << e.failurePercent;
         r.parameterKey = key.str();
         r.complete = r.units.known;
         bool empty = r.layers.empty();

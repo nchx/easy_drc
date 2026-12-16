@@ -48,3 +48,27 @@ endif()
 target_sources(db_tests PRIVATE test_dfm.cpp)
 target_link_libraries(db_tests PRIVATE easydrc_dfm)
 easydrc_deploy_runtime(db_tests)
+
+find_package(Qt6 6.9 QUIET COMPONENTS Core)
+if(TARGET Qt6::Core)
+    add_executable(app_unit_tests
+        test_app_units.cpp
+        "${CMAKE_SOURCE_DIR}/src/app/dfm/files.cpp"
+    )
+    target_include_directories(app_unit_tests PRIVATE
+        "${CMAKE_SOURCE_DIR}/src"
+        "${CMAKE_SOURCE_DIR}/src/app"
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+    target_link_libraries(app_unit_tests PRIVATE
+        easydrc_dfm
+        Qt6::Core
+        GTest::gtest
+        GTest::gtest_main
+    )
+    add_test(NAME app_unit_tests COMMAND app_unit_tests)
+    set_tests_properties(app_unit_tests PROPERTIES
+        ENVIRONMENT "TEMP=${_easydrc_test_temp};TMP=${_easydrc_test_temp};TMPDIR=${_easydrc_test_temp}")
+    easydrc_deploy_runtime(app_unit_tests)
+    easydrc_deploy_qt(app_unit_tests "${CMAKE_SOURCE_DIR}/src/app/qml")
+endif()

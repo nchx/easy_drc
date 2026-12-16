@@ -1,7 +1,6 @@
 import QtQuick
 import QtQuick.Controls
 import EasyDRC 1.0
-import "../components"
 
 Rectangle {
     id: root

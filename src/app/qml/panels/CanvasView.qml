@@ -11,7 +11,6 @@ Item {
     clip: true
 
     readonly property alias board: boardItem
-    readonly property real zoom: boardItem.zoom
     property bool showBoardFrame: false
     property bool measureMode: false
     property ProjectSession attachedSession: null
@@ -210,10 +209,10 @@ Item {
                 objectName: "measurementDistance"
                 anchors.centerIn: parent
                 text: {
-                    const lengthMm = Math.hypot(view.measureEnd.x - view.measureStart.x,
-                                                view.measureEnd.y - view.measureStart.y);
+                    const canvasLength = Math.hypot(view.measureEnd.x - view.measureStart.x,
+                                                    view.measureEnd.y - view.measureStart.y);
                     const unit = view.session.unit;
-                    return (lengthMm * view.session.unitsPerMm).toFixed(unit === "inch" ? 4 : 3) + " " + unit;
+                    return view.session.canvasLengthToDisplay(canvasLength).toFixed(unit === "inch" ? 4 : 3) + " " + unit;
                 }
                 color: Theme.textPrimary
                 font.pixelSize: Theme.fontBody
@@ -311,9 +310,11 @@ Item {
                 id: caption
                 anchors.centerIn: parent
                 color: "#ffdf70"
-                text: issue.visible ? (issue.dataPoint.value * view.session.unitsPerMm).toFixed(4)
+                text: issue.visible ? (issue.dataPoint.kind !== undefined
+                    ? issue.dataPoint.kind + " · " : "")
+                    + issue.dataPoint.value.toFixed(4)
                     + " " + view.session.unit + "  Δ "
-                    + ((issue.dataPoint.value-issue.dataPoint.limit)*view.session.unitsPerMm).toFixed(4) : ""
+                    + (issue.dataPoint.value-issue.dataPoint.limit).toFixed(4) : ""
             }
         }
     }

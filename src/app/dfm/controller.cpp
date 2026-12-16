@@ -2,12 +2,35 @@
 #include <QThreadPool>
 #include <QElapsedTimer>
 #include <QUuid>
+#include <algorithm>
 namespace easydrc::app {
 using namespace dfm;
+namespace {
+Group defaultGroup(const ReadView &view, bool hasDocument) {
+    Group group = hasDocument ? defaults(view) : Group{"default", "默认铜间距"};
+    if (std::any_of(group.entries.begin(), group.entries.end(), [](const Entry &entry) {
+            return entry.id == "R2D-001";
+        }))
+        return group;
+    auto definition = lookup("R2D-001");
+    if (!definition)
+        return group;
+    auto entry = makeEntry(*definition, "width-default");
+    if (!group.entries.empty()) {
+        entry.step = group.entries.front().step;
+        entry.layer = group.entries.front().layer;
+        entry.enabled = !entry.layer.empty();
+    } else {
+        entry.enabled = false;
+    }
+    group.entries.push_back(std::move(entry));
+    return group;
+}
+} // namespace
 DfmController::DfmController(std::shared_ptr<db::PcbDocument> doc) : doc_(std::move(doc)) {
     static std::atomic_uint64_t next{0};
     session_ = ++next;
-    groups_.push_back(std::make_shared<Group>(doc_ ? defaults(doc_->read()) : Group{"default", "默认铜间距"}));
+    groups_.push_back(std::make_shared<Group>(defaultGroup(doc_ ? doc_->read() : ReadView{}, doc_ != nullptr)));
 }
 DfmController::~DfmController() {
     cancel();

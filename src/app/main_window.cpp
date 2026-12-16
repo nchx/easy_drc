@@ -6,7 +6,6 @@
 
 #include <QAction>
 #include <QComboBox>
-#include <QDebug>
 #include <QDockWidget>
 #include <QFileDialog>
 #include <QHBoxLayout>
@@ -360,7 +359,7 @@ void MainWindow::updateStatus() {
         status += QStringLiteral("  ·  %1 个显示缺失").arg(session->missingObjectCount());
     statusText_->setText(controller.busy() ? controller.progress() : status);
     zoomText_->setText(QStringLiteral("%1 px/%2")
-        .arg(session->viewZoom() / session->unitsPerMm(), 0, 'f', 2).arg(session->unit()));
+        .arg(session->displayUnit().scaleFromMillimeters(session->viewZoom()), 0, 'f', 2).arg(session->unit()));
 }
 
 bool MainWindow::ready() const {

@@ -8,8 +8,11 @@ enum class Grade { Red, Yellow, Green, Clear };
 enum class Status { Pass, Fail, Unknown, Empty, Error, Cancelled, Skipped };
 enum class Coverage { Layer, Pair, Hole };
 enum class Role { None, Copper, Silk, Mask };
+enum class WidthKind { None, Neck, Spike };
+// DFM uses DBU throughout, including evidence, search radii and lower bounds.
+// Distances/projections can be fractional. Polygon areas are in DBU².
 struct Bands {
-    double red = .15, yellow = .20, green = .25;
+    double red = 1500, yellow = 2000, green = 2500;
 };
 struct Definition {
     std::string id, version, name;
@@ -25,6 +28,8 @@ struct Entry {
     std::string key, id, version, fingerprint, step = "*", layer, target;
     Bands bands;
     bool enabled = true, required = true, allowEmpty = false, redOnly = false, mask = false, redYellow = false;
+    bool checkNecks = true, checkSpikes = true;
+    double failurePercent = 50;
     uint64_t budget = 1000000;
 };
 Entry makeEntry(const Definition &, std::string key);
@@ -45,10 +50,14 @@ struct Finding {
     std::string key;
     double value = 0;
     Grade grade = Grade::Clear;
+    WidthKind widthKind = WidthKind::None;
+    double areaDbu2 = 0, limitDbu = 0;
+    std::vector<Polygon> region;
     Evidence a, b;
     bool line = true;
 };
 Grade classify(double value, Bands);
+double assignedLimit(double value, Bands);
 struct Counts {
     uint64_t planned = 0;
     std::array<uint64_t, 7> count{};

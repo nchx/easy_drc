@@ -62,11 +62,9 @@ private:
         int depth = 0;
     };
     Node* find(QVector<Node>& nodes, const QString& key);
-    const Node* find(const QVector<Node>& nodes, const QString& key) const;
     static bool clearSelected(Node& node);
     static void appendVisible(Node& node, int depth, QVector<Row>& rows);
     static int visibleDescendants(const Node& node);
-    void rebuild();
 
     QVector<Node> roots_;
     QVector<Row> rows_;

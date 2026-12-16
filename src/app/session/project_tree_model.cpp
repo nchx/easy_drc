@@ -54,12 +54,6 @@ void ProjectTreeModel::setRoots(QVector<Node> roots) {
     endResetModel();
 }
 
-void ProjectTreeModel::rebuild() {
-    rows_.clear();
-    for (auto& root : roots_)
-        appendVisible(root, 0, rows_);
-}
-
 void ProjectTreeModel::appendVisible(Node& node, int depth, QVector<Row>& rows) {
     rows.push_back({&node, depth});
     if (!node.expanded)
@@ -113,17 +107,6 @@ ProjectTreeModel::Node* ProjectTreeModel::find(QVector<Node>& nodes, const QStri
         if (node.key == key)
             return &node;
         if (auto* found = find(node.children, key))
-            return found;
-    }
-    return nullptr;
-}
-
-const ProjectTreeModel::Node* ProjectTreeModel::find(const QVector<Node>& nodes,
-                                                    const QString& key) const {
-    for (const auto& node : nodes) {
-        if (node.key == key)
-            return &node;
-        if (const auto* found = find(node.children, key))
             return found;
     }
     return nullptr;

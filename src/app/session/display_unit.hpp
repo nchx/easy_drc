@@ -1,0 +1,74 @@
+#pragma once
+
+#include "db/units.hpp"
+
+#include <QLocale>
+#include <QString>
+
+#include <cmath>
+#include <optional>
+
+namespace easydrc::app {
+static_assert(db::kUnitsPerMm == 10000.0);
+
+struct DisplayUnit {
+    static constexpr double dbuPerMillimeter = db::kUnitsPerMm;
+    static constexpr double dbuPerMil = 254.0;
+    static constexpr double dbuPerInch = 254000.0;
+
+    QString name = QStringLiteral("mm");
+    double dbuPerUnit = dbuPerMillimeter;
+
+    static std::optional<DisplayUnit> tryFromName(const QString &value) {
+        const auto normalized = value.trimmed().toLower();
+        if (normalized == QStringLiteral("mil"))
+            return DisplayUnit{QStringLiteral("mil"), dbuPerMil};
+        if (normalized == QStringLiteral("inch"))
+            return DisplayUnit{QStringLiteral("inch"), dbuPerInch};
+        if (normalized == QStringLiteral("mm"))
+            return DisplayUnit{QStringLiteral("mm"), dbuPerMillimeter};
+        if (normalized == QStringLiteral("dbu"))
+            return DisplayUnit{QStringLiteral("dbu"), 1.0};
+        return {};
+    }
+
+    static DisplayUnit fromName(const QString &value) {
+        return tryFromName(value).value_or(DisplayUnit{});
+    }
+
+    double length(double dbu) const { return dbu / dbuPerUnit; }
+    double area(double dbu2) const { return dbu2 / (dbuPerUnit * dbuPerUnit); }
+    double toDbu(double value) const { return value * dbuPerUnit; }
+    double fromMillimeters(double value) const { return length(value * dbuPerMillimeter); }
+    double scaleFromMillimeters(double value) const { return value * dbuPerUnit / dbuPerMillimeter; }
+
+    std::optional<double> numericToDbu(double value) const {
+        if (!std::isfinite(value))
+            return {};
+        const double dbu = std::round(toDbu(value));
+        return std::isfinite(dbu) ? std::optional<double>(dbu) : std::nullopt;
+    }
+
+    std::optional<double> inputToDbu(const QString &text) const {
+        bool ok = false;
+        const double value = QLocale::c().toDouble(text.trimmed(), &ok);
+        if (!ok)
+            return {};
+        return numericToDbu(value);
+    }
+
+    QString lengthText(double dbu) const {
+        return std::isfinite(dbu) && dbu > 0
+                   ? QString::number(length(dbu), 'g', QLocale::FloatingPointShortest)
+                   : QString();
+    }
+
+    std::optional<double> editedDbu(const QString &text, const QString &displayedText, double originalDbu) const {
+        if (text == displayedText)
+            return originalDbu;
+        return inputToDbu(text);
+    }
+
+    QString areaName() const { return name + QStringLiteral("²"); }
+};
+} // namespace easydrc::app

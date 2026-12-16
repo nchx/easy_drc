@@ -1,5 +1,7 @@
 #include "plan.hpp"
+#include <cmath>
 #include <set>
+#include <tuple>
 namespace easydrc::dfm {
 const std::vector<Definition> &library() {
     static const std::vector<Definition> defs = {
@@ -10,12 +12,19 @@ const std::vector<Definition> &library() {
          Coverage::Layer,
          {},
          {"features@1", "resolve_material@1", "merge@1", "minimum_gap@1"}},
+        {"R2D-001",
+         "1.0.0",
+         "最小铜宽",
+         Role::Copper,
+         Coverage::Layer,
+         {},
+         {"features@1", "resolve_material@1", "merge@1", "minimum_width@1"}},
         {"R2D-011",
          "1.0.0",
          "SMD 间距",
          Role::Copper,
          Coverage::Pair,
-         {.1524, .2032, .254},
+         {1524, 2032, 2540},
          {"features@1", "resolve_material@1", "select_smd@1", "unique_pairs@1", "clearance@1"}},
         {"R2D-012",
          "1.0.0",
@@ -93,6 +102,7 @@ bool valid(const Definition &d) {
                                                                     {"resolve_material@1", {P::Features, P::Material}},
                                                                     {"merge@1", {P::Material, P::Merged}},
                                                                     {"minimum_gap@1", {P::Merged, P::LayerValue}},
+                                                                    {"minimum_width@1", {P::Merged, P::LayerValue}},
                                                                     {"cross_pairs@1", {P::Material, P::Pairs}},
                                                                     {"select_smd@1", {P::Material, P::Selected}},
                                                                     {"unique_pairs@1", {P::Selected, P::Pairs}},
@@ -117,7 +127,11 @@ bool same(const Entry &a, const Entry &b) {
         return std::tie(e.enabled, e.required, e.allowEmpty, e.bands.red, e.bands.yellow, e.bands.green, e.redOnly,
                         e.redYellow, e.budget);
     };
-    return fields(a) == fields(b);
+    if (fields(a) != fields(b))
+        return false;
+    return a.id != "R2D-001" ||
+           std::tie(a.checkNecks, a.checkSpikes, a.failurePercent) ==
+               std::tie(b.checkNecks, b.checkSpikes, b.failurePercent);
 }
 } // namespace
 Group defaults(const ReadView &v) {
@@ -147,9 +161,9 @@ std::vector<Task> bind(const ReadView &v, const Job &job, Record &rec) {
     auto steps = all<StepDefinition>(v, EntityType::StepDefinition);
     auto layers = all<LayerDefinition>(v, EntityType::LayerDefinition);
     std::vector<Task> tasks;
-    using Key = std::pair<EntityId, EntityId>;
-    std::map<Key, const Entry *> copper;
-    std::set<Key> conflicts;
+    using CopperKey = std::tuple<EntityId, EntityId, std::string>;
+    std::map<CopperKey, const Entry *> copper;
+    std::set<CopperKey> conflicts;
     std::set<size_t> duplicates;
     std::set<std::string> keys;
     for (auto &e : job.group->entries) {
@@ -173,9 +187,19 @@ std::vector<Task> bind(const ReadView &v, const Job &job, Record &rec) {
             continue;
         }
         auto b = e.bands;
-        if (!(b.red > 0 && b.red <= b.yellow && b.yellow <= b.green && b.green < kCoordMax * kQ_MM / 4)) {
-            reject("parameters", "要求 0 < 红 ≤ 黄 ≤ 绿，单位 mm");
+        if (!validBands(b)) {
+            reject("parameters", "要求 0 < 红 ≤ 黄 ≤ 绿，单位 DBU，且搜索范围不能超限");
             continue;
+        }
+        if (e.id == "R2D-001") {
+            if (!std::isfinite(e.failurePercent) || e.failurePercent < 0 || e.failurePercent > 100) {
+                reject("failure_percent", "过滤百分比须为 0 到 100 之间的有限数值");
+                continue;
+            }
+            if (!e.checkNecks && !e.checkSpikes) {
+                reject("width_types", "最小铜宽至少选择颈缩或尖刺中的一种");
+                continue;
+            }
         }
         auto selected = [&](auto s) { return e.step == "*" || s->name == e.step; };
         if (e.step != "*" && std::count_if(steps.begin(), steps.end(), selected) != 1) {
@@ -212,13 +236,13 @@ std::vector<Task> bind(const ReadView &v, const Job &job, Record &rec) {
                 }
                 for (auto l : sources) {
                     if (d->coverage == Coverage::Layer) {
-                        Key key{s->header.id, l->header.id};
+                        CopperKey key{s->header.id, l->header.id, d->id};
                         auto [it, inserted] = copper.emplace(key, &e);
                         if (!inserted) {
                             if (!same(*it->second, e)) {
                                 conflicts.insert(key);
                                 rec.diagnostics.push_back({e.key, "layer", "conflict",
-                                                           "铜间距配置冲突 " + it->second->key, s->name, l->name});
+                                                           "同层规则配置冲突 " + it->second->key, s->name, l->name});
                             } else {
                                 if (e.enabled)
                                     duplicates.insert(ri);
@@ -234,7 +258,8 @@ std::vector<Task> bind(const ReadView &v, const Job &job, Record &rec) {
     tasks.erase(std::remove_if(tasks.begin(), tasks.end(),
                                [&](auto &t) {
                                    bool conflict = t.definition->coverage == Coverage::Layer &&
-                                                   conflicts.count({t.step->header.id, t.source->header.id});
+                                                   conflicts.count(
+                                                       {t.step->header.id, t.source->header.id, t.definition->id});
                                    if (conflict)
                                        rec.rules[t.rule].units.known = false;
                                    return conflict;

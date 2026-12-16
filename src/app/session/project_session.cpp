@@ -219,12 +219,15 @@ void ProjectSession::setUnit(const QString& unit) {
         return;
     unit_ = normalized;
     Q_EMIT unitChanged();
+    refreshMarkerDisplay();
 }
 
-double ProjectSession::unitsPerMm() const {
-    if (unit_ == QStringLiteral("inch")) return 1.0 / 25.4;
-    if (unit_ == QStringLiteral("mil")) return 1.0 / 0.0254;
-    return 1.0;
+DisplayUnit ProjectSession::displayUnit() const {
+    return DisplayUnit::fromName(unit_);
+}
+
+double ProjectSession::canvasLengthToDisplay(double value) const {
+    return displayUnit().fromMillimeters(value);
 }
 
 double ProjectSession::viewZoom() const {
@@ -264,7 +267,7 @@ void ProjectSession::clearMarker() {
 }
 
 void ProjectSession::locate(const dfm::Record &record, const dfm::LayerResult &layer, const dfm::Finding *f,
-                            double limit) {
+                            double limitDbu, const QString &kind) {
     clearMarker();
     if (!controller_->current(record))
         return;
@@ -285,17 +288,38 @@ void ProjectSession::locate(const dfm::Record &record, const dfm::LayerResult &l
         Q_EMIT markerChanged();
         return;
     }
-    auto mm = [](auto p) { return QPointF(p.x() * db::kQ_MM, p.y() * db::kQ_MM); };
-    auto a = mm(f->a.point), b = f->line ? mm(f->b.point) : a;
+    auto canvasPoint = [](auto p) { return QPointF(p.x() * db::kQ_MM, p.y() * db::kQ_MM); };
+    auto a = canvasPoint(f->a.point), b = f->line ? canvasPoint(f->b.point) : a;
     QVariantList lines;
     if (f->line)
         for (auto side : {&f->a, &f->b})
             if (side->edge.p1() != side->edge.p2())
-                lines << QVariantMap{{"a", mm(side->edge.p1())}, {"b", mm(side->edge.p2())}};
-    marker_ = {{"a", a}, {"b", b}, {"lines", lines}, {"value", f->value}, {"limit", limit}};
+                lines << QVariantMap{{"a", canvasPoint(side->edge.p1())},
+                                     {"b", canvasPoint(side->edge.p2())}};
+    const auto unit = displayUnit();
+    marker_ = {{"a", a},          {"b", b},
+               {"lines", lines},  {"value", unit.length(f->value)},
+               {"limit", unit.length(limitDbu)},
+               {"value_dbu", f->value},
+               {"limit_dbu", limitDbu},
+               {"unit", unit.name}};
+    if (!kind.isEmpty())
+        marker_.insert(QStringLiteral("kind"), kind);
     Q_EMIT markerChanged();
+    const double canvasWidth = f->value * db::kQ_MM;
     if (canvas_)
-        canvas_->camera((a + b) / 2, std::min(canvas_->width(), canvas_->height()) / std::max(.8, 4 * f->value));
+        canvas_->camera((a + b) / 2,
+                        std::min(canvas_->width(), canvas_->height()) / std::max(.8, 4 * canvasWidth));
+}
+
+void ProjectSession::refreshMarkerDisplay() {
+    if (!marker_.contains(QStringLiteral("value_dbu")) || !marker_.contains(QStringLiteral("limit_dbu")))
+        return;
+    const auto unit = displayUnit();
+    marker_[QStringLiteral("value")] = unit.length(marker_.value(QStringLiteral("value_dbu")).toDouble());
+    marker_[QStringLiteral("limit")] = unit.length(marker_.value(QStringLiteral("limit_dbu")).toDouble());
+    marker_[QStringLiteral("unit")] = unit.name;
+    Q_EMIT markerChanged();
 }
 
 void ProjectSession::attachCanvas(QObject* canvas) {
@@ -404,7 +428,6 @@ void ProjectSession::setStep(db::EntityId step) {
     computeBounds();
     tree_.setBadge(QStringLiteral("job"), revisionLabel());
     Q_EMIT stepChanged();
-    Q_EMIT statusChanged();
     fitView();
 }
 
