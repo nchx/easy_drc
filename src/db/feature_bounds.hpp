@@ -119,6 +119,57 @@ Box entity_bounds(const T& value, const Store& store) {
         return {};
 }
 
+template <class View>
+Box board_feature_bounds(const View& snapshot, EntityId step) {
+    if (const auto profile = snapshot.profile_bounds(step); !profile.empty())
+        return profile;
+
+    Box box;
+    const auto add = [&box](const Box& candidate) {
+        if (!candidate.empty())
+            box += candidate;
+    };
+    if (const auto* refs = snapshot.by_type(EntityType::LineStroke)) {
+        for (auto id : *refs) {
+            const auto* line = snapshot.template find<LineStroke>(id);
+            if (!line || line->header.definition_id != step)
+                continue;
+            const auto* symbol =
+                snapshot.template find<SymbolDefinition>(line->symbol_id);
+            add(line_bounds(*line, symbol));
+        }
+    }
+    if (const auto* refs = snapshot.by_type(EntityType::Flash)) {
+        for (auto id : *refs) {
+            const auto* flash = snapshot.template find<Flash>(id);
+            if (!flash || flash->header.definition_id != step)
+                continue;
+            const auto* symbol =
+                snapshot.template find<SymbolDefinition>(flash->symbol_id);
+            add(flash_bounds(*flash, symbol));
+        }
+    }
+    if (const auto* refs = snapshot.by_type(EntityType::Surface)) {
+        for (auto id : *refs) {
+            const auto* surface = snapshot.template find<Surface>(id);
+            if (!surface || surface->header.definition_id != step)
+                continue;
+            add(surface->bbox());
+        }
+    }
+    if (const auto* refs = snapshot.by_type(EntityType::ArcStroke)) {
+        for (auto id : *refs) {
+            const auto* arc = snapshot.template find<ArcStroke>(id);
+            if (!arc || arc->header.definition_id != step)
+                continue;
+            const auto* symbol =
+                snapshot.template find<SymbolDefinition>(arc->symbol_id);
+            add(arc_bounds(*arc, symbol));
+        }
+    }
+    return box;
+}
+
 inline Box payload_bbox(const EntityPayload& payload, const Store& store) {
     return std::visit([&](const auto& value) { return entity_bounds(value, store); }, payload);
 }

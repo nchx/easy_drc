@@ -31,7 +31,8 @@ public:
         MutedRole = ProjectTreeModel::MutedRole,
         DotRole = ProjectTreeModel::DotRole,
         KeyRole = ProjectTreeModel::KeyRole,
-        ProjectActiveRole
+        ProjectActiveRole,
+        ProjectIndexRole
     };
     Q_ENUM(Roles)
 

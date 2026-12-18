@@ -10,7 +10,7 @@ function(easydrc_deploy_runtime target)
     if(NOT WIN32 OR NOT TARGET ${target})
         return()
     endif()
-    if(NOT TARGET KLayout::db OR NOT TARGET easydrc_odb_core)
+    if(NOT TARGET KLayout::db OR NOT TARGET easydrc_odb_core OR NOT TARGET TKernel)
         return()
     endif()
 
@@ -26,6 +26,7 @@ function(easydrc_deploy_runtime target)
             "-DKLAYOUT_BIN=$<TARGET_FILE_DIR:KLayout::db>"
             "-DODBCORE_BIN=$<TARGET_FILE_DIR:easydrc_odb_core>"
             "-DODBUTILS_BIN=$<TARGET_FILE_DIR:easydrc_odb_utils>"
+            "-DTKERNEL_BIN=$<TARGET_FILE_DIR:TKernel>"
             "-DVCPKG_BIN=${_vcpkg_bin}"
             -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/DeployRuntime.cmake"
         VERBATIM)

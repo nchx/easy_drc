@@ -1,6 +1,53 @@
 #include "project_tree_model.hpp"
 
+#include <QHash>
+
 namespace easydrc::app {
+namespace {
+
+void collect_tree_state(const QVector<ProjectTreeModel::Node>& nodes,
+                        QHash<QString, bool>& expansion, QString& selected) {
+    for (const auto& node : nodes) {
+        if (node.expandable && !node.key.isEmpty())
+            expansion.insert(node.key, node.expanded);
+        if (node.selected && !node.key.isEmpty())
+            selected = node.key;
+        collect_tree_state(node.children, expansion, selected);
+    }
+}
+
+void restore_tree_state(ProjectTreeModel::Node& node,
+                        const QHash<QString, bool>& expansion,
+                        const QHash<QString, bool>& userExpansion,
+                        const QString& selected,
+                        bool restoreSelection) {
+    if (node.expandable && node.key == QStringLiteral("job")) {
+        if (userExpansion.contains(node.key))
+            node.expanded = userExpansion.value(node.key);
+    } else if (node.expandable && node.key == QStringLiteral("models")) {
+        if (userExpansion.contains(node.key))
+            node.expanded = userExpansion.value(node.key);
+    } else if (node.expandable && expansion.contains(node.key)) {
+        node.expanded = expansion.value(node.key);
+    }
+    if (restoreSelection)
+        node.selected = !selected.isEmpty() && node.key == selected;
+    for (auto& child : node.children)
+        restore_tree_state(child, expansion, userExpansion, selected,
+                           restoreSelection);
+}
+
+bool contains_key(const QVector<ProjectTreeModel::Node>& nodes, const QString& key) {
+    for (const auto& node : nodes) {
+        if (!key.isEmpty() && node.key == key)
+            return true;
+        if (contains_key(node.children, key))
+            return true;
+    }
+    return false;
+}
+
+} // namespace
 
 ProjectTreeModel::ProjectTreeModel(QObject* parent) : QAbstractListModel(parent) {}
 
@@ -44,8 +91,15 @@ QHash<int, QByteArray> ProjectTreeModel::roleNames() const {
 }
 
 void ProjectTreeModel::setRoots(QVector<Node> roots) {
+    QHash<QString, bool> expansion;
+    QString selected;
+    collect_tree_state(roots_, expansion, selected);
     beginResetModel();
     roots_ = std::move(roots);
+    const bool restoreSelection = !selected.isEmpty() && contains_key(roots_, selected);
+    for (auto& root : roots_)
+        restore_tree_state(root, expansion, userExpansion_, selected,
+                           restoreSelection);
     rows_.clear();
     for (auto& root : roots_)
         appendVisible(root, 0, rows_);
@@ -85,6 +139,7 @@ void ProjectTreeModel::toggle(int row) {
             appendVisible(child, rows_.at(row).depth + 1, added);
         beginInsertRows(QModelIndex(), row + 1, row + count);
         node->expanded = true;
+        userExpansion_.insert(node->key, true);
         int offset = 0;
         for (const auto& entry : added)
             rows_.insert(row + 1 + offset++, entry);
@@ -95,6 +150,7 @@ void ProjectTreeModel::toggle(int row) {
             return;
         beginRemoveRows(QModelIndex(), row + 1, row + count);
         node->expanded = false;
+        userExpansion_.insert(node->key, false);
         rows_.remove(row + 1, count);
         endRemoveRows();
     }
@@ -142,6 +198,69 @@ void ProjectTreeModel::setBadge(const QString& key, const QString& badge) {
             break;
         }
     }
+}
+
+bool ProjectTreeModel::updateNode(const QString& key, const QString& label,
+                                  const QString& badge, bool muted, bool dot) {
+    auto* node = find(roots_, key);
+    if (!node)
+        return false;
+    const bool changed = node->label != label || node->badge != badge ||
+                         node->muted != muted || node->dot != dot;
+    node->label = label;
+    node->badge = badge;
+    node->muted = muted;
+    node->dot = dot;
+    if (!changed)
+        return true;
+    for (int row = 0; row < rows_.size(); ++row) {
+        if (rows_.at(row).node != node)
+            continue;
+        const auto changedIndex = index(row);
+        Q_EMIT dataChanged(changedIndex, changedIndex,
+                           {LabelRole, BadgeRole, MutedRole, DotRole});
+        break;
+    }
+    return true;
+}
+
+bool ProjectTreeModel::setExpanded(const QString& key, bool expanded) {
+    auto* node = find(roots_, key);
+    if (!node || !node->expandable || node->children.isEmpty() || node->expanded == expanded)
+        return node != nullptr;
+
+    int row = -1;
+    for (int current = 0; current < rows_.size(); ++current) {
+        if (rows_.at(current).node == node) {
+            row = current;
+            break;
+        }
+    }
+    if (row < 0)
+        return false;
+
+    const int count = visibleDescendants(*node);
+    if (count <= 0)
+        return true;
+    if (expanded) {
+        QVector<Row> added;
+        for (auto& child : node->children)
+            appendVisible(child, rows_.at(row).depth + 1, added);
+        beginInsertRows(QModelIndex(), row + 1, row + count);
+        node->expanded = true;
+        userExpansion_.insert(node->key, true);
+        int offset = 0;
+        for (const auto& entry : added)
+            rows_.insert(row + 1 + offset++, entry);
+        endInsertRows();
+    } else {
+        beginRemoveRows(QModelIndex(), row + 1, row + count);
+        node->expanded = false;
+        userExpansion_.insert(node->key, false);
+        rows_.remove(row + 1, count);
+        endRemoveRows();
+    }
+    return true;
 }
 
 } // namespace easydrc::app

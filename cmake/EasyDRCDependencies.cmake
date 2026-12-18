@@ -17,6 +17,16 @@ find_package(ZLIB REQUIRED)
 include("${CMAKE_CURRENT_LIST_DIR}/EasyDRCLibArchive.cmake")
 
 find_package(KLayout CONFIG REQUIRED)
+find_package(OpenCASCADE CONFIG REQUIRED)
+
+foreach(_occt_target
+        TKernel TKMath TKG2d TKG3d TKGeomBase TKBRep TKGeomAlgo
+        TKTopAlgo TKPrim TKBO TKBool TKShHealing TKMesh
+        TKXSBase TKDESTEP)
+    if(NOT TARGET ${_occt_target})
+        message(FATAL_ERROR "OpenCASCADE package did not provide target ${_occt_target}")
+    endif()
+endforeach()
 
 if(TARGET KLayout::db)
     # Windows/MSVC 下 KLayout 使用 32 位坐标（HAVE_64BIT_COORD=0）。

@@ -15,10 +15,12 @@ Item {
     property bool showBoardFrame: false
     property bool measureMode: false
     property bool viewActive: false
+    property int focusRequest: 0
     property ProjectSession attachedSession: null
     property bool viewReady: false
     property bool autoFitOnResize: false
     property bool followingFit: autoFitOnResize
+    focus: viewActive
     property int measurePoints: 0
     property point measureStart
     property point measureEnd
@@ -52,6 +54,14 @@ Item {
     }
 
     onMeasureModeChanged: cancelMeasurement()
+    onViewActiveChanged: {
+        if (viewActive)
+            forceActiveFocus();
+    }
+    onFocusRequestChanged: {
+        if (viewActive)
+            forceActiveFocus();
+    }
     Keys.onEscapePressed: { cancelMeasurement(); session.clearMarker() }
     Connections {
         target: view.session
@@ -257,7 +267,8 @@ Item {
         onWheel: function(wheel) {
             view.activated();
             view.followingFit = false;
-            boardItem.zoomAt(wheel.x, wheel.y, Math.pow(1.2, wheel.angleDelta.y / 120));
+            boardItem.zoomCentered(Math.pow(1.2, wheel.angleDelta.y / 120));
+            wheel.accepted = true;
         }
         onDoubleClicked: function(mouse) {
             if (!view.measureMode && mouse.button === Qt.LeftButton)
@@ -275,7 +286,7 @@ Item {
         anchors.leftMargin: 12
         width: Math.max(0, Math.min(implicitWidth, view.width * 0.46))
         text: view.session.hasProject
-              ? view.session.documentTitle + " · " + view.session.stepName
+              ? view.session.jobName + " · 2D · " + view.session.stepName
                 + " · " + view.session.revisionLabel
               : ""
         color: view.viewActive ? Theme.textSecondary : Theme.textMuted

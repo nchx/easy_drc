@@ -1,5 +1,7 @@
 #include "project_session.hpp"
 
+#include "board3d/board_model_controller.hpp"
+#include "board3d/board_model_presentation.hpp"
 #include "canvas.hpp"
 #include "db/entities.hpp"
 #include "db/feature_bounds.hpp"
@@ -9,12 +11,12 @@
 #include "io/odb_importer.hpp"
 
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QMetaObject>
 #include <QPointer>
 #include <QStandardPaths>
 #include <QStringList>
-#include <QTimer>
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
@@ -23,6 +25,18 @@ namespace easydrc::app {
 namespace {
 
 using db::EntityType;
+
+void sync_presentation(Board3DModelPresentation& presentation,
+                       const BoardModelController& models,
+                       const BoardModelController::Snapshot& snapshot) {
+    presentation.setInfo(snapshot.stepName, snapshot.state, snapshot.status,
+                         snapshot.error, snapshot.building,
+                         snapshot.meshReady && snapshot.brepReady,
+                         snapshot.preview, snapshot.stale);
+    if (snapshot.meshReady)
+        presentation.setResources(models.meshFor(snapshot.key),
+                                  models.surfacesFor(snapshot.key));
+}
 
 bool is_panel_layer(const db::LayerDefinition& definition) {
     if (definition.matrix_type == db::LayerType::Dielectric)
@@ -68,12 +82,35 @@ QString short_name(const std::string& path) {
     return slash >= 0 ? value.mid(slash + 1) : value;
 }
 
+std::filesystem::path filesystem_path_from_url(const QUrl& url,
+                                               QString* error) {
+    if (!url.isLocalFile()) {
+        if (error)
+            *error = QStringLiteral("STEP 导出需要本地文件路径。");
+        return {};
+    }
+    const auto local = url.toLocalFile().trimmed();
+    if (local.isEmpty()) {
+        if (error)
+            *error = QStringLiteral("STEP 导出路径为空，请选择一个本地文件名。");
+        return {};
+    }
+#ifdef Q_OS_WIN
+    return std::filesystem::path(local.toStdWString());
+#else
+    const auto encoded = QFile::encodeName(local);
+    return std::filesystem::path(encoded.constData());
+#endif
+}
+
 } // namespace
 
 ProjectSession::ProjectSession(std::shared_ptr<db::PcbDocument> document, db::EntityId step,
                                QString displayName, QString sourcePath, QString preferredLayer,
                                QObject* parent)
-    : QObject(parent), layers_(this), tree_(this) {
+    : QObject(parent),
+      layers_(this),
+      tree_(this) {
     setProject(std::move(document), step, std::move(displayName), std::move(sourcePath), preferredLayer);
     results_ = std::make_unique<DfmResultsModel>(this);
     ruleEditor_ = std::make_unique<DfmRuleEditorModel>(this);
@@ -127,6 +164,15 @@ QString ProjectSession::openProject(const QString& sourcePath, const QString& st
 
 void ProjectSession::setProject(std::shared_ptr<db::PcbDocument> document, db::EntityId step,
                                 QString displayName, QString sourcePath, const QString& preferredLayer) {
+    if (boardModels_) {
+        boardModels_->shutdown();
+        disconnect(boardModels_.get(), nullptr, this, nullptr);
+    }
+    boardModels_.reset();
+    qDeleteAll(boardPresentations_);
+    boardPresentations_.clear();
+    Q_EMIT board3DStepExportChanged();
+    boardTreeKeys_.clear();
     if (document_ && subscription_ != 0)
         document_->unsubscribe(subscription_);
     subscription_ = 0;
@@ -142,6 +188,36 @@ void ProjectSession::setProject(std::shared_ptr<db::PcbDocument> document, db::E
     step_ = step;
     displayName_ = std::move(displayName);
     sourcePath_ = std::move(sourcePath);
+    boardModels_ = std::make_unique<BoardModelController>(
+        document_, sourcePath_, boardModelManifestRoot_, this);
+    boardModels_->setPersistenceEnabled(boardModelPersistenceEnabled_);
+    boardModels_->setActiveProvider([this] {
+        return !workspaceAttached_ || workspaceActive_;
+    });
+    boardModels_->setCurrentStepProvider([this] { return step_; });
+    connect(boardModels_.get(), &BoardModelController::modelsChanged, this,
+            [this] {
+                syncBoardModelNodes();
+                syncBoardPresentations();
+                Q_EMIT board3DChanged();
+            });
+    connect(boardModels_.get(), &BoardModelController::activeModelChanged,
+            this, [this] {
+                syncBoardPresentations();
+                Q_EMIT board3DChanged();
+            });
+    connect(boardModels_.get(), &BoardModelController::busyChanged,
+            this, &ProjectSession::board3DChanged);
+    connect(boardModels_.get(), &BoardModelController::stepExportChanged,
+            this, &ProjectSession::board3DStepExportChanged);
+    connect(boardModels_.get(), &BoardModelController::stepExportFinished,
+            this, &ProjectSession::board3DStepExportFinished);
+    connect(boardModels_.get(), &BoardModelController::thicknessPromptChanged,
+            this, &ProjectSession::thicknessPromptChanged);
+    connect(boardModels_.get(), &BoardModelController::thicknessPromptChanged,
+            this, &ProjectSession::board3DChanged);
+    connect(boardModels_.get(), &BoardModelController::logMessage,
+            this, &ProjectSession::board3DLog);
     activeLayer_.clear();
     viewZoom_ = 0;
     selectionKey_.clear();
@@ -154,6 +230,7 @@ void ProjectSession::setProject(std::shared_ptr<db::PcbDocument> document, db::E
     rebuildLayers(preferredLayer);
     computeStatus();
     computeBounds();
+    boardModels_->reloadManifest();
     rebuildTree();
 
     if (document_) {
@@ -173,6 +250,7 @@ void ProjectSession::setProject(std::shared_ptr<db::PcbDocument> document, db::E
                     guard->revision_ = revision;
                     guard->clearMarker();
                     guard->tree_.setBadge(QStringLiteral("job"), guard->revisionLabel());
+                    guard->boardModels_->documentChanged(revision);
                     Q_EMIT guard->revisionChanged();
                 },
                 Qt::QueuedConnection);
@@ -182,11 +260,14 @@ void ProjectSession::setProject(std::shared_ptr<db::PcbDocument> document, db::E
     Q_EMIT stepChanged();
     Q_EMIT revisionChanged();
     Q_EMIT ruleChanged();
-    if (canvas_)
-        QTimer::singleShot(0, this, &ProjectSession::fitView);
+    Q_EMIT board3DChanged();
 }
 
 ProjectSession::~ProjectSession() {
+    if (boardModels_) {
+        boardModels_->shutdown();
+        disconnect(boardModels_.get(), nullptr, this, nullptr);
+    }
     if (controller_)
         disconnect(controller_.get(), nullptr, this, nullptr);
     if (document_ && subscription_ != 0)
@@ -249,6 +330,271 @@ DfmRuleEditorModel* ProjectSession::ruleEditor() const {
     return ruleEditor_.get();
 }
 
+bool ProjectSession::board3DCanCreate() const {
+    if (!hasProject() || !step_.valid() || !boardModels_ || boardModels_->busy())
+        return false;
+    const auto snapshot = view();
+    return snapshot.valid() && snapshot.find<db::StepDefinition>(step_);
+}
+
+bool ProjectSession::board3DBusy() const {
+    return boardModels_ && boardModels_->busy();
+}
+
+bool ProjectSession::board3DStepExportBusy() const {
+    return boardModels_ && boardModels_->exportBusy();
+}
+
+bool ProjectSession::board3DCanExportStep() const {
+    if (!boardModels_)
+        return false;
+    auto key = boardModels_->activeKey();
+    if (key.isEmpty())
+        key = boardModels_->keyForStep(step_);
+    return canExportBoardModelStep(key);
+}
+
+QString ProjectSession::lastBoard3DStepExportPath() const {
+    return boardModels_ ? boardModels_->lastStepExportPath() : QString();
+}
+
+QString ProjectSession::lastBoard3DStepExportMessage() const {
+    return boardModels_ ? boardModels_->lastStepExportMessage() : QString();
+}
+
+qint64 ProjectSession::lastBoard3DStepExportBytes() const {
+    return boardModels_ ? boardModels_->lastStepExportBytes() : 0;
+}
+
+bool ProjectSession::board3DThicknessRequired() const {
+    return boardModels_ && boardModels_->thicknessRequired();
+}
+
+QVariantMap ProjectSession::board3DThicknessPrompt() const {
+    return boardModels_ ? boardModels_->thicknessPrompt() : QVariantMap{};
+}
+
+QString ProjectSession::activeBoardModelKey() const {
+    return boardModels_ ? boardModels_->activeKey() : QString();
+}
+
+QString ProjectSession::board3DState() const {
+    if (!boardModels_ || !hasProject())
+        return QStringLiteral("empty");
+    auto key = boardModels_->activeKey();
+    const auto model = key.isEmpty() || boardModels_->stepForKey(key) != step_
+                           ? boardModels_->snapshotForStep(step_)
+                           : boardModels_->snapshot(key);
+    return model.state.isEmpty() ? QStringLiteral("empty") : model.state;
+}
+
+QString ProjectSession::board3DError() const {
+    if (!boardModels_)
+        return {};
+    auto key = boardModels_->activeKey();
+    const auto model = key.isEmpty() || boardModels_->stepForKey(key) != step_
+                           ? boardModels_->snapshotForStep(step_)
+                           : boardModels_->snapshot(key);
+    return model.error;
+}
+
+bool ProjectSession::board3DReady() const {
+    if (!boardModels_)
+        return false;
+    auto key = boardModels_->activeKey();
+    const auto model = key.isEmpty() || boardModels_->stepForKey(key) != step_
+                           ? boardModels_->snapshotForStep(step_)
+                           : boardModels_->snapshot(key);
+    if (model.state == QStringLiteral("error"))
+        return false;
+    return model.meshReady && model.brepReady;
+}
+
+QVariantMap ProjectSession::board3DInfo() const {
+    QVariantMap info;
+    if (boardModels_) {
+        auto key = boardModels_->activeKey();
+        if (key.isEmpty() || boardModels_->stepForKey(key) != step_)
+            key = boardModels_->keyForStep(step_);
+        info = boardModels_->properties(key);
+    }
+    if (info.isEmpty()) {
+        info.insert(QStringLiteral("key"), boardModels_ ? boardModels_->keyForStep(step_) : QString());
+        info.insert(QStringLiteral("stepName"), stepName());
+        info.insert(QStringLiteral("state"), QStringLiteral("empty"));
+        info.insert(QStringLiteral("status"), QStringLiteral("尚未创建板体"));
+    }
+    return info;
+}
+
+Board3DModelPresentation* ProjectSession::board3DPresentation(
+    const QString& key) {
+    if (key.isEmpty() || !boardModels_)
+        return nullptr;
+    const auto snapshot = boardModels_->snapshot(key);
+    if (snapshot.key != key)
+        return nullptr;
+    auto found = boardPresentations_.find(key);
+    if (found == boardPresentations_.end()) {
+        auto* presentation = new Board3DModelPresentation(this);
+        found = boardPresentations_.insert(key, presentation);
+    }
+    sync_presentation(*found.value(), *boardModels_, snapshot);
+    return found.value();
+}
+
+void ProjectSession::create3DModel() {
+    if (!hasProject() || !step_.valid()) {
+        Q_EMIT board3DLog(QStringLiteral("错误"), QStringLiteral("没有可建模的 ODB++ Step。"));
+        return;
+    }
+    if (!boardModels_)
+        return;
+    boardModels_->requestCreate(step_);
+}
+
+void ProjectSession::submit3DThickness(double thicknessMm, bool preview) {
+    if (boardModels_)
+        boardModels_->submitThickness(thicknessMm, preview);
+}
+
+void ProjectSession::cancel3DThicknessPrompt() {
+    if (boardModels_)
+        boardModels_->cancelThicknessPrompt();
+}
+
+void ProjectSession::openBoardModel(const QString& key) {
+    if (!boardModels_)
+        return;
+    if (boardModels_->snapshot(key).key != key)
+        return;
+    tree_.setSelected(key);
+    const auto targetStep = boardModels_->stepForKey(key);
+    if (targetStep.valid() && targetStep != step_)
+        setStep(targetStep);
+    boardModels_->openModel(key);
+}
+
+bool ProjectSession::exportBoardModelStep(const QString& key,
+                                          const QUrl& targetUrl) {
+    if (!boardModels_) {
+        Q_EMIT board3DLog(QStringLiteral("错误"),
+                          QStringLiteral("当前工程没有板体模型控制器。"));
+        return false;
+    }
+    QString pathError;
+    const auto targetPath = filesystem_path_from_url(targetUrl, &pathError);
+    if (!pathError.isEmpty())
+        Q_EMIT board3DLog(QStringLiteral("错误"), pathError);
+    return boardModels_->exportModelStep(key, targetPath);
+}
+
+bool ProjectSession::canExportBoardModelStep(const QString& key) const {
+    return boardModels_ && !key.isEmpty() &&
+           boardModels_->canExportStep(key);
+}
+
+bool ProjectSession::activateBoardModelView(const QString& key) {
+    if (!boardModels_ || key.isEmpty() ||
+        boardModels_->snapshot(key).key != key) {
+        return false;
+    }
+    const auto targetStep = boardModels_->stepForKey(key);
+    if (!targetStep.valid())
+        return false;
+    if (targetStep != step_)
+        setStep(targetStep);
+    return boardModels_->selectModel(key);
+}
+
+void ProjectSession::deleteBoardModel(const QString& key) {
+    if (!boardModels_)
+        return;
+    if (!boardModels_->deleteModel(key))
+        return;
+    Q_EMIT board3DChanged();
+}
+
+QVariantMap ProjectSession::board3DProperties(const QString& key) const {
+    return boardModels_ ? boardModels_->properties(key) : QVariantMap{};
+}
+
+void ProjectSession::setWorkspaceActive(bool active) {
+    workspaceAttached_ = true;
+    workspaceActive_ = active;
+}
+
+void ProjectSession::setBoard3DFocusEpochProvider(
+    std::function<quint64()> provider) {
+    if (boardModels_)
+        boardModels_->setFocusEpochProvider(std::move(provider));
+}
+
+void ProjectSession::setBoardModelPersistenceEnabled(bool enabled) {
+    boardModelPersistenceEnabled_ = enabled;
+    if (!boardModels_)
+        return;
+    boardModels_->setPersistenceEnabled(enabled);
+    Q_EMIT board3DChanged();
+}
+
+void ProjectSession::setBoardModelManifestRootForTests(const QString& rootDirectory) {
+    boardModelManifestRoot_ = rootDirectory;
+    if (!boardModels_)
+        return;
+    boardModels_->setManifestRoot(rootDirectory);
+    boardModels_->reloadManifest();
+    syncBoardModelNodes();
+    syncBoardPresentations();
+    Q_EMIT board3DChanged();
+}
+
+void ProjectSession::syncBoardModelNodes() {
+    if (!boardModels_) {
+        boardTreeKeys_.clear();
+        return;
+    }
+    const auto models = boardModels_->snapshots();
+    QSet<QString> keys;
+    for (const auto& model : models)
+        keys.insert(model.key);
+    if (keys != boardTreeKeys_) {
+        rebuildTree();
+        return;
+    }
+    for (const auto& model : models) {
+        const bool muted = model.state == QStringLiteral("stale") ||
+                           model.state == QStringLiteral("error") ||
+                           model.state == QStringLiteral("sourceMissing") ||
+                           model.state == QStringLiteral("notLoaded");
+        tree_.updateNode(model.key, model.label, {}, muted, model.meshReady);
+    }
+}
+
+void ProjectSession::syncBoardPresentations() {
+    if (!boardModels_)
+        return;
+
+    const auto models = boardModels_->snapshots();
+    QHash<QString, BoardModelController::Snapshot> byKey;
+    byKey.reserve(models.size());
+    for (const auto& model : models)
+        byKey.insert(model.key, model);
+    for (auto it = boardPresentations_.begin();
+         it != boardPresentations_.end();) {
+        if (byKey.contains(it.key())) {
+            ++it;
+            continue;
+        }
+        delete it.value();
+        it = boardPresentations_.erase(it);
+    }
+
+    for (auto it = boardPresentations_.begin();
+         it != boardPresentations_.end(); ++it)
+        sync_presentation(*it.value(), *boardModels_, byKey.value(it.key()));
+}
+
 void ProjectSession::setUnit(const QString& unit) {
     const QString normalized = unit.trimmed();
     if ((normalized != QStringLiteral("mm") && normalized != QStringLiteral("mil") &&
@@ -289,7 +635,13 @@ void ProjectSession::setRuleGroup(const QString& name) {
 }
 
 void ProjectSession::closeDocument() {
-    controller_->cancel();
+    if (controller_)
+        controller_->cancel();
+    if (boardModels_)
+        boardModels_->shutdown();
+    Q_EMIT board3DStepExportChanged();
+    qDeleteAll(boardPresentations_);
+    boardPresentations_.clear();
     if (document_)
         document_->close();
 }
@@ -394,7 +746,9 @@ void ProjectSession::bindLayer(QObject* canvas, const QString& layerName) {
 }
 
 void ProjectSession::fitView() {
-    if (!canvas_ || boardBounds_.isEmpty())
+    if (!canvas_)
+        return;
+    if (boardBounds_.isEmpty())
         return;
     const double usableWidth = std::max(1.0, canvas_->width() * 0.9);
     const double usableHeight = std::max(1.0, canvas_->height() * 0.9);
@@ -455,15 +809,29 @@ void ProjectSession::setStep(db::EntityId step) {
         return;
     clearMarker();
     step_ = step;
+    if (boardModels_)
+        boardModels_->setCurrentStep(step_);
     rebuildLayers();
     computeStatus();
     computeBounds();
+    if (!canvas_) {
+        // A detached canvas saves the last camera while reopening the same
+        // Step. Changing Steps invalidates that camera because board bounds
+        // may be completely different.
+        viewCenter_ = {};
+        viewZoom_ = 0.0;
+    }
     tree_.setBadge(QStringLiteral("job"), revisionLabel());
     Q_EMIT stepChanged();
+    Q_EMIT board3DChanged();
     fitView();
 }
 
 void ProjectSession::selectTreeObject(const QString& key) {
+    if (key.startsWith(QStringLiteral("board:"))) {
+        openBoardModel(key);
+        return;
+    }
     const auto fields = key.split(QLatin1Char(':'));
     if (fields.size() != 3)
         return;
@@ -680,53 +1048,7 @@ void ProjectSession::computeStatus() {
 void ProjectSession::computeBounds() {
     const auto snapshot = view();
     boardBounds_ = QRectF();
-    if (const auto box = snapshot.profile_bounds(step_); !box.empty()) {
-        boardBounds_ = QRectF(db::coord_to_mm(box.left()), db::coord_to_mm(box.bottom()),
-                              db::coord_to_mm(box.right()) - db::coord_to_mm(box.left()),
-                              db::coord_to_mm(box.top()) - db::coord_to_mm(box.bottom()));
-        return;
-    }
-
-    db::Box box;
-    const auto add = [&box](const db::Box& candidate) {
-        if (!candidate.empty())
-            box += candidate;
-    };
-    if (auto refs = snapshot.by_type(EntityType::LineStroke)) {
-        for (auto id : *refs) {
-            const auto* line = snapshot.find<db::LineStroke>(id);
-            if (!line || line->header.definition_id != step_)
-                continue;
-            const auto* symbol = snapshot.find<db::SymbolDefinition>(line->symbol_id);
-            add(db::line_bounds(*line, symbol));
-        }
-    }
-    if (auto refs = snapshot.by_type(EntityType::Flash)) {
-        for (auto id : *refs) {
-            const auto* flash = snapshot.find<db::Flash>(id);
-            if (!flash || flash->header.definition_id != step_)
-                continue;
-            const auto* symbol = snapshot.find<db::SymbolDefinition>(flash->symbol_id);
-            add(db::flash_bounds(*flash, symbol));
-        }
-    }
-    if (auto refs = snapshot.by_type(EntityType::Surface)) {
-        for (auto id : *refs) {
-            const auto* surface = snapshot.find<db::Surface>(id);
-            if (!surface || surface->header.definition_id != step_)
-                continue;
-            add(surface->bbox());
-        }
-    }
-    if (auto refs = snapshot.by_type(EntityType::ArcStroke)) {
-        for (auto id : *refs) {
-            const auto* arc = snapshot.find<db::ArcStroke>(id);
-            if (!arc || arc->header.definition_id != step_)
-                continue;
-            const auto* symbol = snapshot.find<db::SymbolDefinition>(arc->symbol_id);
-            add(db::arc_bounds(*arc, symbol));
-        }
-    }
+    const auto box = db::board_feature_bounds(snapshot, step_);
     if (!box.empty()) {
         boardBounds_ = QRectF(db::coord_to_mm(box.left()), db::coord_to_mm(box.bottom()),
                               db::coord_to_mm(box.right()) - db::coord_to_mm(box.left()),
@@ -747,6 +1069,7 @@ void ProjectSession::toggleDfm() {
 
 void ProjectSession::rebuildTree() {
     if (!hasProject()) {
+        boardTreeKeys_.clear();
         tree_.setRoots({});
         return;
     }
@@ -850,6 +1173,24 @@ void ProjectSession::rebuildTree() {
         nets.children.push_back(placeholder());
 
     Node models = group(QStringLiteral("3D 模型"), QStringLiteral("models"));
+    boardTreeKeys_.clear();
+    if (boardModels_) {
+        const auto activeBoardKey = boardModels_->activeKey();
+        for (const auto& model : boardModels_->snapshots()) {
+            Node node;
+            node.label = model.label;
+            node.kind = QStringLiteral("board");
+            node.key = model.key;
+            node.selected = model.key == activeBoardKey;
+            node.muted = model.state == QStringLiteral("stale") ||
+                         model.state == QStringLiteral("error") ||
+                         model.state == QStringLiteral("sourceMissing") ||
+                         model.state == QStringLiteral("notLoaded");
+            node.dot = model.meshReady || model.building;
+            boardTreeKeys_.insert(model.key);
+            models.children.push_back(node);
+        }
+    }
     if (auto ids = snapshot.by_type(EntityType::ModelAsset)) {
         int index = 0;
         for (auto id : *ids) {
@@ -867,6 +1208,7 @@ void ProjectSession::rebuildTree() {
     }
     if (models.children.isEmpty())
         models.children.push_back(placeholder());
+    models.expanded = !boardTreeKeys_.isEmpty();
 
     Node references = group(QStringLiteral("参考结构"), QStringLiteral("references"));
     if (auto ids = snapshot.by_type(EntityType::StepInstance)) {

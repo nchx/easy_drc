@@ -19,7 +19,7 @@ public:
     struct Node {
         QString label;
         QString badge;
-        QString kind; // job / group / step / item / placeholder
+        QString kind; // job / group / step / board / item / placeholder
         QString key;
         bool expandable = false;
         bool expanded = false;
@@ -52,6 +52,9 @@ public:
     void setRoots(QVector<Node> roots);
     void setSelected(const QString& key);
     void setBadge(const QString& key, const QString& badge);
+    bool updateNode(const QString& key, const QString& label, const QString& badge,
+                    bool muted, bool dot);
+    bool setExpanded(const QString& key, bool expanded);
     void toggle(int row);
 
 private:
@@ -66,6 +69,7 @@ private:
 
     QVector<Node> roots_;
     QVector<Row> rows_;
+    QHash<QString, bool> userExpansion_;
 };
 
 } // namespace easydrc::app

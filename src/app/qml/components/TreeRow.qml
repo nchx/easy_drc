@@ -19,6 +19,7 @@ Item {
     signal toggled()
     signal activated()
     signal closeRequested()
+    signal contextMenuRequested(real x, real y)
 
     implicitHeight: Theme.treeRowHeight
     height: Theme.treeRowHeight
@@ -40,10 +41,16 @@ Item {
         id: pointer
         anchors.fill: parent
         hoverEnabled: true
-        onClicked: {
+        acceptedButtons: Qt.LeftButton | Qt.RightButton
+        onClicked: function(mouse) {
+            if (mouse.button === Qt.RightButton) {
+                root.contextMenuRequested(mouse.x, mouse.y);
+                return;
+            }
             if (root.expandable)
                 root.toggled();
-            else if (root.nodeKind === "step" || root.nodeKind === "item")
+            else if (root.nodeKind === "step" || root.nodeKind === "item" ||
+                     root.nodeKind === "board")
                 root.activated();
         }
     }

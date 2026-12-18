@@ -6,8 +6,16 @@
   "dependencies": [
     "gtest",
     "libarchive",
+    "opencascade",
     "protobuf",
     "pthreads",
     "zlib"
+  ],
+  "overrides": [
+    {
+      "name": "opencascade",
+      "version": "7.9.3",
+      "port-version": 1
+    }
   ]
 }

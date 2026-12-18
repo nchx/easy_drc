@@ -1,6 +1,9 @@
 #include "canvas.hpp"
+#include "db/feature_bounds.hpp"
 #include "render_node.hpp"
 #include <QPointer>
+
+#include <cmath>
 
 namespace easydrc::view {
 Canvas::Canvas(QQuickItem* parent) : QQuickItem(parent) { setFlag(ItemHasContents); }
@@ -17,6 +20,8 @@ void Canvas::bind(std::shared_ptr<db::PcbDocument> doc, db::EntityId step, std::
     source_ = {};
     pending_ = {};
     rebuild_ = true;
+    boardCenter_ = {};
+    hasBoardCenter_ = false;
     if (doc_) {
         relay_ = std::shared_ptr<QObject>(new QObject, [](QObject* object) { object->deleteLater(); });
         const std::weak_ptr<QObject> weak = relay_;
@@ -60,6 +65,17 @@ void Canvas::collect() {
         const auto view = doc_->read();
         full |= notifiedRevision_ != view.revision();
         notifiedRevision_ = view.revision();
+        const auto board_box = db::board_feature_bounds(view, step_);
+        hasBoardCenter_ = !board_box.empty();
+        if (hasBoardCenter_) {
+            boardCenter_ = QPointF(
+                (db::coord_to_mm(board_box.left()) +
+                 db::coord_to_mm(board_box.right())) /
+                    2.0,
+                (db::coord_to_mm(board_box.bottom()) +
+                 db::coord_to_mm(board_box.top())) /
+                    2.0);
+        }
         input = readLayer(view, step_, layer_, full ? nullptr : &changed_);
     } catch (const std::runtime_error&) {
         if (doc_->state() == db::DocumentAccess::State::Open) throw;
@@ -127,10 +143,13 @@ QPointF Canvas::screenAt(QPointF point) const {
 void Canvas::pan(double dx, double dy) {
     camera(center_ + QPointF(mirrored_ ? dx : -dx, dy) / zoom_, zoom_);
 }
-void Canvas::zoomAt(double x, double y, double factor) {
-    const auto next = std::clamp(zoom_*factor, 0.001, 1000000.0);
-    const auto offset = worldAt(QPointF(x, y)) - center_;
-    camera(center_ + offset * (1 - zoom_ / next), next);
+QPointF Canvas::boardCenter() const {
+    return hasBoardCenter_ ? boardCenter_ : center_;
+}
+void Canvas::zoomCentered(double factor) {
+    if (!std::isfinite(factor) || factor <= 0.0)
+        return;
+    camera(boardCenter(), zoom_ * factor);
 }
 QSGNode* Canvas::updatePaintNode(QSGNode* old, UpdatePaintNodeData*) {
     auto* node = static_cast<RenderNode*>(old);

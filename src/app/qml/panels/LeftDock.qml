@@ -11,6 +11,7 @@ Item {
     required property ProjectWorkspace workspace
     readonly property int panelIndex: workspace.activePanel === "图层" ? 1 : 0
     implicitWidth: Theme.dockWidth
+    signal exportBoard3DStepRequested(string modelKey)
 
     Rectangle {
         anchors.fill: parent
@@ -45,6 +46,8 @@ Item {
 
         ProjectPanel {
             workspace: dock.workspace
+            onExportBoard3DStepRequested:
+                dock.exportBoard3DStepRequested(modelKey)
         }
         LayerPanel {
             objectName: "layerPanel"

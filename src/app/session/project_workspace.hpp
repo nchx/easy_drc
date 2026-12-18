@@ -5,6 +5,7 @@
 
 #include <QUrl>
 #include <QVariantList>
+#include <QVector>
 #include <memory>
 #include <vector>
 
@@ -12,7 +13,13 @@ namespace easydrc::app {
 
 class ProjectWorkspace : public QObject {
     Q_OBJECT
-    Q_PROPERTY(QVariantList projects READ projects NOTIFY projectsChanged)
+    Q_PROPERTY(QVariantList documentViews READ documentViews NOTIFY documentViewsChanged)
+    Q_PROPERTY(QString activeDocumentViewKey READ activeDocumentViewKey
+                   NOTIFY activeDocumentViewChanged)
+    Q_PROPERTY(QString activeDocumentViewKind READ activeDocumentViewKind
+                   NOTIFY activeDocumentViewChanged)
+    Q_PROPERTY(QString tileLayout READ tileLayout WRITE setTileLayout
+                   NOTIFY tileLayoutChanged)
     Q_PROPERTY(int projectCount READ projectCount NOTIFY projectsChanged)
     Q_PROPERTY(WorkspaceTreeModel* projectsTree READ projectsTree CONSTANT)
     Q_PROPERTY(int activeIndex READ activeIndex NOTIFY activeProjectChanged)
@@ -29,7 +36,10 @@ public:
 
     explicit ProjectWorkspace(QObject* parent = nullptr);
 
-    QVariantList projects() const;
+    QVariantList documentViews() const;
+    QString activeDocumentViewKey() const;
+    QString activeDocumentViewKind() const;
+    QString tileLayout() const { return tileLayout_; }
     int activeIndex() const { return activeIndex_; }
     ProjectSession* currentSession();
     int projectCount() const { return static_cast<int>(projects_.size()); }
@@ -49,11 +59,21 @@ public:
     Q_INVOKABLE QString openProjectUrl(const QUrl& url);
     Q_INVOKABLE void showOutput(int tab);
     Q_INVOKABLE void activateProject(int index);
+    Q_INVOKABLE bool activateDocumentView(const QString& viewKey);
+    Q_INVOKABLE bool closeDocumentView(const QString& viewKey);
+    Q_INVOKABLE bool openDocument2DView(int projectIndex);
+    void setTileLayout(const QString& layout);
     Q_INVOKABLE void closeProject(int index);
     Q_INVOKABLE void closeActiveProject() { closeProject(activeIndex_); }
+    void setBoardModelPersistenceEnabled(bool enabled);
+    void setBoardModelManifestRootForTests(const QString& rootDirectory);
 
 Q_SIGNALS:
     void projectsChanged();
+    void documentViewsChanged();
+    void activeDocumentViewChanged();
+    void documentViewFocusRequested();
+    void tileLayoutChanged();
     void activeProjectChanged();
     void activePanelChanged();
     void leftDockVisibleChanged();
@@ -62,13 +82,35 @@ Q_SIGNALS:
     void logTextChanged();
 
 private:
+    struct Entry;
+    struct DocumentView;
+
     void setOutputTab(int tab);
+    void refreshDocumentViews();
+    void reconcileDocumentViews();
+    void setActiveDocumentViewKey(const QString& viewKey);
+    bool synchronizeActiveDocumentModel(const QString& viewKey);
+    void bumpFocusEpoch();
+    QString preferredViewKey(int projectIndex) const;
+    QString viewKeyFor(const Entry& entry, const QString& kind,
+                       const QString& modelKey = {}) const;
+    static QString viewKeyForProject(quint64 projectId, const QString& kind,
+                                     const QString& modelKey = {});
+    bool ensureDocument2DView(Entry& entry);
+    bool ensureDocument3DView(Entry& entry, const QString& modelKey);
     void appendLog(const QString& level, const QString& message);
     void dfmLog(const QString& text) { appendLog("DFM", text); Q_EMIT logTextChanged(); }
     void connectSession(ProjectSession* session);
+    struct DocumentView {
+        QString kind = QStringLiteral("2d");
+        QString modelKey;
+    };
     struct Entry {
+        quint64 id = 0;
         QString canonicalPath;
         std::unique_ptr<ProjectSession> session;
+        QVector<DocumentView> views;
+        QString focusedViewKey;
     };
 
     std::vector<Entry> projects_;
@@ -78,8 +120,16 @@ private:
     QString activePanel_ = QStringLiteral("工程");
     bool leftDockVisible_ = true;
     bool outputVisible_ = false;
+    bool boardModelPersistenceEnabled_ = true;
+    QString boardModelManifestRoot_;
     int outputTab_ = LogTab;
     QStringList logEntries_;
+    QString activeDocumentViewKey_;
+    QStringList documentViewSignature_;
+    QString tileLayout_ = QStringLiteral("auto");
+    quint64 nextProjectId_ = 0;
+    quint64 focusEpoch_ = 0;
+    bool refreshingDocumentViews_ = false;
 };
 
 } // namespace easydrc::app

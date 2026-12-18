@@ -1,5 +1,7 @@
 #include "qml_types.hpp"
 
+#include "board_geometry.hpp"
+#include "board3d/board_model_presentation.hpp"
 #include "canvas.hpp"
 #include "dfm/results_model.hpp"
 #include "dfm/rule_editor.hpp"
@@ -15,6 +17,12 @@ namespace easydrc::app {
 
 void registerQmlTypes() {
     qmlRegisterType<easydrc::view::Canvas>("EasyDRC", 1, 0, "BoardLayer");
+    qmlRegisterUncreatableType<easydrc::view::BoardGeometry>(
+        "EasyDRC", 1, 0, "Board3DGeometry",
+        QStringLiteral("Read the geometry from Board3DModelPresentation.geometry"));
+    qmlRegisterUncreatableType<Board3DModelPresentation>(
+        "EasyDRC", 1, 0, "Board3DModelPresentation",
+        QStringLiteral("Read a model presentation from ProjectSession"));
     qmlRegisterUncreatableType<ProjectSession>(
         "EasyDRC", 1, 0, "ProjectSession", QStringLiteral("ProjectSession is created by the application"));
     qmlRegisterUncreatableType<ProjectWorkspace>(

@@ -1,5 +1,8 @@
 #include "view/canvas.hpp"
 #include "view/layer_cache.hpp"
+#include "board3d/board_model_controller.hpp"
+#include "board3d/board_model_manifest.hpp"
+#include "board3d/board_model_presentation.hpp"
 #include "io/odb_importer.hpp"
 #include "odb_fixture.hpp"
 #include "session/project_workspace.hpp"
@@ -8,30 +11,43 @@
 #include "dfm/rule_editor.hpp"
 #include "qml_types.hpp"
 #include <QAbstractItemModel>
+#include <QFile>
+#include <QFileInfo>
+#include <QFont>
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QColor>
 #include <QStringList>
 #include <QUrl>
 #include <QVariantMap>
+#include <QVector3D>
 #include <QGuiApplication>
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QStandardPaths>
+#include <QTemporaryDir>
 #include <QTest>
 #include <QQuickStyle>
 #include <QQmlComponent>
+#include <QQmlExpression>
 #include <QQmlEngine>
 #include <QQuickItem>
 #include <QQuickRenderControl>
 #include <QQuickRenderTarget>
 #include <QQuickWindow>
 #include <rhi/qrhi.h>
+#include <IFSelect_ReturnStatus.hxx>
+#include <STEPControl_Reader.hxx>
+#include <TopoDS_Shape.hxx>
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <fstream>
 #include <iterator>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -115,6 +131,37 @@ QString modelText(const QAbstractItemModel* model, int row, const QByteArray& ro
     return model->index(row, 0).data(key >= 0 ? key : int(Qt::DisplayRole)).toString();
 }
 
+int rowForKey(const QAbstractItemModel* model, const QString& key) {
+    if (!model)
+        return -1;
+    const int role = roleFor(model, QByteArrayLiteral("key"));
+    if (role < 0)
+        return -1;
+    for (int row = 0; row < model->rowCount(); ++row) {
+        if (model->index(row, 0).data(role).toString() == key)
+            return row;
+    }
+    return -1;
+}
+
+QString documentViewKey(const easydrc::app::ProjectWorkspace& workspace,
+                        const QString& kind,
+                        const QString& modelKey = {},
+                        int projectIndex = -1) {
+    for (const auto& value : workspace.documentViews()) {
+        const auto view = value.toMap();
+        if (view.value(QStringLiteral("kind")).toString() == kind &&
+            (projectIndex < 0 ||
+             view.value(QStringLiteral("projectIndex")).toInt() ==
+                 projectIndex) &&
+            (kind != QStringLiteral("3d") ||
+             view.value(QStringLiteral("modelKey")).toString() == modelKey)) {
+            return view.value(QStringLiteral("viewKey")).toString();
+        }
+    }
+    return {};
+}
+
 QString cellText(const QAbstractItemModel* model, int row, int column) {
     if (!model || row < 0 || row >= model->rowCount() || column < 0 || column >= model->columnCount())
         return {};
@@ -185,6 +232,15 @@ QString pathString(const std::filesystem::path& path) {
     return QString::fromStdWString(path.wstring());
 }
 
+std::filesystem::path filesystemPath(const QString& path) {
+#ifdef Q_OS_WIN
+    return std::filesystem::path(path.toStdWString());
+#else
+    const auto encoded = path.toLocal8Bit();
+    return std::filesystem::path(encoded.constData());
+#endif
+}
+
 QQuickItem* visualItem(QQuickItem* root, const QString& name) {
     if (!root)
         return nullptr;
@@ -200,6 +256,18 @@ QByteArray readBytes(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary);
     const std::string contents((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
     return QByteArray::fromStdString(contents);
+}
+
+bool canReadStepGeometry(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input.is_open())
+        return false;
+    STEPControl_Reader reader;
+    if (reader.ReadStream("easydrc-step-export.step", input) != IFSelect_RetDone)
+        return false;
+    reader.SetSystemLengthUnit(1.0);
+    return reader.NbRootsForTransfer() > 0 && reader.TransferRoots() > 0 &&
+           !reader.OneShape().IsNull();
 }
 
 } // namespace
@@ -375,7 +443,12 @@ TEST(Render, LayerPixelsAndInstanceUploads) {
     EXPECT_EQ(canvas->uploadedBytes()-before,32u);
     before = canvas->uploadedBytes();
     canvas->pan(8,4);
-    canvas->zoomAt(200,100,1.1);
+    const QPointF boardCenter = canvas->boardCenter();
+    const double zoomBeforeCenteredWheel = canvas->zoom();
+    EXPECT_NE(canvas->center(), boardCenter);
+    canvas->zoomCentered(1.1);
+    EXPECT_EQ(canvas->center(), boardCenter);
+    EXPECT_NEAR(canvas->zoom(), zoomBeforeCenteredWheel * 1.1, 0.0001);
     frame();
     EXPECT_EQ(canvas->uploadedBytes(),before);
     canvas->camera(QPointF(10,5),20);
@@ -405,6 +478,86 @@ TEST(Render, LayerPixelsAndInstanceUploads) {
     EXPECT_GT(image.pixelColor(50,90).red(),150); // within profile, clear artwork
     EXPECT_LT(image.pixelColor(200,100).red(),20); // profile cutout
     EXPECT_LT(image.pixelColor(331,100).red(),20); // positive artwork is clear on negative film
+}
+
+TEST(Render, CenteredZoomUsesSharedFeatureBoundsWithoutProfile) {
+    const auto root = fixture::make_f1("render_feature_center_fallback");
+    auto doc = std::make_shared<edb::PcbDocument>();
+    ASSERT_TRUE(easydrc::io::import_odb_directory(*doc, root).ok);
+    const auto step = doc->current_root_step();
+
+    std::vector<edb::EntityId> profiles;
+    {
+        const auto view = doc->read();
+        const auto* surfaces = view.by_type(edb::EntityType::Surface);
+        ASSERT_NE(surfaces, nullptr);
+        for (auto id : *surfaces) {
+            const auto* surface = view.find<edb::Surface>(id);
+            if (surface && surface->role == edb::SurfaceRole::BoardProfile)
+                profiles.push_back(id);
+        }
+    }
+    ASSERT_FALSE(profiles.empty());
+    for (auto id : profiles)
+        ASSERT_TRUE(doc->remove(id, edb::EntityType::Surface).ok);
+    EXPECT_TRUE(doc->read().profile_bounds(step).empty());
+
+    easydrc::app::ProjectSession session(
+        doc, step, QStringLiteral("fallback"),
+        pathString(root), QStringLiteral("top"));
+    session.setBoardModelPersistenceEnabled(false);
+    const QPointF expectedCenter = session.boardBoundsMm().center();
+    ASSERT_FALSE(session.boardBoundsMm().isEmpty());
+
+    OffscreenBoard surface;
+    ASSERT_TRUE(surface.initialize());
+    QQmlEngine engine;
+    QQmlComponent component(&engine, QUrl("qrc:/pcb/Canvas.qml"));
+    std::unique_ptr<QObject> object(component.create());
+    auto* canvas = qobject_cast<Canvas*>(object.get());
+    ASSERT_NE(canvas, nullptr);
+    canvas->setParentItem(surface.window.contentItem());
+    canvas->setSize(surface.size);
+    canvas->bind(doc, step, "top");
+    canvas->camera(expectedCenter + QPointF(7.0, -3.0), 12.0);
+    EXPECT_NE(canvas->center(), expectedCenter);
+    EXPECT_EQ(canvas->boardCenter(), expectedCenter);
+
+    canvas->zoomCentered(1.25);
+    EXPECT_EQ(canvas->center(), expectedCenter);
+    EXPECT_NEAR(canvas->zoom(), 15.0, 0.0001);
+}
+
+TEST(Render, Detached2DViewFitsNewStepAfterStepSwitch) {
+    const auto root = fixture::make_f1("render_detached_step_switch");
+    fixture::fs::copy(root / "steps" / "pcb", root / "steps" / "second",
+                      fixture::fs::copy_options::recursive |
+                          fixture::fs::copy_options::overwrite_existing);
+    easydrc::app::ProjectWorkspace workspace;
+    ASSERT_TRUE(workspace.openProject(pathString(root), QStringLiteral("pcb"))
+                    .isEmpty());
+    auto* session = workspace.currentSession();
+    ASSERT_NE(session, nullptr);
+
+    Canvas canvas;
+    canvas.setSize(QSizeF(400.0, 300.0));
+    session->attachCanvas(&canvas);
+    session->fitView();
+    canvas.camera(QPointF(100.0, 100.0), 17.0);
+    session->attachCanvas(nullptr);
+
+    session->activateStep(QStringLiteral("second"));
+    ASSERT_EQ(session->stepName(), QStringLiteral("second"));
+    ASSERT_FALSE(session->boardBoundsMm().isEmpty());
+    session->attachCanvas(&canvas);
+    session->restoreView();
+
+    EXPECT_EQ(canvas.center(), session->boardBoundsMm().center());
+    const double expectedZoom =
+        std::min(400.0 * 0.9 / session->boardBoundsMm().width(),
+                 300.0 * 0.9 / session->boardBoundsMm().height());
+    EXPECT_NEAR(canvas.zoom(), expectedZoom, 1e-9);
+    EXPECT_NE(canvas.zoom(), 17.0);
 }
 
 TEST(Render, PanelRepeatsFlashWithTypedOccurrenceOverride) {
@@ -933,14 +1086,34 @@ TEST(Workspace, KeepsProjectsTabsAndPanelStateInSync) {
     ASSERT_TRUE(workspace.openProject(sourceA).isEmpty());
     auto* first = workspace.currentSession();
     ASSERT_NE(first, nullptr);
+    EXPECT_EQ(workspace.activeDocumentViewKey(), QStringLiteral("p:0:2d"));
+    EXPECT_EQ(workspace.activeDocumentViewKind(), QStringLiteral("2d"));
+    ASSERT_EQ(workspace.documentViews().size(), 1);
+    EXPECT_EQ(workspace.documentViews().at(0).toMap()
+                  .value(QStringLiteral("viewKey")).toString(),
+              QStringLiteral("p:0:2d"));
+    EXPECT_TRUE(workspace.documentViews().at(0).toMap()
+                    .value(QStringLiteral("closeable")).toBool());
     ASSERT_TRUE(workspace.openProject(sourceB).isEmpty());
     auto* second = workspace.currentSession();
     ASSERT_NE(second, nullptr);
     EXPECT_NE(first, second);
     EXPECT_EQ(workspace.projectCount(), 2);
     EXPECT_EQ(workspace.activeIndex(), 1);
-    ASSERT_EQ(workspace.projects().size(), 2);
-    EXPECT_FALSE(workspace.projects().at(0).toMap().value(QStringLiteral("path")).toString().isEmpty());
+    EXPECT_EQ(workspace.activeDocumentViewKey(), QStringLiteral("p:1:2d"));
+    ASSERT_EQ(workspace.documentViews().size(), 2);
+    EXPECT_EQ(workspace.documentViews().at(0).toMap()
+                  .value(QStringLiteral("viewKey")).toString(),
+              QStringLiteral("p:0:2d"));
+    EXPECT_EQ(workspace.documentViews().at(1).toMap()
+                  .value(QStringLiteral("viewKey")).toString(),
+              QStringLiteral("p:1:2d"));
+    EXPECT_TRUE(workspace.documentViews().at(0).toMap()
+                    .value(QStringLiteral("closeable")).toBool());
+    EXPECT_TRUE(workspace.documentViews().at(1).toMap()
+                    .value(QStringLiteral("closeable")).toBool());
+    ASSERT_NE(workspace.sessionAt(0), nullptr);
+    EXPECT_FALSE(workspace.sessionAt(0)->sourcePath().isEmpty());
     EXPECT_EQ(workspace.sessionAt(0), first);
     EXPECT_EQ(workspace.sessionAt(1), second);
     auto* projectsTree = workspace.projectsTree();
@@ -953,6 +1126,7 @@ TEST(Workspace, KeepsProjectsTabsAndPanelStateInSync) {
     projectsTree->toggle(0);
     EXPECT_EQ(workspace.activeIndex(), 0);
     EXPECT_EQ(workspace.currentSession(), first);
+    EXPECT_EQ(workspace.activeDocumentViewKey(), QStringLiteral("p:0:2d"));
     workspace.activateProject(1);
 
     ASSERT_TRUE(workspace.openProject(sourceA + QStringLiteral("/.")).isEmpty());
@@ -967,6 +1141,7 @@ TEST(Workspace, KeepsProjectsTabsAndPanelStateInSync) {
     EXPECT_EQ(workspace.projectCount(), 1);
     EXPECT_EQ(workspace.activeIndex(), 0);
     EXPECT_EQ(workspace.currentSession(), second);
+    EXPECT_EQ(workspace.activeDocumentViewKey(), QStringLiteral("p:1:2d"));
 
     ASSERT_TRUE(workspace.openProject(sourceA).isEmpty());
     EXPECT_EQ(workspace.projectCount(), 2);
@@ -990,8 +1165,963 @@ TEST(Workspace, KeepsProjectsTabsAndPanelStateInSync) {
     workspace.closeProject(0);
     EXPECT_EQ(workspace.projectCount(), 0);
     EXPECT_EQ(workspace.activeIndex(), -1);
+    EXPECT_TRUE(workspace.activeDocumentViewKey().isEmpty());
     EXPECT_FALSE(workspace.currentSession()->hasProject());
     EXPECT_FALSE(workspace.outputVisible());
+}
+
+TEST(Workspace, Closed2DViewDoesNotReopenAcrossProjects) {
+    using easydrc::app::ProjectWorkspace;
+    const auto firstPath = fixture::make_f1("workspace_closed_2d_first");
+    const auto secondPath = fixture::make_f1("workspace_closed_2d_second");
+
+    ProjectWorkspace workspace;
+    ASSERT_TRUE(workspace.openProject(pathString(firstPath)).isEmpty());
+    ASSERT_TRUE(workspace.openProject(pathString(secondPath)).isEmpty());
+    ASSERT_EQ(workspace.projectCount(), 2);
+
+    const QString first2D = documentViewKey(workspace, QStringLiteral("2d"));
+    ASSERT_EQ(first2D, QStringLiteral("p:0:2d"));
+    EXPECT_EQ(workspace.activeDocumentViewKey(), QStringLiteral("p:1:2d"));
+    ASSERT_TRUE(workspace.closeDocumentView(first2D));
+    EXPECT_TRUE(documentViewKey(workspace, QStringLiteral("2d"), {}, 0)
+                    .isEmpty());
+    EXPECT_EQ(documentViewKey(workspace, QStringLiteral("2d"), {}, 1),
+              QStringLiteral("p:1:2d"));
+
+    workspace.activateProject(1);
+    EXPECT_EQ(workspace.activeIndex(), 1);
+    EXPECT_EQ(workspace.activeDocumentViewKey(), QStringLiteral("p:1:2d"));
+    workspace.activateProject(0);
+    EXPECT_EQ(workspace.activeIndex(), 0);
+    EXPECT_TRUE(workspace.activeDocumentViewKey().isEmpty());
+    EXPECT_EQ(workspace.documentViews().size(), 1);
+    EXPECT_TRUE(documentViewKey(workspace, QStringLiteral("2d"), {}, 0)
+                    .isEmpty());
+
+    ASSERT_TRUE(workspace.openProject(pathString(firstPath)).isEmpty());
+    EXPECT_EQ(workspace.projectCount(), 2);
+    EXPECT_EQ(workspace.activeIndex(), 0);
+    EXPECT_TRUE(workspace.activeDocumentViewKey().isEmpty());
+    EXPECT_EQ(workspace.documentViews().size(), 1);
+
+    ASSERT_TRUE(workspace.openDocument2DView(0));
+    EXPECT_EQ(workspace.activeDocumentViewKey(), first2D);
+    EXPECT_EQ(workspace.documentViews().size(), 2);
+}
+
+TEST(Workspace, UnifiedDocumentViewsKeep2DAnd3DVisibleTogether) {
+    using easydrc::app::ProjectWorkspace;
+    const auto path = fixture::make_f1("workspace_unified_views");
+    fixture::fs::copy(path / "steps" / "pcb", path / "steps" / "second",
+                      fixture::fs::copy_options::recursive |
+                          fixture::fs::copy_options::overwrite_existing);
+    ProjectWorkspace workspace;
+    workspace.setBoardModelPersistenceEnabled(false);
+    ASSERT_TRUE(workspace.openProject(pathString(path), QStringLiteral("pcb"))
+                    .isEmpty());
+    auto* session = workspace.currentSession();
+    ASSERT_NE(session, nullptr);
+    QSignalSpy viewsSpy(&workspace, &ProjectWorkspace::documentViewsChanged);
+    ASSERT_EQ(workspace.documentViews().size(), 1);
+    EXPECT_EQ(workspace.documentViews().at(0).toMap()
+                  .value(QStringLiteral("kind")).toString(),
+              QStringLiteral("2d"));
+
+    session->create3DModel();
+    if (session->board3DThicknessRequired())
+        session->submit3DThickness(easydrc::board3d::kDefaultThicknessMm, false);
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            return !session->board3DBusy() && session->board3DReady() &&
+                   !documentViewKey(workspace, QStringLiteral("3d"),
+                                    session->activeBoardModelKey())
+                        .isEmpty();
+        },
+        30000));
+    const auto modelKey = session->activeBoardModelKey();
+    ASSERT_FALSE(modelKey.isEmpty());
+    const auto modelViewKey =
+        documentViewKey(workspace, QStringLiteral("3d"), modelKey);
+    ASSERT_FALSE(modelViewKey.isEmpty());
+    EXPECT_EQ(workspace.activeDocumentViewKey(), modelViewKey);
+
+    const auto assertUnified = [&] {
+        const auto views = workspace.documentViews();
+        ASSERT_EQ(views.size(), 2);
+        EXPECT_EQ(views.at(0).toMap().value(QStringLiteral("kind")).toString(),
+                  QStringLiteral("2d"));
+        EXPECT_EQ(views.at(1).toMap().value(QStringLiteral("kind")).toString(),
+                  QStringLiteral("3d"));
+        EXPECT_EQ(views.at(0).toMap().value(QStringLiteral("viewKey")).toString(),
+                  QStringLiteral("p:0:2d"));
+        EXPECT_EQ(views.at(1).toMap().value(QStringLiteral("viewKey")).toString(),
+                  modelViewKey);
+        for (int index = 0; index < views.size(); ++index) {
+            const auto view = views.at(index).toMap();
+            EXPECT_EQ(view.value(QStringLiteral("session"))
+                          .value<easydrc::app::ProjectSession*>(),
+                      session);
+            EXPECT_TRUE(view.value(QStringLiteral("closeable")).toBool());
+        }
+    };
+    assertUnified();
+    EXPECT_GT(viewsSpy.count(), 0);
+    EXPECT_EQ(workspace.activeDocumentViewKind(), QStringLiteral("3d"));
+    const auto info = session->board3DInfo();
+    EXPECT_GE(info.value(QStringLiteral("texturePixelsPerMm")).toDouble(),
+              easydrc::view::kDefaultPixelsPerMm);
+
+    QSignalSpy activeViewSpy(&workspace,
+                             &ProjectWorkspace::activeDocumentViewChanged);
+    ASSERT_TRUE(workspace.activateDocumentView(QStringLiteral("p:0:2d")));
+    QTRY_COMPARE_WITH_TIMEOUT(workspace.activeDocumentViewKey(),
+                              QStringLiteral("p:0:2d"), 1000);
+    EXPECT_EQ(activeViewSpy.count(), 1);
+    EXPECT_EQ(workspace.activeDocumentViewKind(), QStringLiteral("2d"));
+    const int viewsAfterFocus = viewsSpy.count();
+    assertUnified();
+
+    ASSERT_TRUE(workspace.activateDocumentView(modelViewKey));
+    QTRY_COMPARE_WITH_TIMEOUT(workspace.activeDocumentViewKey(),
+                              modelViewKey, 1000);
+    EXPECT_EQ(activeViewSpy.count(), 2);
+    EXPECT_EQ(viewsSpy.count(), viewsAfterFocus);
+    assertUnified();
+    EXPECT_FALSE(workspace.activateDocumentView(QStringLiteral("missing")));
+    EXPECT_EQ(workspace.activeDocumentViewKey(), modelViewKey);
+
+    session->activateStep(QStringLiteral("second"));
+    EXPECT_EQ(session->activeBoardModelKey(), QString());
+    EXPECT_EQ(workspace.documentViews().size(), 2);
+    EXPECT_TRUE(workspace.activateDocumentView(QStringLiteral("p:0:2d")));
+    ASSERT_TRUE(session->boardModels()->snapshot(modelKey).meshReady);
+
+    session->openBoardModel(modelKey);
+    QTRY_COMPARE_WITH_TIMEOUT(workspace.activeDocumentViewKey(),
+                              modelViewKey, 30000);
+    EXPECT_EQ(session->stepName(), QStringLiteral("pcb"));
+    assertUnified();
+
+    ASSERT_TRUE(workspace.closeDocumentView(modelViewKey));
+    QTRY_COMPARE_WITH_TIMEOUT(workspace.activeDocumentViewKey(),
+                              QStringLiteral("p:0:2d"), 1000);
+    EXPECT_EQ(workspace.projectCount(), 1);
+    EXPECT_EQ(workspace.documentViews().size(), 1);
+    EXPECT_EQ(session->activeBoardModelKey(), modelKey);
+    ASSERT_TRUE(session->boardModels()->snapshot(modelKey).meshReady);
+    EXPECT_NE(rowForKey(session->tree(), modelKey), -1);
+
+    session->openBoardModel(modelKey);
+    QTRY_COMPARE_WITH_TIMEOUT(workspace.activeDocumentViewKey(),
+                              modelViewKey, 30000);
+    assertUnified();
+
+    ASSERT_TRUE(workspace.closeDocumentView(QStringLiteral("p:0:2d")));
+    QTRY_COMPARE_WITH_TIMEOUT(workspace.activeDocumentViewKey(),
+                              modelViewKey, 1000);
+    EXPECT_EQ(workspace.documentViews().size(), 1);
+    ASSERT_TRUE(workspace.openDocument2DView(0));
+    QTRY_COMPARE_WITH_TIMEOUT(workspace.activeDocumentViewKey(),
+                              QStringLiteral("p:0:2d"), 1000);
+    assertUnified();
+
+    session->deleteBoardModel(modelKey);
+    QTRY_COMPARE_WITH_TIMEOUT(workspace.activeDocumentViewKey(),
+                              QStringLiteral("p:0:2d"), 1000);
+    EXPECT_EQ(workspace.documentViews().size(), 1);
+    EXPECT_TRUE(session->activeBoardModelKey().isEmpty());
+}
+
+TEST(Workspace, ClosingViewKeepsModelAndCreateCommandForcesRebuild) {
+    using easydrc::app::ProjectWorkspace;
+    const auto path = fixture::make_f1("workspace_view_lifecycle");
+    ProjectWorkspace workspace;
+    workspace.setBoardModelPersistenceEnabled(false);
+    ASSERT_TRUE(workspace.openProject(pathString(path), QStringLiteral("pcb"))
+                    .isEmpty());
+    auto* session = workspace.currentSession();
+    ASSERT_NE(session, nullptr);
+
+    std::atomic_int buildCalls{0};
+    std::atomic_int surfaceCalls{0};
+    session->boardModels()->setBuildFunctionForTests(
+        [&](const easydrc::board3d::BoardBuildInput& input,
+            const easydrc::board3d::BoardBuildOptions& options,
+            easydrc::board3d::CancelCheck cancelled) {
+            buildCalls.fetch_add(1, std::memory_order_relaxed);
+            return easydrc::board3d::build_board(input, options,
+                                                 std::move(cancelled));
+        });
+    session->boardModels()->setSurfaceFunctionForTests(
+        [&](const easydrc::view::BoardSurfaceInput&,
+            easydrc::board3d::CancelCheck) {
+            surfaceCalls.fetch_add(1, std::memory_order_relaxed);
+            easydrc::view::BoardSurfaceImages result;
+            result.top = QImage(8, 8, QImage::Format_RGBA8888);
+            result.bottom = QImage(8, 8, QImage::Format_RGBA8888);
+            result.top.fill(Qt::darkGreen);
+            result.bottom.fill(Qt::darkBlue);
+            result.size = QSize(8, 8);
+            result.pixelsPerMm = 1.0;
+            result.topAvailable = true;
+            result.bottomAvailable = true;
+            return result;
+        });
+
+    auto* tree = session->tree();
+    ASSERT_TRUE(tree->setExpanded(QStringLiteral("job"), false));
+    ASSERT_TRUE(tree->setExpanded(QStringLiteral("job"), true));
+    ASSERT_TRUE(tree->setExpanded(QStringLiteral("models"), true));
+    session->activateStep(QStringLiteral("pcb"));
+    const auto assertStepSelectionAndExpansion = [&] {
+        const int stepRow = rowForKey(tree, QStringLiteral("step:pcb"));
+        ASSERT_GE(stepRow, 0);
+        EXPECT_TRUE(tree->index(stepRow).data(
+            easydrc::app::ProjectTreeModel::SelectedRole).toBool());
+        const int jobRow = rowForKey(tree, QStringLiteral("job"));
+        ASSERT_GE(jobRow, 0);
+        EXPECT_TRUE(tree->index(jobRow).data(
+            easydrc::app::ProjectTreeModel::ExpandedRole).toBool());
+        const int modelsRow = rowForKey(tree, QStringLiteral("models"));
+        ASSERT_GE(modelsRow, 0);
+        EXPECT_TRUE(tree->index(modelsRow).data(
+            easydrc::app::ProjectTreeModel::ExpandedRole).toBool());
+    };
+
+    session->create3DModel();
+    if (session->board3DThicknessRequired())
+        session->submit3DThickness(easydrc::board3d::kDefaultThicknessMm,
+                                   false);
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            return buildCalls.load(std::memory_order_relaxed) == 1 &&
+                   !session->board3DBusy() && session->board3DReady() &&
+                   !documentViewKey(workspace, QStringLiteral("3d"),
+                                    session->activeBoardModelKey())
+                        .isEmpty();
+        },
+        30000));
+    const QString modelKey = session->activeBoardModelKey();
+    ASSERT_FALSE(modelKey.isEmpty());
+    const QString modelViewKey =
+        documentViewKey(workspace, QStringLiteral("3d"), modelKey);
+    ASSERT_FALSE(modelViewKey.isEmpty());
+    EXPECT_EQ(workspace.activeDocumentViewKey(), modelViewKey);
+    const auto firstMesh = session->boardModels()->activeMesh();
+    ASSERT_NE(firstMesh, nullptr);
+    assertStepSelectionAndExpansion();
+
+    ASSERT_TRUE(workspace.closeDocumentView(modelViewKey));
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            return workspace.activeDocumentViewKey() ==
+                   QStringLiteral("p:0:2d");
+        },
+        1000));
+    EXPECT_EQ(workspace.projectCount(), 1);
+    EXPECT_EQ(buildCalls.load(std::memory_order_relaxed), 1);
+    EXPECT_EQ(surfaceCalls.load(std::memory_order_relaxed), 1);
+    EXPECT_EQ(session->activeBoardModelKey(), modelKey);
+    EXPECT_EQ(session->boardModels()->activeMesh(), firstMesh);
+    ASSERT_TRUE(session->boardModels()->snapshot(modelKey).meshReady);
+    EXPECT_NE(rowForKey(tree, modelKey), -1);
+    assertStepSelectionAndExpansion();
+
+    session->openBoardModel(modelKey);
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            return workspace.activeDocumentViewKey() == modelViewKey;
+        },
+        30000));
+    EXPECT_EQ(buildCalls.load(std::memory_order_relaxed), 1);
+    EXPECT_EQ(surfaceCalls.load(std::memory_order_relaxed), 1);
+    EXPECT_FALSE(session->board3DBusy());
+    EXPECT_EQ(session->boardModels()->activeMesh(), firstMesh);
+    EXPECT_EQ(workspace.documentViews().size(), 2);
+
+    ASSERT_TRUE(workspace.closeDocumentView(modelViewKey));
+    session->activateStep(QStringLiteral("pcb"));
+    assertStepSelectionAndExpansion();
+    session->create3DModel();
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            return buildCalls.load(std::memory_order_relaxed) == 2 &&
+                   !session->board3DBusy() && session->board3DReady() &&
+                   workspace.activeDocumentViewKey() == modelViewKey;
+        },
+        30000));
+    const auto rebuiltMesh = session->boardModels()->activeMesh();
+    ASSERT_NE(rebuiltMesh, nullptr);
+    EXPECT_NE(rebuiltMesh, firstMesh);
+    EXPECT_EQ(workspace.documentViews().size(), 2);
+    assertStepSelectionAndExpansion();
+
+    session->create3DModel();
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            return buildCalls.load(std::memory_order_relaxed) == 3 &&
+                   !session->board3DBusy() && session->board3DReady();
+        },
+        30000));
+    EXPECT_EQ(workspace.documentViews().size(), 2);
+    assertStepSelectionAndExpansion();
+}
+
+TEST(Workspace, MultipleBoardModelsOwnIndependentViewsAndResources) {
+    using easydrc::app::ProjectWorkspace;
+    const auto path = fixture::make_f1("workspace_multiple_board_views");
+    fixture::fs::copy(path / "steps" / "pcb", path / "steps" / "second",
+                      fixture::fs::copy_options::recursive |
+                          fixture::fs::copy_options::overwrite_existing);
+
+    ProjectWorkspace workspace;
+    workspace.setBoardModelPersistenceEnabled(false);
+    ASSERT_TRUE(workspace.openProject(pathString(path), QStringLiteral("pcb"))
+                    .isEmpty());
+    auto* session = workspace.currentSession();
+    ASSERT_NE(session, nullptr);
+
+    session->create3DModel();
+    if (session->board3DThicknessRequired()) {
+        session->submit3DThickness(
+            easydrc::board3d::kDefaultThicknessMm, false);
+    }
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            return !session->board3DBusy() && session->board3DReady() &&
+                   !documentViewKey(workspace, QStringLiteral("3d"),
+                                    session->activeBoardModelKey())
+                        .isEmpty();
+        },
+        30000));
+    const QString firstKey = session->activeBoardModelKey();
+    ASSERT_FALSE(firstKey.isEmpty());
+    const QString firstView =
+        documentViewKey(workspace, QStringLiteral("3d"), firstKey);
+    ASSERT_FALSE(firstView.isEmpty());
+    const auto firstMesh = session->boardModels()->meshFor(firstKey);
+    ASSERT_NE(firstMesh, nullptr);
+    auto* firstPresentation = session->board3DPresentation(firstKey);
+    ASSERT_NE(firstPresentation, nullptr);
+    auto* firstGeometry = firstPresentation->geometry();
+    ASSERT_NE(firstGeometry, nullptr);
+    const auto firstSurfaces = session->boardModels()->surfacesFor(firstKey);
+    ASSERT_TRUE(firstSurfaces.topAvailable);
+    ASSERT_TRUE(firstSurfaces.bottomAvailable);
+
+    session->activateStep(QStringLiteral("second"));
+    ASSERT_EQ(session->stepName(), QStringLiteral("second"));
+    session->create3DModel();
+    if (session->board3DThicknessRequired()) {
+        session->submit3DThickness(
+            easydrc::board3d::kDefaultThicknessMm, false);
+    }
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            return !session->board3DBusy() && session->board3DReady() &&
+                   !documentViewKey(workspace, QStringLiteral("3d"),
+                                    session->activeBoardModelKey())
+                        .isEmpty();
+        },
+        30000));
+    const QString secondKey = session->activeBoardModelKey();
+    ASSERT_FALSE(secondKey.isEmpty());
+    EXPECT_NE(firstKey, secondKey);
+    const QString secondView =
+        documentViewKey(workspace, QStringLiteral("3d"), secondKey);
+    ASSERT_FALSE(secondView.isEmpty());
+    EXPECT_NE(firstView, secondView);
+    EXPECT_EQ(workspace.activeDocumentViewKey(), secondView);
+    EXPECT_EQ(workspace.documentViews().size(), 3);
+
+    const auto secondMesh = session->boardModels()->meshFor(secondKey);
+    ASSERT_NE(secondMesh, nullptr);
+    EXPECT_NE(firstMesh, secondMesh);
+    auto* secondPresentation = session->board3DPresentation(secondKey);
+    ASSERT_NE(secondPresentation, nullptr);
+    auto* secondGeometry = secondPresentation->geometry();
+    ASSERT_NE(secondGeometry, nullptr);
+    EXPECT_NE(firstGeometry, secondGeometry);
+    EXPECT_NE(firstGeometry->boardMesh(), secondGeometry->boardMesh());
+    ASSERT_NE(firstPresentation->topTextureData(), nullptr);
+    ASSERT_NE(secondPresentation->topTextureData(), nullptr);
+    EXPECT_NE(firstPresentation->topTextureData(),
+              secondPresentation->topTextureData());
+    const auto secondSurfaces = session->boardModels()->surfacesFor(secondKey);
+    ASSERT_TRUE(secondSurfaces.topAvailable);
+    ASSERT_TRUE(secondSurfaces.bottomAvailable);
+    EXPECT_NE(firstSurfaces.top.cacheKey(), secondSurfaces.top.cacheKey());
+    EXPECT_EQ(firstPresentation->stepName(), QStringLiteral("pcb"));
+    EXPECT_EQ(secondPresentation->stepName(), QStringLiteral("second"));
+
+    EXPECT_TRUE(session->boardModels()->surfacesFor(firstKey).topAvailable);
+    EXPECT_TRUE(session->boardModels()->surfacesFor(secondKey).topAvailable);
+    EXPECT_NE(firstPresentation->topTextureData(), nullptr);
+    EXPECT_NE(secondPresentation->topTextureData(), nullptr);
+
+    auto* tree = session->tree();
+    ASSERT_TRUE(tree->setExpanded(QStringLiteral("job"), true));
+    ASSERT_TRUE(tree->setExpanded(QStringLiteral("models"), true));
+    const auto assertTreeStable = [&] {
+        const int jobRow = rowForKey(tree, QStringLiteral("job"));
+        const int modelsRow = rowForKey(tree, QStringLiteral("models"));
+        const int stepRow =
+            rowForKey(tree, QStringLiteral("step:second"));
+        const int firstRow = rowForKey(tree, firstKey);
+        const int secondRow = rowForKey(tree, secondKey);
+        ASSERT_GE(jobRow, 0);
+        ASSERT_GE(modelsRow, 0);
+        ASSERT_GE(stepRow, 0);
+        ASSERT_GE(firstRow, 0);
+        ASSERT_GE(secondRow, 0);
+        EXPECT_TRUE(tree->index(jobRow).data(
+            easydrc::app::ProjectTreeModel::ExpandedRole).toBool());
+        EXPECT_TRUE(tree->index(modelsRow).data(
+            easydrc::app::ProjectTreeModel::ExpandedRole).toBool());
+        EXPECT_TRUE(tree->index(stepRow).data(
+            easydrc::app::ProjectTreeModel::SelectedRole).toBool());
+        EXPECT_FALSE(tree->index(firstRow).data(
+            easydrc::app::ProjectTreeModel::SelectedRole).toBool());
+        EXPECT_FALSE(tree->index(secondRow).data(
+            easydrc::app::ProjectTreeModel::SelectedRole).toBool());
+    };
+    assertTreeStable();
+
+    const auto firstInfoBeforeViewClose =
+        session->boardModels()->properties(firstKey);
+    std::atomic_int buildCalls{0};
+    std::atomic_int surfaceCalls{0};
+    session->boardModels()->setBuildFunctionForTests(
+        [&](const easydrc::board3d::BoardBuildInput& input,
+            const easydrc::board3d::BoardBuildOptions& options,
+            easydrc::board3d::CancelCheck cancelled) {
+            buildCalls.fetch_add(1, std::memory_order_relaxed);
+            return easydrc::board3d::build_board(input, options,
+                                                 std::move(cancelled));
+        });
+    session->boardModels()->setSurfaceFunctionForTests(
+        [&](const easydrc::view::BoardSurfaceInput&,
+            easydrc::board3d::CancelCheck) {
+            surfaceCalls.fetch_add(1, std::memory_order_relaxed);
+            easydrc::view::BoardSurfaceImages result;
+            result.top = QImage(8, 8, QImage::Format_RGBA8888);
+            result.bottom = QImage(8, 8, QImage::Format_RGBA8888);
+            result.top.fill(Qt::darkGreen);
+            result.bottom.fill(Qt::darkBlue);
+            result.size = QSize(8, 8);
+            result.pixelsPerMm = 1.0;
+            result.topAvailable = true;
+            result.bottomAvailable = true;
+            return result;
+        });
+
+    ASSERT_TRUE(workspace.closeDocumentView(firstView));
+    EXPECT_EQ(workspace.activeDocumentViewKey(), secondView);
+    EXPECT_EQ(workspace.documentViews().size(), 2);
+    EXPECT_TRUE(documentViewKey(workspace, QStringLiteral("3d"), firstKey)
+                    .isEmpty());
+    EXPECT_EQ(documentViewKey(workspace, QStringLiteral("3d"), secondKey),
+              secondView);
+    EXPECT_EQ(session->boardModels()->meshFor(firstKey), firstMesh);
+    EXPECT_EQ(session->boardModels()->meshFor(secondKey), secondMesh);
+    EXPECT_TRUE(session->boardModels()->snapshot(firstKey).meshReady);
+    EXPECT_TRUE(session->boardModels()->snapshot(secondKey).meshReady);
+    EXPECT_TRUE(session->boardModels()->surfacesFor(firstKey).topAvailable);
+    EXPECT_TRUE(session->boardModels()->surfacesFor(firstKey).bottomAvailable);
+    EXPECT_NE(firstPresentation->geometry(), nullptr);
+    EXPECT_EQ(firstPresentation->geometry()->boardMesh(), firstMesh);
+    EXPECT_NE(firstPresentation->topTextureData(), nullptr);
+    EXPECT_NE(firstPresentation->bottomTextureData(), nullptr);
+    EXPECT_EQ(secondPresentation->geometry(), secondGeometry);
+    EXPECT_EQ(secondPresentation->geometry()->boardMesh(), secondMesh);
+    EXPECT_NE(secondPresentation->topTextureData(), nullptr);
+    EXPECT_NE(secondPresentation->topTextureData(),
+              firstPresentation->topTextureData());
+    assertTreeStable();
+
+    session->boardModels()->documentChanged(1);
+    EXPECT_TRUE(session->boardModels()->snapshot(firstKey).stale);
+    session->openBoardModel(firstKey);
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            return !session->board3DBusy() &&
+                   workspace.activeDocumentViewKey() == firstView &&
+                   session->boardModels()->surfacesFor(firstKey).topAvailable &&
+                   session->boardModels()->surfacesFor(firstKey).bottomAvailable;
+        },
+        30000));
+    EXPECT_EQ(buildCalls.load(std::memory_order_relaxed), 0);
+    EXPECT_EQ(surfaceCalls.load(std::memory_order_relaxed), 0);
+    EXPECT_FALSE(session->board3DBusy());
+    EXPECT_EQ(session->boardModels()->meshFor(firstKey), firstMesh);
+    EXPECT_TRUE(session->boardModels()->snapshot(firstKey).brepReady);
+    const auto firstInfoAfterViewReopen =
+        session->boardModels()->properties(firstKey);
+    EXPECT_EQ(firstInfoAfterViewReopen
+                  .value(QStringLiteral("brepFaceCount"))
+                  .toULongLong(),
+              firstInfoBeforeViewClose
+                  .value(QStringLiteral("brepFaceCount"))
+                  .toULongLong());
+    EXPECT_DOUBLE_EQ(
+        firstInfoAfterViewReopen
+            .value(QStringLiteral("brepVolumeMm3"))
+            .toDouble(),
+        firstInfoBeforeViewClose
+            .value(QStringLiteral("brepVolumeMm3"))
+            .toDouble());
+
+    session->create3DModel();
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            return buildCalls.load(std::memory_order_relaxed) == 1 &&
+                   !session->board3DBusy() && session->board3DReady();
+        },
+        30000));
+    EXPECT_NE(session->boardModels()->meshFor(firstKey), firstMesh);
+    EXPECT_EQ(session->boardModels()->meshFor(secondKey), secondMesh);
+}
+
+TEST(Workspace, Switching3DViewSynchronizesCreateTarget) {
+    using easydrc::app::ProjectWorkspace;
+    const auto path = fixture::make_f1("workspace_switch_model_target");
+    fixture::fs::copy(path / "steps" / "pcb", path / "steps" / "second",
+                      fixture::fs::copy_options::recursive |
+                          fixture::fs::copy_options::overwrite_existing);
+
+    ProjectWorkspace workspace;
+    workspace.setBoardModelPersistenceEnabled(false);
+    ASSERT_TRUE(workspace.openProject(pathString(path), QStringLiteral("pcb"))
+                    .isEmpty());
+    auto* session = workspace.currentSession();
+    ASSERT_NE(session, nullptr);
+
+    const auto buildStep = [&](const QString& stepName) {
+        session->activateStep(stepName);
+        session->create3DModel();
+        if (session->board3DThicknessRequired()) {
+            session->submit3DThickness(
+                easydrc::board3d::kDefaultThicknessMm, false);
+        }
+        EXPECT_TRUE(QTest::qWaitFor(
+            [&] {
+                return !session->board3DBusy() && session->board3DReady() &&
+                       !documentViewKey(
+                            workspace, QStringLiteral("3d"),
+                            session->activeBoardModelKey())
+                            .isEmpty();
+            },
+            30000));
+        return session->activeBoardModelKey();
+    };
+
+    const QString firstKey = buildStep(QStringLiteral("pcb"));
+    ASSERT_FALSE(firstKey.isEmpty());
+    const QString firstView =
+        documentViewKey(workspace, QStringLiteral("3d"), firstKey);
+    ASSERT_FALSE(firstView.isEmpty());
+    const QString secondKey = buildStep(QStringLiteral("second"));
+    ASSERT_FALSE(secondKey.isEmpty());
+    ASSERT_NE(firstKey, secondKey);
+    const QString secondView =
+        documentViewKey(workspace, QStringLiteral("3d"), secondKey);
+    ASSERT_FALSE(secondView.isEmpty());
+    ASSERT_EQ(workspace.activeDocumentViewKey(), secondView);
+
+    ASSERT_TRUE(workspace.activateDocumentView(firstView));
+    EXPECT_EQ(session->stepName(), QStringLiteral("pcb"));
+    EXPECT_EQ(session->activeBoardModelKey(), firstKey);
+    EXPECT_EQ(workspace.activeDocumentViewKey(), firstView);
+
+    // Selecting an existing preferred 3D View must restore both its model and
+    // Step without changing the project-tree selection path.
+    session->activateStep(QStringLiteral("second"));
+    ASSERT_EQ(session->stepName(), QStringLiteral("second"));
+    workspace.activateProject(0);
+    EXPECT_EQ(session->stepName(), QStringLiteral("pcb"));
+    EXPECT_EQ(session->activeBoardModelKey(), firstKey);
+    EXPECT_EQ(workspace.activeDocumentViewKey(), firstView);
+
+    auto* tree = session->tree();
+    ASSERT_TRUE(tree->setExpanded(QStringLiteral("job"), true));
+    ASSERT_TRUE(tree->setExpanded(QStringLiteral("models"), true));
+    const int firstRow = rowForKey(tree, firstKey);
+    const int secondRow = rowForKey(tree, secondKey);
+    ASSERT_GE(firstRow, 0);
+    ASSERT_GE(secondRow, 0);
+    EXPECT_FALSE(tree->index(firstRow)
+                     .data(easydrc::app::ProjectTreeModel::SelectedRole)
+                     .toBool());
+    EXPECT_FALSE(tree->index(secondRow)
+                     .data(easydrc::app::ProjectTreeModel::SelectedRole)
+                     .toBool());
+
+    const auto firstMesh = session->boardModels()->meshFor(firstKey);
+    const auto secondMesh = session->boardModels()->meshFor(secondKey);
+    ASSERT_NE(firstMesh, nullptr);
+    ASSERT_NE(secondMesh, nullptr);
+    std::atomic_int buildCalls{0};
+    session->boardModels()->setBuildFunctionForTests(
+        [&](const easydrc::board3d::BoardBuildInput& input,
+            const easydrc::board3d::BoardBuildOptions& options,
+            easydrc::board3d::CancelCheck cancelled) {
+            buildCalls.fetch_add(1, std::memory_order_relaxed);
+            return easydrc::board3d::build_board(input, options,
+                                                 std::move(cancelled));
+        });
+
+    session->create3DModel();
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            return buildCalls.load(std::memory_order_relaxed) == 1 &&
+                   !session->board3DBusy() && session->board3DReady();
+        },
+        30000));
+    EXPECT_EQ(session->stepName(), QStringLiteral("pcb"));
+    EXPECT_EQ(session->activeBoardModelKey(), firstKey);
+    EXPECT_EQ(workspace.activeDocumentViewKey(), firstView);
+    EXPECT_NE(session->boardModels()->meshFor(firstKey), firstMesh);
+    EXPECT_EQ(session->boardModels()->meshFor(secondKey), secondMesh);
+    EXPECT_FALSE(tree->index(firstRow)
+                     .data(easydrc::app::ProjectTreeModel::SelectedRole)
+                     .toBool());
+    EXPECT_FALSE(tree->index(secondRow)
+                     .data(easydrc::app::ProjectTreeModel::SelectedRole)
+                     .toBool());
+}
+
+TEST(Workspace, BackgroundModelCompletionAfterProjectRoundTripDoesNotStealFocus) {
+    using easydrc::app::ProjectWorkspace;
+    const auto firstPath = fixture::make_f1("workspace_background_first");
+    const auto secondPath = fixture::make_f1("workspace_background_second");
+
+    ProjectWorkspace workspace;
+    workspace.setBoardModelPersistenceEnabled(false);
+    ASSERT_TRUE(workspace.openProject(pathString(firstPath)).isEmpty());
+    ASSERT_TRUE(workspace.openProject(pathString(secondPath)).isEmpty());
+    ASSERT_EQ(workspace.projectCount(), 2);
+    auto* firstSession = workspace.sessionAt(0);
+    auto* secondSession = workspace.sessionAt(1);
+    ASSERT_NE(firstSession, nullptr);
+    ASSERT_NE(secondSession, nullptr);
+
+    std::mutex gateMutex;
+    std::condition_variable gate;
+    bool buildEntered = false;
+    bool releaseBuild = false;
+    const auto release = qScopeGuard([&] {
+        {
+            const std::lock_guard lock(gateMutex);
+            releaseBuild = true;
+        }
+        gate.notify_all();
+    });
+    firstSession->boardModels()->setBuildFunctionForTests(
+        [&](const easydrc::board3d::BoardBuildInput& input,
+            const easydrc::board3d::BoardBuildOptions& options,
+            easydrc::board3d::CancelCheck cancelled) {
+            {
+                std::unique_lock lock(gateMutex);
+                buildEntered = true;
+                gate.notify_all();
+                gate.wait(lock, [&] {
+                    return releaseBuild || (cancelled && cancelled());
+                });
+            }
+            return easydrc::board3d::build_board(input, options,
+                                                 std::move(cancelled));
+        });
+    firstSession->boardModels()->setSurfaceFunctionForTests(
+        [](const easydrc::view::BoardSurfaceInput&,
+           easydrc::board3d::CancelCheck) {
+            easydrc::view::BoardSurfaceImages result;
+            result.top = QImage(4, 4, QImage::Format_RGBA8888);
+            result.bottom = QImage(4, 4, QImage::Format_RGBA8888);
+            result.top.fill(Qt::darkGreen);
+            result.bottom.fill(Qt::darkBlue);
+            result.size = QSize(4, 4);
+            result.pixelsPerMm = 1.0;
+            result.topAvailable = true;
+            result.bottomAvailable = true;
+            return result;
+        });
+    workspace.activateProject(0);
+    const QString second2D =
+        documentViewKey(workspace, QStringLiteral("2d"), {}, 1);
+    ASSERT_EQ(second2D, QStringLiteral("p:1:2d"));
+    firstSession->create3DModel();
+    if (firstSession->board3DThicknessRequired()) {
+        firstSession->submit3DThickness(
+            easydrc::board3d::kDefaultThicknessMm, false);
+    }
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            const std::lock_guard lock(gateMutex);
+            return buildEntered;
+        },
+        5000));
+
+    workspace.activateProject(1);
+    EXPECT_EQ(workspace.currentSession(), secondSession);
+    EXPECT_EQ(workspace.activeDocumentViewKey(), second2D);
+    workspace.activateProject(0);
+    EXPECT_EQ(workspace.currentSession(), firstSession);
+    EXPECT_EQ(workspace.activeDocumentViewKey(), QStringLiteral("p:0:2d"));
+    {
+        const std::lock_guard lock(gateMutex);
+        releaseBuild = true;
+    }
+    gate.notify_all();
+
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            if (firstSession->board3DBusy() ||
+                !firstSession->board3DReady()) {
+                return false;
+            }
+            for (const auto& model :
+                 firstSession->boardModels()->snapshots()) {
+                if (model.meshReady &&
+                    !documentViewKey(workspace, QStringLiteral("3d"),
+                                     model.key)
+                         .isEmpty()) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        30000));
+    const auto firstModels = firstSession->boardModels()->snapshots();
+    ASSERT_EQ(firstModels.size(), 1);
+    const QString firstModelKey = firstModels.front().key;
+    const QString firstView =
+        documentViewKey(workspace, QStringLiteral("3d"), firstModelKey);
+    ASSERT_FALSE(firstView.isEmpty());
+    EXPECT_TRUE(firstSession->boardModels()
+                    ->properties(firstModelKey)
+                    .value(QStringLiteral("textureCached"))
+                    .toBool());
+    EXPECT_TRUE(firstSession->boardModels()
+                    ->surfacesFor(firstModelKey)
+                    .topAvailable);
+    auto* firstPresentation =
+        firstSession->board3DPresentation(firstModelKey);
+    ASSERT_NE(firstPresentation, nullptr);
+    EXPECT_NE(firstPresentation->topTextureData(), nullptr);
+    EXPECT_NE(firstPresentation->bottomTextureData(), nullptr);
+    EXPECT_EQ(workspace.activeIndex(), 0);
+    EXPECT_EQ(workspace.currentSession(), firstSession);
+    EXPECT_EQ(workspace.activeDocumentViewKey(), QStringLiteral("p:0:2d"));
+    EXPECT_TRUE(firstSession->activeBoardModelKey().isEmpty());
+    EXPECT_NE(rowForKey(firstSession->tree(), firstModelKey), -1);
+    const int firstModelRow =
+        rowForKey(firstSession->tree(), firstModelKey);
+    ASSERT_GE(firstModelRow, 0);
+    EXPECT_FALSE(firstSession->tree()
+                     ->index(firstModelRow)
+                     .data(easydrc::app::ProjectTreeModel::SelectedRole)
+                     .toBool());
+
+    const int firstStepRow =
+        rowForKey(firstSession->tree(), QStringLiteral("step:pcb"));
+    ASSERT_GE(firstStepRow, 0);
+    EXPECT_TRUE(firstSession->tree()
+                    ->index(firstStepRow)
+                    .data(easydrc::app::ProjectTreeModel::SelectedRole)
+                    .toBool());
+}
+
+TEST(Workspace, BackgroundModelCompletionAfterOpeningProjectDoesNotStealFocus) {
+    using easydrc::app::ProjectWorkspace;
+    const auto firstPath = fixture::make_f1("workspace_background_open_first");
+    const auto secondPath = fixture::make_f1("workspace_background_open_second");
+
+    ProjectWorkspace workspace;
+    workspace.setBoardModelPersistenceEnabled(false);
+    ASSERT_TRUE(workspace.openProject(pathString(firstPath)).isEmpty());
+    auto* firstSession = workspace.currentSession();
+    ASSERT_NE(firstSession, nullptr);
+
+    std::mutex gateMutex;
+    std::condition_variable gate;
+    bool buildEntered = false;
+    bool releaseBuild = false;
+    const auto release = qScopeGuard([&] {
+        {
+            const std::lock_guard lock(gateMutex);
+            releaseBuild = true;
+        }
+        gate.notify_all();
+    });
+    firstSession->boardModels()->setBuildFunctionForTests(
+        [&](const easydrc::board3d::BoardBuildInput& input,
+            const easydrc::board3d::BoardBuildOptions& options,
+            easydrc::board3d::CancelCheck cancelled) {
+            {
+                std::unique_lock lock(gateMutex);
+                buildEntered = true;
+                gate.notify_all();
+                gate.wait(lock, [&] {
+                    return releaseBuild || (cancelled && cancelled());
+                });
+            }
+            return easydrc::board3d::build_board(input, options,
+                                                 std::move(cancelled));
+        });
+
+    firstSession->create3DModel();
+    if (firstSession->board3DThicknessRequired()) {
+        firstSession->submit3DThickness(
+            easydrc::board3d::kDefaultThicknessMm, false);
+    }
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            const std::lock_guard lock(gateMutex);
+            return buildEntered;
+        },
+        5000));
+
+    ASSERT_TRUE(workspace.openProject(pathString(secondPath)).isEmpty());
+    auto* secondSession = workspace.currentSession();
+    ASSERT_NE(secondSession, nullptr);
+    const QString second2D =
+        documentViewKey(workspace, QStringLiteral("2d"), {}, 1);
+    ASSERT_EQ(second2D, QStringLiteral("p:1:2d"));
+
+    {
+        const std::lock_guard lock(gateMutex);
+        releaseBuild = true;
+    }
+    gate.notify_all();
+
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            if (firstSession->board3DBusy() ||
+                !firstSession->board3DReady()) {
+                return false;
+            }
+            for (const auto& model :
+                 firstSession->boardModels()->snapshots()) {
+                if (model.meshReady &&
+                    !documentViewKey(workspace, QStringLiteral("3d"),
+                                     model.key)
+                         .isEmpty()) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        30000));
+    const auto models = firstSession->boardModels()->snapshots();
+    ASSERT_EQ(models.size(), 1);
+    const QString modelKey = models.front().key;
+    ASSERT_FALSE(documentViewKey(workspace, QStringLiteral("3d"), modelKey)
+                     .isEmpty());
+    EXPECT_EQ(workspace.activeIndex(), 1);
+    EXPECT_EQ(workspace.currentSession(), secondSession);
+    EXPECT_EQ(workspace.activeDocumentViewKey(), second2D);
+    EXPECT_TRUE(firstSession->activeBoardModelKey().isEmpty());
+    const int modelRow = rowForKey(firstSession->tree(), modelKey);
+    ASSERT_GE(modelRow, 0);
+    EXPECT_FALSE(firstSession->tree()
+                     ->index(modelRow)
+                     .data(easydrc::app::ProjectTreeModel::SelectedRole)
+                     .toBool());
+}
+
+TEST(Workspace, BackgroundModelCompletionAfterStepRoundTripDoesNotStealFocus) {
+    using easydrc::app::ProjectWorkspace;
+    const auto path = fixture::make_f1("workspace_background_step_round_trip");
+    fixture::fs::copy(path / "steps" / "pcb", path / "steps" / "second",
+                      fixture::fs::copy_options::recursive |
+                          fixture::fs::copy_options::overwrite_existing);
+
+    ProjectWorkspace workspace;
+    workspace.setBoardModelPersistenceEnabled(false);
+    ASSERT_TRUE(workspace.openProject(pathString(path), QStringLiteral("pcb"))
+                    .isEmpty());
+    auto* session = workspace.currentSession();
+    ASSERT_NE(session, nullptr);
+
+    std::mutex gateMutex;
+    std::condition_variable gate;
+    bool buildEntered = false;
+    bool releaseBuild = false;
+    const auto release = qScopeGuard([&] {
+        {
+            const std::lock_guard lock(gateMutex);
+            releaseBuild = true;
+        }
+        gate.notify_all();
+    });
+    session->boardModels()->setBuildFunctionForTests(
+        [&](const easydrc::board3d::BoardBuildInput& input,
+            const easydrc::board3d::BoardBuildOptions& options,
+            easydrc::board3d::CancelCheck cancelled) {
+            {
+                std::unique_lock lock(gateMutex);
+                buildEntered = true;
+                gate.notify_all();
+                gate.wait(lock, [&] {
+                    return releaseBuild || (cancelled && cancelled());
+                });
+            }
+            return easydrc::board3d::build_board(input, options,
+                                                 std::move(cancelled));
+        });
+
+    session->create3DModel();
+    if (session->board3DThicknessRequired()) {
+        session->submit3DThickness(
+            easydrc::board3d::kDefaultThicknessMm, false);
+    }
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            const std::lock_guard lock(gateMutex);
+            return buildEntered;
+        },
+        5000));
+
+    session->activateStep(QStringLiteral("second"));
+    session->activateStep(QStringLiteral("pcb"));
+    ASSERT_EQ(session->stepName(), QStringLiteral("pcb"));
+
+    {
+        const std::lock_guard lock(gateMutex);
+        releaseBuild = true;
+    }
+    gate.notify_all();
+
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            if (session->board3DBusy() || !session->board3DReady())
+                return false;
+            const auto models = session->boardModels()->snapshots();
+            return models.size() == 1 &&
+                   !documentViewKey(workspace, QStringLiteral("3d"),
+                                    models.front().key)
+                        .isEmpty();
+        },
+        30000));
+    const auto models = session->boardModels()->snapshots();
+    ASSERT_EQ(models.size(), 1);
+    EXPECT_EQ(workspace.activeDocumentViewKey(), QStringLiteral("p:0:2d"));
+    EXPECT_TRUE(session->activeBoardModelKey().isEmpty());
+    EXPECT_EQ(session->stepName(), QStringLiteral("pcb"));
+    const int modelRow = rowForKey(session->tree(), models.front().key);
+    ASSERT_GE(modelRow, 0);
+    EXPECT_FALSE(session->tree()
+                     ->index(modelRow)
+                     .data(easydrc::app::ProjectTreeModel::SelectedRole)
+                     .toBool());
+    const int stepRow =
+        rowForKey(session->tree(), QStringLiteral("step:pcb"));
+    ASSERT_GE(stepRow, 0);
+    EXPECT_TRUE(session->tree()
+                    ->index(stepRow)
+                    .data(easydrc::app::ProjectTreeModel::SelectedRole)
+                    .toBool());
 }
 
 TEST(Workspace, ClosingBusyProjectDoesNotEmitAfterDestruction) {
@@ -1092,10 +2222,14 @@ TEST(Shell, QmlShellLoadsPureQmlStructure) {
     EXPECT_TRUE(window->property("workspace").isValid());
     const char* const objectNames[] = {
         "projectDock",      "outputDock",       "documentArea",     "documentTabs",
+        "documentTabsBar",
         "dfmManager",       "dfmResults",       "displayUnit",      "closeProject",
         "fileMenu",         "viewMenu",         "helpMenu",         "openDirectory",
         "projectDockAction", "outputDockAction", "outputTabs",       "dfmFindings",
-        "documentViews",    "layerPanel",
+        "documentViews",    "layerPanel",       "tileLayoutMenu",   "tileLayoutAuto",
+        "tileLayoutHorizontal", "tileLayoutVertical", "board3DContextMenu",
+        "toolsMenu", "exportCurrent3DModelStep", "board3DStepExportDialog",
+        "exportBoard3DStep", "projectPanel",
     };
     for (const char* name : objectNames)
         EXPECT_NE(window->findChild<QObject*>(name), nullptr) << name;
@@ -1110,11 +2244,83 @@ TEST(Shell, QmlShellLoadsPureQmlStructure) {
     ASSERT_NE(documentTabs, nullptr);
     EXPECT_EQ(documentTabs->property("count").toInt(), 2);
     EXPECT_EQ(documentTabs->property("currentIndex").toInt(), 1);
+    auto* boardContextMenu =
+        window->findChild<QObject*>(QStringLiteral("board3DContextMenu"));
+    ASSERT_NE(boardContextMenu, nullptr);
+    for (auto* child : boardContextMenu->findChildren<QObject*>()) {
+        EXPECT_NE(child->property("text").toString(),
+                  QStringLiteral("重新生成"));
+    }
 
     auto* firstSession = workspace.sessionAt(0);
     auto* secondSession = workspace.sessionAt(1);
     ASSERT_NE(firstSession, nullptr);
     ASSERT_NE(secondSession, nullptr);
+    auto* documentTabsBar =
+        window->findChild<QObject*>(QStringLiteral("documentTabsBar"));
+    ASSERT_NE(documentTabsBar, nullptr);
+    QVariantMap modelTab;
+    modelTab.insert(QStringLiteral("kind"), QStringLiteral("3d"));
+    modelTab.insert(QStringLiteral("stepName"), QStringLiteral("saved-step"));
+    modelTab.insert(QStringLiteral("session"),
+                    QVariant::fromValue(firstSession));
+    QVariant modelTitle;
+    ASSERT_TRUE(QMetaObject::invokeMethod(
+        documentTabsBar, "viewTitle", Qt::DirectConnection,
+        Q_RETURN_ARG(QVariant, modelTitle),
+        Q_ARG(QVariant, QVariant::fromValue(modelTab))));
+    EXPECT_EQ(modelTitle.toString(),
+              firstSession->jobName() +
+                  QStringLiteral(" · 3D · saved-step"));
+    window->show();
+    ASSERT_TRUE(QTest::qWaitForWindowExposed(window, 5000));
+    auto* activeTree = secondSession->tree();
+    const int selectedStepRow = rowForKey(activeTree, QStringLiteral("step:pcb"));
+    ASSERT_GE(selectedStepRow, 0);
+    EXPECT_TRUE(activeTree->index(selectedStepRow).data(
+        easydrc::app::ProjectTreeModel::SelectedRole).toBool());
+    QQuickItem* componentsRow = nullptr;
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        componentsRow = visualItem(window->contentItem(),
+                                   QStringLiteral("projectTreeRow_components"));
+        return componentsRow != nullptr;
+    }, 5000));
+    ASSERT_TRUE(componentsRow != nullptr);
+    const QPointF componentsArrow =
+        componentsRow->mapToScene(QPointF(36, componentsRow->height() / 2.0));
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                      componentsArrow.toPoint());
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        const int row = rowForKey(activeTree, QStringLiteral("components"));
+        return row >= 0 &&
+               activeTree->index(row).data(
+                   easydrc::app::ProjectTreeModel::ExpandedRole).toBool();
+    }, 2000));
+    QTest::qWait(80);
+    const int expandedComponents =
+        rowForKey(activeTree, QStringLiteral("components"));
+    ASSERT_GE(expandedComponents, 0);
+    EXPECT_TRUE(activeTree->index(expandedComponents).data(
+        easydrc::app::ProjectTreeModel::ExpandedRole).toBool());
+    const int selectedStepAfterExpand =
+        rowForKey(activeTree, QStringLiteral("step:pcb"));
+    ASSERT_GE(selectedStepAfterExpand, 0);
+    EXPECT_TRUE(activeTree->index(selectedStepAfterExpand).data(
+        easydrc::app::ProjectTreeModel::SelectedRole).toBool());
+    workspace.activateProject(0);
+    workspace.activateProject(1);
+    QCoreApplication::processEvents();
+    const int componentsAfterSwitch =
+        rowForKey(activeTree, QStringLiteral("components"));
+    ASSERT_GE(componentsAfterSwitch, 0);
+    EXPECT_TRUE(activeTree->index(componentsAfterSwitch).data(
+        easydrc::app::ProjectTreeModel::ExpandedRole).toBool());
+    const int stepAfterSwitch =
+        rowForKey(activeTree, QStringLiteral("step:pcb"));
+    ASSERT_GE(stepAfterSwitch, 0);
+    EXPECT_TRUE(activeTree->index(stepAfterSwitch).data(
+        easydrc::app::ProjectTreeModel::SelectedRole).toBool());
+
     auto* documentViewLayout = qobject_cast<QQuickItem*>(documentViews);
     ASSERT_NE(documentViewLayout, nullptr);
     QQuickItem* firstView = nullptr;
@@ -1122,9 +2328,9 @@ TEST(Shell, QmlShellLoadsPureQmlStructure) {
     Canvas* firstBoard = nullptr;
     Canvas* secondBoard = nullptr;
     for (auto* host : documentViewLayout->childItems()) {
-        auto* view = visualItem(host, QStringLiteral("documentView_0"));
+        auto* view = visualItem(host, QStringLiteral("documentView_2d_0"));
         if (!view)
-            view = visualItem(host, QStringLiteral("documentView_1"));
+            view = visualItem(host, QStringLiteral("documentView_2d_1"));
         if (!view)
             continue;
         auto* session = view->property("session").value<easydrc::app::ProjectSession*>();
@@ -1177,8 +2383,13 @@ TEST(Shell, QmlShellLoadsPureQmlStructure) {
     secondSession->setUnit(QStringLiteral("inch"));
     auto* displayUnit = window->findChild<QObject*>(QStringLiteral("displayUnit"));
     ASSERT_NE(displayUnit, nullptr);
-    workspace.activateProject(1);
-    QCoreApplication::processEvents();
+    QQuickItem* secondTab = nullptr;
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        secondTab = visualItem(window->contentItem(), QStringLiteral("documentTab_1"));
+        return secondTab != nullptr;
+    }, 5000));
+    ASSERT_TRUE(QMetaObject::invokeMethod(secondTab, "clicked", Qt::DirectConnection));
+    ASSERT_TRUE(QTest::qWaitFor([&] { return workspace.activeIndex() == 1; }));
     EXPECT_EQ(displayUnit->property("currentIndex").toInt(), 2);
     workspace.activateProject(0);
     QCoreApplication::processEvents();
@@ -1219,6 +2430,93 @@ TEST(Shell, QmlShellLoadsPureQmlStructure) {
     ASSERT_TRUE(QTest::qWaitFor([&] { return outputAction->property("checked").toBool(); }));
     workspace.setOutputVisible(false);
     ASSERT_TRUE(QTest::qWaitFor([&] { return !outputAction->property("checked").toBool(); }));
+
+    EXPECT_EQ(window->findChild<QObject*>(QStringLiteral("focus2DView")),
+              nullptr);
+    EXPECT_EQ(window->findChild<QObject*>(QStringLiteral("focus3DView")),
+              nullptr);
+    auto* autoTileAction =
+        window->findChild<QObject*>(QStringLiteral("tileLayoutAuto"));
+    auto* horizontalTileAction =
+        window->findChild<QObject*>(QStringLiteral("tileLayoutHorizontal"));
+    auto* verticalTileAction =
+        window->findChild<QObject*>(QStringLiteral("tileLayoutVertical"));
+    ASSERT_NE(autoTileAction, nullptr);
+    ASSERT_NE(horizontalTileAction, nullptr);
+    ASSERT_NE(verticalTileAction, nullptr);
+    EXPECT_TRUE(autoTileAction->property("checked").toBool());
+    ASSERT_TRUE(QMetaObject::invokeMethod(horizontalTileAction, "trigger",
+                                          Qt::DirectConnection));
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        return workspace.tileLayout() == QStringLiteral("horizontal") &&
+               documentViews->property("rows").toInt() == 1 &&
+               documentViews->property("columns").toInt() == 2;
+    }, 2000));
+    EXPECT_TRUE(horizontalTileAction->property("checked").toBool());
+    EXPECT_FALSE(autoTileAction->property("checked").toBool());
+    for (int repeat = 0; repeat < 3; ++repeat) {
+        ASSERT_TRUE(QMetaObject::invokeMethod(
+            horizontalTileAction, "trigger", Qt::DirectConnection));
+    }
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        const QObject* actions[] = {
+            autoTileAction, horizontalTileAction, verticalTileAction};
+        int checked = 0;
+        for (const auto* action : actions)
+            checked += action->property("checked").toBool() ? 1 : 0;
+        return checked == 1 &&
+               horizontalTileAction->property("checked").toBool() &&
+               workspace.tileLayout() == QStringLiteral("horizontal");
+    }, 2000));
+    ASSERT_TRUE(QMetaObject::invokeMethod(verticalTileAction, "trigger",
+                                          Qt::DirectConnection));
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        return workspace.tileLayout() == QStringLiteral("vertical") &&
+               documentViews->property("rows").toInt() == 2 &&
+               documentViews->property("columns").toInt() == 1;
+    }, 2000));
+    EXPECT_TRUE(verticalTileAction->property("checked").toBool());
+    ASSERT_TRUE(QMetaObject::invokeMethod(verticalTileAction, "trigger",
+                                          Qt::DirectConnection));
+    ASSERT_TRUE(QMetaObject::invokeMethod(verticalTileAction, "trigger",
+                                          Qt::DirectConnection));
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        return verticalTileAction->property("checked").toBool() &&
+               !horizontalTileAction->property("checked").toBool() &&
+               !autoTileAction->property("checked").toBool() &&
+               workspace.tileLayout() == QStringLiteral("vertical");
+    }, 2000));
+    ASSERT_TRUE(QMetaObject::invokeMethod(autoTileAction, "trigger",
+                                          Qt::DirectConnection));
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        return workspace.tileLayout() == QStringLiteral("auto") &&
+               documentViews->property("columns").toInt() == 2;
+    }, 2000));
+
+    QQuickItem* closeSecondTab = nullptr;
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        closeSecondTab = visualItem(window->contentItem(),
+                                    QStringLiteral("documentTabClose_1"));
+        return closeSecondTab != nullptr;
+    }, 5000));
+    EXPECT_TRUE(closeSecondTab->isVisible());
+    ASSERT_TRUE(QMetaObject::invokeMethod(closeSecondTab, "clicked",
+                                          Qt::DirectConnection));
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        return workspace.projectCount() == 2 &&
+               workspace.documentViews().size() == 1;
+    }, 5000));
+    EXPECT_EQ(workspace.currentSession(), firstSession);
+    EXPECT_NE(workspace.sessionAt(1), nullptr);
+    EXPECT_EQ(documentTabs->property("count").toInt(), 1);
+    EXPECT_EQ(documentViews->property("columns").toInt(), 1);
+
+    ASSERT_TRUE(workspace.openDocument2DView(1));
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        return workspace.activeIndex() == 1 &&
+               documentTabs->property("count").toInt() == 2;
+    }, 2000));
+    EXPECT_EQ(workspace.currentSession(), secondSession);
 }
 
 int main(int argc,char** argv) {
@@ -1227,4 +2525,1611 @@ int main(int argc,char** argv) {
     easydrc::app::registerQmlTypes();
     testing::InitGoogleTest(&argc,argv);
     return RUN_ALL_TESTS();
+}
+
+TEST(Board3DTree, CreatedModelStaysExpandedSelectedAcrossReopenRebuildAndDelete) {
+    const auto root = fixture::make_f1("board3d_tree_management");
+    auto document = std::make_shared<edb::PcbDocument>();
+    const auto imported = easydrc::io::import_odb_directory(*document, root);
+    ASSERT_TRUE(imported.ok) << imported.error;
+    const auto step = document->current_root_step();
+    ASSERT_TRUE(step.valid());
+
+    easydrc::app::ProjectSession session(
+        document, step, QStringLiteral("tree"), pathString(root), QStringLiteral("top"));
+    session.setBoardModelPersistenceEnabled(false);
+    session.create3DModel();
+    if (session.board3DThicknessRequired())
+        session.submit3DThickness(easydrc::board3d::kDefaultThicknessMm, true);
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] { return !session.board3DBusy() && session.board3DReady(); }, 30000));
+
+    auto* tree = session.tree();
+    const QString modelKey = session.activeBoardModelKey();
+    ASSERT_FALSE(modelKey.isEmpty());
+    const int activeStepRow = rowForKey(tree, QStringLiteral("step:pcb"));
+    ASSERT_GE(activeStepRow, 0);
+    EXPECT_TRUE(tree->index(activeStepRow).data(
+        easydrc::app::ProjectTreeModel::SelectedRole).toBool());
+    const int jobRow = rowForKey(tree, QStringLiteral("job"));
+    ASSERT_GE(jobRow, 0);
+    EXPECT_TRUE(tree->index(jobRow).data(
+        easydrc::app::ProjectTreeModel::ExpandedRole).toBool());
+    const int modelsRow = rowForKey(tree, QStringLiteral("models"));
+    ASSERT_GE(modelsRow, 0);
+    EXPECT_TRUE(tree->index(modelsRow).data(
+        easydrc::app::ProjectTreeModel::ExpandedRole).toBool());
+    session.openBoardModel(modelKey);
+    auto* presentation = session.board3DPresentation(modelKey);
+    ASSERT_NE(presentation, nullptr);
+    ASSERT_NE(presentation->topTextureData(), nullptr);
+    ASSERT_NE(presentation->bottomTextureData(), nullptr);
+    QSignalSpy textureSpy(
+        presentation,
+        &easydrc::app::Board3DModelPresentation::textureChanged);
+    QSignalSpy geometrySpy(
+        presentation,
+        &easydrc::app::Board3DModelPresentation::geometryChanged);
+    EXPECT_EQ(session.board3DPresentation(modelKey), presentation);
+    EXPECT_EQ(textureSpy.count(), 0);
+    EXPECT_EQ(geometrySpy.count(), 0);
+    const auto initialInfo = session.board3DInfo();
+    EXPECT_TRUE(initialInfo.value(QStringLiteral("textureAttempted")).toBool());
+    EXPECT_EQ(presentation->topTextureAvailable() &&
+                  presentation->bottomTextureAvailable(),
+              initialInfo.value(QStringLiteral("textureAvailable")).toBool());
+    EXPECT_TRUE(initialInfo.value(QStringLiteral("brepPresent")).toBool());
+    EXPECT_TRUE(initialInfo.value(QStringLiteral("brepValid")).toBool());
+    EXPECT_TRUE(initialInfo.value(QStringLiteral("brepClosed")).toBool());
+    EXPECT_TRUE(initialInfo.value(QStringLiteral("brepReady")).toBool());
+    EXPECT_GT(initialInfo.value(QStringLiteral("brepSolidCount")).toULongLong(), 0u);
+    EXPECT_GT(initialInfo.value(QStringLiteral("brepFaceCount")).toULongLong(), 0u);
+    EXPECT_GT(initialInfo.value(QStringLiteral("brepVolumeMm3")).toDouble(), 0.0);
+    EXPECT_GT(initialInfo.value(QStringLiteral("brepSurfaceAreaMm2")).toDouble(), 0.0);
+    const auto assertVisibleSelection = [&] {
+        const int jobRow = rowForKey(tree, QStringLiteral("job"));
+        ASSERT_GE(jobRow, 0);
+        EXPECT_TRUE(tree->index(jobRow).data(
+            easydrc::app::ProjectTreeModel::ExpandedRole).toBool());
+        const int groupRow = rowForKey(tree, QStringLiteral("models"));
+        ASSERT_GE(groupRow, 0);
+        EXPECT_TRUE(tree->index(groupRow).data(
+            easydrc::app::ProjectTreeModel::ExpandedRole).toBool());
+        const int modelRow = rowForKey(tree, modelKey);
+        ASSERT_GE(modelRow, 0);
+        EXPECT_TRUE(tree->index(modelRow).data(
+            easydrc::app::ProjectTreeModel::BadgeRole).toString().isEmpty());
+        EXPECT_TRUE(tree->index(modelRow).data(
+            easydrc::app::ProjectTreeModel::SelectedRole).toBool());
+    };
+    assertVisibleSelection();
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        SCOPED_TRACE(attempt);
+        session.openBoardModel(modelKey);
+        EXPECT_EQ(session.activeBoardModelKey(), modelKey);
+        assertVisibleSelection();
+
+        session.create3DModel();
+        ASSERT_TRUE(QTest::qWaitFor(
+            [&] { return !session.board3DBusy() && session.board3DReady(); }, 30000));
+        EXPECT_EQ(session.activeBoardModelKey(), modelKey);
+        EXPECT_TRUE(
+            session.board3DInfo().value(QStringLiteral("textureAttempted")).toBool());
+        EXPECT_TRUE(
+            session.board3DInfo().value(QStringLiteral("brepReady")).toBool());
+        assertVisibleSelection();
+    }
+
+    session.deleteBoardModel(modelKey);
+    EXPECT_TRUE(session.activeBoardModelKey().isEmpty());
+    EXPECT_EQ(rowForKey(tree, modelKey), -1);
+    EXPECT_FALSE(session.board3DReady());
+}
+
+TEST(Shell, Create3DShows2DAnd3DAsParallelDocumentViews) {
+    using easydrc::app::ProjectWorkspace;
+    const auto path = fixture::make_f1("board3d_real_action");
+    const auto secondPath = fixture::make_f1("board3d_real_action_second");
+    ProjectWorkspace workspace;
+    workspace.setBoardModelPersistenceEnabled(false);
+    ASSERT_TRUE(workspace.openProject(pathString(path)).isEmpty());
+    auto* session = workspace.currentSession();
+    ASSERT_NE(session, nullptr);
+
+    QQmlEngine engine;
+    QQmlComponent component(&engine, QUrl(QStringLiteral("qrc:/app/qml/Shell.qml")));
+    if (component.isLoading())
+        ASSERT_TRUE(QTest::qWaitFor([&] { return !component.isLoading(); }, 30000));
+    ASSERT_FALSE(component.isError()) << component.errorString().toStdString();
+    std::unique_ptr<QObject> object(component.createWithInitialProperties(
+        {{QStringLiteral("workspace"), QVariant::fromValue(&workspace)}}));
+    ASSERT_NE(object, nullptr) << component.errorString().toStdString();
+    auto* window = qobject_cast<QQuickWindow*>(object.get());
+    ASSERT_NE(window, nullptr);
+    QCoreApplication::processEvents();
+
+    QQuickItem* preexisting2D = nullptr;
+    Canvas* preexistingBoard = nullptr;
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        preexisting2D = visualItem(window->contentItem(),
+                                   QStringLiteral("documentView_2d_0"));
+        preexistingBoard = preexisting2D
+            ? qobject_cast<Canvas*>(
+                  visualItem(preexisting2D, QStringLiteral("boardCamera")))
+            : nullptr;
+        return preexisting2D && preexistingBoard;
+    }, 5000));
+    preexistingBoard->camera(QPointF(7, 9), 18);
+    preexistingBoard->setMirrored(true);
+    ASSERT_TRUE(session->canvasAttached());
+
+    auto* action = window->findChild<QObject*>(QStringLiteral("create3DModel"));
+    ASSERT_NE(action, nullptr);
+    ASSERT_TRUE(action->property("enabled").toBool());
+    ASSERT_TRUE(QMetaObject::invokeMethod(
+        object.get(), "create3DModel", Qt::DirectConnection));
+    EXPECT_TRUE(session->board3DBusy() || session->board3DThicknessRequired());
+    if (session->board3DThicknessRequired())
+        session->submit3DThickness(easydrc::board3d::kDefaultThicknessMm, true);
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            return !session->board3DBusy() && session->board3DReady() &&
+                   !documentViewKey(workspace, QStringLiteral("3d"),
+                                    session->activeBoardModelKey())
+                        .isEmpty();
+        },
+        30000));
+    const QString modelKey = session->activeBoardModelKey();
+    ASSERT_FALSE(modelKey.isEmpty());
+    const QString modelViewKey =
+        documentViewKey(workspace, QStringLiteral("3d"), modelKey);
+    ASSERT_FALSE(modelViewKey.isEmpty());
+    EXPECT_EQ(workspace.activeDocumentViewKey(), modelViewKey);
+
+    const auto modelProperties = session->board3DProperties(modelKey);
+    for (const QString& field : {
+             QStringLiteral("resolvedBlindHoles"),
+             QStringLiteral("resolvedBuriedHoles"),
+             QStringLiteral("resolvedFiniteDepthSlots"),
+             QStringLiteral("resolvedRoutFeatures"),
+             QStringLiteral("unhandledRoutFeatures"),
+             QStringLiteral("brepShellCount"),
+             QStringLiteral("brepEdgeCount"),
+             QStringLiteral("brepBadEdgeCount"),
+         }) {
+        EXPECT_TRUE(modelProperties.contains(field)) << field.toStdString();
+    }
+    EXPECT_EQ(modelProperties.value(QStringLiteral("resolvedBlindHoles"))
+                  .toULongLong(),
+              0u);
+    EXPECT_EQ(modelProperties.value(QStringLiteral("resolvedBuriedHoles"))
+                  .toULongLong(),
+              0u);
+    EXPECT_EQ(modelProperties.value(QStringLiteral("resolvedFiniteDepthSlots"))
+                  .toULongLong(),
+              0u);
+
+    auto* projectPanel =
+        window->findChild<QObject*>(QStringLiteral("projectPanel"));
+    ASSERT_NE(projectPanel, nullptr);
+    QQmlExpression boardInfoExpression(
+        engine.rootContext(), projectPanel,
+        QStringLiteral(
+            "boardInfoLines(workspace.currentSession, "
+            "workspace.currentSession.activeBoardModelKey)"));
+    bool boardInfoUndefined = false;
+    const QString boardInfo =
+        boardInfoExpression.evaluate(&boardInfoUndefined).toString();
+    ASSERT_FALSE(boardInfoExpression.hasError())
+        << boardInfoExpression.error().toString().toStdString();
+    EXPECT_FALSE(boardInfoUndefined);
+    EXPECT_TRUE(boardInfo.contains(QStringLiteral("盲孔  0")))
+        << boardInfo.toStdString();
+    EXPECT_TRUE(boardInfo.contains(QStringLiteral("埋孔  0")))
+        << boardInfo.toStdString();
+    EXPECT_TRUE(boardInfo.contains(QStringLiteral("有限深度槽  0")))
+        << boardInfo.toStdString();
+    EXPECT_TRUE(boardInfo.contains(QStringLiteral("已解释 ROUT")))
+        << boardInfo.toStdString();
+    EXPECT_TRUE(boardInfo.contains(QStringLiteral("未解释 ROUT")))
+        << boardInfo.toStdString();
+    EXPECT_TRUE(boardInfo.contains(QStringLiteral("实体壳数")))
+        << boardInfo.toStdString();
+    EXPECT_TRUE(boardInfo.contains(QStringLiteral("实体边数")))
+        << boardInfo.toStdString();
+    EXPECT_TRUE(boardInfo.contains(QStringLiteral("异常边数")))
+        << boardInfo.toStdString();
+
+    auto* tabs = window->findChild<QObject*>(QStringLiteral("documentTabs"));
+    ASSERT_NE(tabs, nullptr);
+    ASSERT_TRUE(QTest::qWaitFor([&] { return tabs->property("count").toInt() == 2; }));
+    EXPECT_EQ(tabs->property("currentIndex").toInt(), 1);
+
+    std::atomic_int forcedRebuilds{0};
+    session->boardModels()->setBuildFunctionForTests(
+        [&](const easydrc::board3d::BoardBuildInput& input,
+            const easydrc::board3d::BoardBuildOptions& options,
+            easydrc::board3d::CancelCheck cancelled) {
+            forcedRebuilds.fetch_add(1, std::memory_order_relaxed);
+            return easydrc::board3d::build_board(input, options,
+                                                 std::move(cancelled));
+        });
+    ASSERT_TRUE(QMetaObject::invokeMethod(
+        object.get(), "create3DModel", Qt::DirectConnection));
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            return forcedRebuilds.load(std::memory_order_relaxed) == 1 &&
+                   !session->board3DBusy() && session->board3DReady() &&
+                   tabs->property("count").toInt() == 2 &&
+                   tabs->property("currentIndex").toInt() == 1;
+        },
+        30000));
+
+    auto* viewRepeater =
+        window->findChild<QObject*>(QStringLiteral("documentViewRepeater"));
+    ASSERT_NE(viewRepeater, nullptr);
+    EXPECT_EQ(viewRepeater->property("count").toInt(), 2);
+    auto* documentViews =
+        window->findChild<QObject*>(QStringLiteral("documentViews"));
+    ASSERT_NE(documentViews, nullptr);
+    EXPECT_EQ(documentViews->property("columns").toInt(), 2);
+
+    const auto documentViewsModel = workspace.documentViews();
+    ASSERT_EQ(documentViewsModel.size(), 2);
+    EXPECT_EQ(documentViewsModel.at(0).toMap()
+                  .value(QStringLiteral("kind")).toString(),
+              QStringLiteral("2d"));
+    EXPECT_EQ(documentViewsModel.at(1).toMap()
+                  .value(QStringLiteral("kind")).toString(),
+              QStringLiteral("3d"));
+    EXPECT_EQ(documentViewsModel.at(1).toMap()
+                  .value(QStringLiteral("modelKey")).toString(),
+              session->activeBoardModelKey());
+    EXPECT_EQ(workspace.activeDocumentViewKey(),
+              documentViewsModel.at(1).toMap()
+                  .value(QStringLiteral("viewKey")).toString());
+    EXPECT_TRUE(documentViewsModel.at(0).toMap()
+                    .value(QStringLiteral("closeable")).toBool());
+    EXPECT_TRUE(documentViewsModel.at(1).toMap()
+                    .value(QStringLiteral("closeable")).toBool());
+
+    QQuickItem* loader2D = nullptr;
+    QQuickItem* loader3D = nullptr;
+    QQuickItem* view2D = nullptr;
+    QQuickItem* view3D = nullptr;
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        loader2D = visualItem(window->contentItem(),
+                              QStringLiteral("documentViewLoader_p:0:2d"));
+        loader3D = visualItem(window->contentItem(),
+                              QStringLiteral("documentViewLoader_") + modelViewKey);
+        view2D = visualItem(window->contentItem(),
+                            QStringLiteral("documentView_2d_0"));
+        view3D = visualItem(window->contentItem(),
+                            QStringLiteral("documentView_3d_") + modelViewKey);
+        return loader2D && loader3D && view2D && view3D;
+    }, 5000));
+    EXPECT_TRUE(loader2D->property("active").toBool());
+    EXPECT_TRUE(loader2D->property("visible").toBool());
+    EXPECT_TRUE(loader3D->property("active").toBool());
+    EXPECT_TRUE(loader3D->property("visible").toBool());
+    EXPECT_TRUE(view2D->property("visible").toBool());
+    EXPECT_TRUE(view3D->property("visible").toBool());
+    EXPECT_EQ(view2D, preexisting2D);
+    EXPECT_FALSE(view2D->property("viewActive").toBool());
+    EXPECT_TRUE(view3D->property("viewActive").toBool());
+    EXPECT_NE(visualItem(view3D, QStringLiteral("board3DViewport")), nullptr);
+    auto* captionPanel =
+        visualItem(view3D, QStringLiteral("board3DCaptionPanel"));
+    auto* captionText =
+        visualItem(view3D, QStringLiteral("board3DCaptionText"));
+    auto* hintPanel =
+        visualItem(view3D, QStringLiteral("board3DHintPanel"));
+    auto* hintText =
+        visualItem(view3D, QStringLiteral("board3DHintText"));
+    ASSERT_NE(captionPanel, nullptr);
+    ASSERT_NE(captionText, nullptr);
+    ASSERT_NE(hintPanel, nullptr);
+    ASSERT_NE(hintText, nullptr);
+    EXPECT_TRUE(captionPanel->isVisible());
+    EXPECT_TRUE(captionText->isVisible());
+    EXPECT_TRUE(hintPanel->isVisible());
+    EXPECT_TRUE(hintText->isVisible());
+    EXPECT_GT(captionPanel->property("color").value<QColor>().alpha(), 0);
+    EXPECT_GT(hintPanel->property("color").value<QColor>().alpha(), 0);
+    EXPECT_EQ(captionText->property("renderType").toInt(), 1);
+    EXPECT_EQ(hintText->property("renderType").toInt(), 1);
+    EXPECT_EQ(captionText->property("font").value<QFont>().hintingPreference(),
+              QFont::PreferFullHinting);
+    EXPECT_EQ(hintText->property("font").value<QFont>().hintingPreference(),
+              QFont::PreferFullHinting);
+    EXPECT_TRUE(captionText->property("text").toString().contains(
+        session->jobName() + QStringLiteral(" · 3D · ") + session->stepName()));
+    EXPECT_FALSE(hintText->property("text").toString().isEmpty());
+    EXPECT_EQ(visualItem(window->contentItem(), QStringLiteral("returnTo2D")),
+              nullptr);
+    QVariant presetApplied;
+    ASSERT_TRUE(QMetaObject::invokeMethod(
+        object.get(), "set3DView", Qt::DirectConnection,
+        Q_RETURN_ARG(QVariant, presetApplied),
+        Q_ARG(QVariant, QVariant(QStringLiteral("top")))));
+    ASSERT_TRUE(presetApplied.toBool());
+    QTRY_COMPARE_WITH_TIMEOUT(view3D->property("yaw").toDouble(), 0.0, 1000);
+    EXPECT_NEAR(view3D->property("pitch").toDouble(), 89.0, 0.01);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        view3D->property("followingFit").toBool(), 1000);
+    const double distanceBeforeCenteredZoom =
+        view3D->property("cameraDistance").toDouble();
+    ASSERT_TRUE(QMetaObject::invokeMethod(
+        view3D, "panBy", Qt::DirectConnection,
+        Q_ARG(QVariant, 12.0), Q_ARG(QVariant, -7.0)));
+    QVariant meshCenterValue;
+    ASSERT_TRUE(QMetaObject::invokeMethod(
+        view3D, "meshCenter", Qt::DirectConnection,
+        Q_RETURN_ARG(QVariant, meshCenterValue)));
+    const QVector3D meshCenter = meshCenterValue.value<QVector3D>();
+    EXPECT_NE(view3D->property("cameraTarget").value<QVector3D>(), meshCenter);
+    ASSERT_TRUE(QMetaObject::invokeMethod(
+        view3D, "zoomBy", Qt::DirectConnection,
+        Q_ARG(QVariant, 0.5)));
+    EXPECT_EQ(view3D->property("cameraTarget").value<QVector3D>(),
+              meshCenter);
+    EXPECT_NEAR(view3D->property("cameraDistance").toDouble(),
+                distanceBeforeCenteredZoom * 0.5, 0.001);
+
+    auto* board = qobject_cast<Canvas*>(
+        visualItem(view2D, QStringLiteral("boardCamera")));
+    ASSERT_NE(board, nullptr);
+    EXPECT_EQ(board, preexistingBoard);
+    ASSERT_TRUE(session->canvasAttached());
+    EXPECT_DOUBLE_EQ(board->zoom(), 18);
+    EXPECT_TRUE(board->mirrored());
+    const QQuickItem* originalView2D = view2D;
+    const QQuickItem* originalView3D = view3D;
+
+    QQuickItem* twoDTab = nullptr;
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        twoDTab = visualItem(window->contentItem(), QStringLiteral("documentTab_0"));
+        return twoDTab != nullptr;
+    }, 5000));
+    ASSERT_TRUE(QMetaObject::invokeMethod(twoDTab, "clicked", Qt::DirectConnection));
+    QTRY_COMPARE_WITH_TIMEOUT(workspace.activeDocumentViewKey(),
+                              QStringLiteral("p:0:2d"), 1000);
+    EXPECT_NE(rowForKey(session->tree(), session->activeBoardModelKey()), -1);
+    EXPECT_EQ(tabs->property("count").toInt(), 2);
+    EXPECT_EQ(tabs->property("currentIndex").toInt(), 0);
+    EXPECT_TRUE(loader2D->property("active").toBool());
+    EXPECT_TRUE(loader2D->property("visible").toBool());
+    EXPECT_TRUE(loader3D->property("active").toBool());
+    EXPECT_TRUE(loader3D->property("visible").toBool());
+    EXPECT_TRUE(view2D->property("viewActive").toBool());
+    EXPECT_FALSE(view3D->property("viewActive").toBool());
+    EXPECT_EQ(visualItem(window->contentItem(),
+                         QStringLiteral("documentView_2d_0")),
+              originalView2D);
+    EXPECT_EQ(visualItem(window->contentItem(),
+                         QStringLiteral("documentView_3d_") + modelViewKey),
+              originalView3D);
+    EXPECT_DOUBLE_EQ(board->zoom(), 18);
+    EXPECT_TRUE(board->mirrored());
+    EXPECT_TRUE(session->canvasAttached());
+
+    QQuickItem* modelTab = nullptr;
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        modelTab = visualItem(window->contentItem(), QStringLiteral("documentTab_1"));
+        return modelTab != nullptr;
+    }, 5000));
+    ASSERT_TRUE(QMetaObject::invokeMethod(modelTab, "clicked", Qt::DirectConnection));
+    QTRY_COMPARE_WITH_TIMEOUT(workspace.activeDocumentViewKey(),
+                              modelViewKey, 1000);
+    EXPECT_TRUE(loader2D->property("visible").toBool());
+    EXPECT_TRUE(loader3D->property("visible").toBool());
+
+    ASSERT_TRUE(QMetaObject::invokeMethod(view2D, "activated",
+                                          Qt::DirectConnection));
+    QTRY_COMPARE_WITH_TIMEOUT(workspace.activeDocumentViewKey(),
+                              QStringLiteral("p:0:2d"), 1000);
+    EXPECT_TRUE(view3D->property("visible").toBool());
+
+    ASSERT_TRUE(QMetaObject::invokeMethod(view3D, "activated",
+                                          Qt::DirectConnection));
+    QTRY_COMPARE_WITH_TIMEOUT(workspace.activeDocumentViewKey(),
+                              modelViewKey, 1000);
+    EXPECT_TRUE(view2D->property("visible").toBool());
+
+    QQuickItem* close2DTab = nullptr;
+    QQuickItem* close3DTab = nullptr;
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        close2DTab = visualItem(window->contentItem(),
+                                QStringLiteral("documentTabClose_0"));
+        close3DTab = visualItem(window->contentItem(),
+                                QStringLiteral("documentTabClose_1"));
+        return close2DTab && close3DTab;
+    }, 5000));
+    EXPECT_TRUE(close2DTab->isVisible());
+    EXPECT_TRUE(close3DTab->isVisible());
+
+    ASSERT_TRUE(QMetaObject::invokeMethod(
+        view3D, "rotateBy", Qt::DirectConnection,
+        Q_ARG(QVariant, 11.0), Q_ARG(QVariant, 7.0)));
+    const double yawBeforeOtherProject = view3D->property("yaw").toDouble();
+    const double pitchBeforeOtherProject = view3D->property("pitch").toDouble();
+    const auto savedCamera =
+        session->board3DPresentation(modelKey)->cameraState();
+    ASSERT_FALSE(savedCamera.isEmpty());
+    EXPECT_DOUBLE_EQ(savedCamera.value(QStringLiteral("yaw")).toDouble(),
+                     yawBeforeOtherProject);
+    EXPECT_DOUBLE_EQ(savedCamera.value(QStringLiteral("pitch")).toDouble(),
+                     pitchBeforeOtherProject);
+    ASSERT_TRUE(workspace.openProject(pathString(secondPath)).isEmpty());
+    QTRY_COMPARE_WITH_TIMEOUT(viewRepeater->property("count").toInt(), 3, 2000);
+    EXPECT_EQ(visualItem(window->contentItem(),
+                         QStringLiteral("documentView_2d_0")),
+              originalView2D);
+    EXPECT_EQ(visualItem(window->contentItem(),
+                         QStringLiteral("documentView_3d_") + modelViewKey),
+              originalView3D);
+    EXPECT_TRUE(view2D->property("visible").toBool());
+    EXPECT_TRUE(view3D->property("visible").toBool());
+    EXPECT_DOUBLE_EQ(view3D->property("yaw").toDouble(),
+                     yawBeforeOtherProject);
+    EXPECT_DOUBLE_EQ(view3D->property("pitch").toDouble(),
+                     pitchBeforeOtherProject);
+    EXPECT_DOUBLE_EQ(board->zoom(), 18);
+    EXPECT_TRUE(board->mirrored());
+
+    workspace.closeProject(1);
+    QTRY_COMPARE_WITH_TIMEOUT(viewRepeater->property("count").toInt(), 2, 2000);
+    EXPECT_EQ(visualItem(window->contentItem(),
+                         QStringLiteral("documentView_2d_0")),
+              originalView2D);
+    EXPECT_EQ(visualItem(window->contentItem(),
+                         QStringLiteral("documentView_3d_") + modelViewKey),
+              originalView3D);
+    EXPECT_DOUBLE_EQ(view3D->property("yaw").toDouble(),
+                     yawBeforeOtherProject);
+    EXPECT_DOUBLE_EQ(view3D->property("pitch").toDouble(),
+                     pitchBeforeOtherProject);
+    const auto modelMesh = session->boardModels()->activeMesh();
+    ASSERT_NE(modelMesh, nullptr);
+    QQuickItem* currentClose3DTab = nullptr;
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        currentClose3DTab = visualItem(
+            window->contentItem(), QStringLiteral("documentTabClose_1"));
+        return currentClose3DTab != nullptr;
+    }, 5000));
+    ASSERT_TRUE(QMetaObject::invokeMethod(currentClose3DTab, "clicked",
+                                          Qt::DirectConnection));
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            return tabs->property("count").toInt() == 1 &&
+                   tabs->property("currentIndex").toInt() == 0 &&
+                   viewRepeater->property("count").toInt() == 1;
+        },
+        5000));
+    EXPECT_EQ(workspace.projectCount(), 1);
+    EXPECT_EQ(workspace.activeDocumentViewKey(), QStringLiteral("p:0:2d"));
+    EXPECT_EQ(session->activeBoardModelKey(), modelKey);
+    EXPECT_EQ(session->boardModels()->activeMesh(), modelMesh);
+    ASSERT_TRUE(session->boardModels()->snapshot(modelKey).meshReady);
+    EXPECT_NE(rowForKey(session->tree(), modelKey), -1);
+
+    session->openBoardModel(modelKey);
+    QQuickItem* reopened3D = nullptr;
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            reopened3D = visualItem(
+                window->contentItem(),
+                QStringLiteral("documentView_3d_") + modelViewKey);
+            return reopened3D != nullptr &&
+                   workspace.activeDocumentViewKey() == modelViewKey &&
+                   viewRepeater->property("count").toInt() == 2;
+        },
+        5000));
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            return reopened3D &&
+                   std::abs(reopened3D->property("yaw").toDouble() -
+                            yawBeforeOtherProject) < 0.001 &&
+                   std::abs(reopened3D->property("pitch").toDouble() -
+                            pitchBeforeOtherProject) < 0.001;
+        },
+        1000));
+    EXPECT_DOUBLE_EQ(reopened3D->property("yaw").toDouble(),
+                     yawBeforeOtherProject);
+    EXPECT_DOUBLE_EQ(reopened3D->property("pitch").toDouble(),
+                     pitchBeforeOtherProject);
+    EXPECT_EQ(session->activeBoardModelKey(), modelKey);
+    EXPECT_EQ(session->boardModels()->activeMesh(), modelMesh);
+}
+
+TEST(Shell, WindowTitleUsesActiveModelStep) {
+    using easydrc::app::ProjectWorkspace;
+    const auto path = fixture::make_f1("shell_active_model_title");
+    fixture::fs::copy(path / "steps" / "pcb", path / "steps" / "second",
+                      fixture::fs::copy_options::recursive |
+                          fixture::fs::copy_options::overwrite_existing);
+
+    ProjectWorkspace workspace;
+    workspace.setBoardModelPersistenceEnabled(false);
+    ASSERT_TRUE(workspace.openProject(pathString(path), QStringLiteral("pcb"))
+                    .isEmpty());
+    auto* session = workspace.currentSession();
+    ASSERT_NE(session, nullptr);
+    session->create3DModel();
+    if (session->board3DThicknessRequired()) {
+        session->submit3DThickness(
+            easydrc::board3d::kDefaultThicknessMm, false);
+    }
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            return !session->board3DBusy() && session->board3DReady() &&
+                   !documentViewKey(workspace, QStringLiteral("3d"),
+                                    session->activeBoardModelKey())
+                        .isEmpty();
+        },
+        30000));
+
+    QQmlEngine engine;
+    QQmlComponent component(&engine, QUrl(QStringLiteral("qrc:/app/qml/Shell.qml")));
+    if (component.isLoading()) {
+        ASSERT_TRUE(QTest::qWaitFor(
+            [&] { return !component.isLoading(); }, 30000));
+    }
+    ASSERT_FALSE(component.isError()) << component.errorString().toStdString();
+    std::unique_ptr<QObject> object(component.createWithInitialProperties(
+        {{QStringLiteral("workspace"), QVariant::fromValue(&workspace)}}));
+    ASSERT_NE(object, nullptr) << component.errorString().toStdString();
+    auto* window = qobject_cast<QQuickWindow*>(object.get());
+    ASSERT_NE(window, nullptr);
+    QCoreApplication::processEvents();
+    auto* statusText =
+        window->findChild<QObject*>(QStringLiteral("documentStatus"));
+    ASSERT_NE(statusText, nullptr);
+    EXPECT_EQ(workspace.activeDocumentViewKind(), QStringLiteral("3d"));
+    EXPECT_TRUE(window->title().contains(
+        QStringLiteral("/ 3D · pcb - EasyDRC")))
+        << window->title().toStdString();
+
+    session->activateStep(QStringLiteral("second"));
+    QTRY_VERIFY_WITH_TIMEOUT(
+        workspace.activeDocumentViewKind() == QStringLiteral("3d"), 1000);
+    EXPECT_TRUE(window->title().contains(
+        QStringLiteral("/ 3D · pcb - EasyDRC")))
+        << window->title().toStdString();
+    EXPECT_FALSE(window->title().contains(QStringLiteral("second")));
+    QTRY_VERIFY_WITH_TIMEOUT(
+        statusText->property("text").toString().startsWith(
+            QStringLiteral("pcb  ·  3D")),
+        1000);
+}
+
+TEST(Shell, Board3DThicknessDialogFollowsActiveProject) {
+    using easydrc::app::ProjectWorkspace;
+    const auto firstPath = fixture::make_f1("board3d_thickness_dialog_first");
+    const auto secondPath = fixture::make_f1("board3d_thickness_dialog_second");
+    ProjectWorkspace workspace;
+    ASSERT_TRUE(workspace.openProject(pathString(firstPath)).isEmpty());
+    ASSERT_TRUE(workspace.openProject(pathString(secondPath)).isEmpty());
+    auto* askingSession = workspace.currentSession();
+    ASSERT_NE(askingSession, nullptr);
+    auto* quietSession = workspace.sessionAt(0);
+    ASSERT_NE(quietSession, nullptr);
+    askingSession->setBoardModelPersistenceEnabled(false);
+    quietSession->setBoardModelPersistenceEnabled(false);
+
+    QQmlEngine engine;
+    QQmlComponent component(&engine, QUrl(QStringLiteral("qrc:/app/qml/Shell.qml")));
+    if (component.isLoading())
+        ASSERT_TRUE(QTest::qWaitFor([&] { return !component.isLoading(); }, 30000));
+    ASSERT_FALSE(component.isError()) << component.errorString().toStdString();
+    std::unique_ptr<QObject> object(component.createWithInitialProperties(
+        {{QStringLiteral("workspace"), QVariant::fromValue(&workspace)}}));
+    ASSERT_NE(object, nullptr) << component.errorString().toStdString();
+    auto* window = qobject_cast<QQuickWindow*>(object.get());
+    ASSERT_NE(window, nullptr);
+    auto* dialog =
+        window->findChild<QObject*>(QStringLiteral("board3DThicknessDialog"));
+    ASSERT_NE(dialog, nullptr);
+
+    ASSERT_TRUE(QMetaObject::invokeMethod(
+        object.get(), "create3DModel", Qt::DirectConnection));
+    ASSERT_TRUE(askingSession->board3DThicknessRequired());
+    ASSERT_TRUE(QTest::qWaitFor([&] { return dialog->property("opened").toBool(); }));
+
+    workspace.activateProject(0);
+    ASSERT_TRUE(QTest::qWaitFor([&] { return !dialog->property("opened").toBool(); }));
+    EXPECT_TRUE(askingSession->board3DThicknessRequired());
+    EXPECT_FALSE(quietSession->board3DThicknessRequired());
+
+    workspace.activateProject(1);
+    ASSERT_TRUE(QTest::qWaitFor([&] { return dialog->property("opened").toBool(); }));
+    EXPECT_TRUE(askingSession->board3DThicknessRequired());
+    EXPECT_FALSE(quietSession->board3DThicknessRequired());
+}
+
+TEST(Board3DController, AsyncStepExportSurvivesClosingViewAndProtectsLastSuccess) {
+    using easydrc::app::ProjectWorkspace;
+    const auto root = fixture::make_f1("board3d_step_export_controller");
+    ProjectWorkspace workspace;
+    workspace.setBoardModelPersistenceEnabled(false);
+    ASSERT_TRUE(workspace.openProject(pathString(root), QStringLiteral("pcb"))
+                    .isEmpty());
+    auto* session = workspace.currentSession();
+    ASSERT_NE(session, nullptr);
+    QStringList exportLogs;
+    QObject::connect(session, &easydrc::app::ProjectSession::board3DLog,
+                     session, [&](const QString&, const QString& message) {
+                         exportLogs.push_back(message);
+                     });
+
+    std::atomic_int buildCalls{0};
+    session->boardModels()->setBuildFunctionForTests(
+        [&](const easydrc::board3d::BoardBuildInput& input,
+            const easydrc::board3d::BoardBuildOptions& options,
+            easydrc::board3d::CancelCheck cancelled) {
+            buildCalls.fetch_add(1, std::memory_order_relaxed);
+            return easydrc::board3d::build_board(
+                input, options, std::move(cancelled));
+        });
+    session->create3DModel();
+    if (session->board3DThicknessRequired())
+        session->submit3DThickness(
+            easydrc::board3d::kDefaultThicknessMm, false);
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            return !session->board3DBusy() && session->board3DReady() &&
+                   !documentViewKey(workspace, QStringLiteral("3d"),
+                                    session->activeBoardModelKey())
+                        .isEmpty();
+        },
+        30000));
+
+    const auto modelKey = session->activeBoardModelKey();
+    const auto modelViewKey =
+        documentViewKey(workspace, QStringLiteral("3d"), modelKey);
+    ASSERT_FALSE(modelKey.isEmpty());
+    ASSERT_FALSE(modelViewKey.isEmpty());
+    ASSERT_TRUE(session->board3DCanExportStep());
+
+    QTemporaryDir exportDirectory;
+    ASSERT_TRUE(exportDirectory.isValid());
+    const auto exportedPath =
+        filesystemPath(exportDirectory.filePath(QStringLiteral("中文 板体.step")));
+    QSignalSpy exportFinished(
+        session, &easydrc::app::ProjectSession::board3DStepExportFinished);
+    ASSERT_TRUE(session->exportBoardModelStep(
+        modelKey, QUrl::fromLocalFile(pathString(exportedPath))));
+    EXPECT_TRUE(session->board3DStepExportBusy() ||
+                exportFinished.count() > 0);
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            return !session->board3DStepExportBusy() &&
+                   exportFinished.count() == 1;
+        },
+        30000));
+    const auto exportedArgs = exportFinished.takeFirst();
+    ASSERT_TRUE(exportedArgs.at(2).toBool())
+        << "STEP export message: "
+        << exportedArgs.at(3).toString().toStdString();
+    ASSERT_TRUE(std::filesystem::is_regular_file(exportedPath));
+    EXPECT_EQ(std::filesystem::file_size(exportedPath),
+              static_cast<uintmax_t>(
+                  session->lastBoard3DStepExportBytes()));
+    EXPECT_GT(session->lastBoard3DStepExportBytes(), 0);
+    EXPECT_EQ(QFileInfo(session->lastBoard3DStepExportPath()).absoluteFilePath(),
+              QFileInfo(pathString(exportedPath)).absoluteFilePath());
+    EXPECT_TRUE(session->lastBoard3DStepExportMessage().contains(
+        QStringLiteral("导出完成")));
+    EXPECT_TRUE(canReadStepGeometry(exportedPath));
+
+    session->boardModels()->documentChanged(0);
+    EXPECT_TRUE(session->board3DInfo().value(QStringLiteral("stale")).toBool());
+    EXPECT_TRUE(session->board3DCanExportStep());
+    const auto stalePath =
+        filesystemPath(exportDirectory.filePath(QStringLiteral("上次构建.step")));
+    QSignalSpy staleFinished(
+        session, &easydrc::app::ProjectSession::board3DStepExportFinished);
+    ASSERT_TRUE(session->exportBoardModelStep(
+        modelKey, QUrl::fromLocalFile(pathString(stalePath))));
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            return !session->board3DStepExportBusy() &&
+                   staleFinished.count() == 1;
+        },
+        30000));
+    const auto staleArgs = staleFinished.takeFirst();
+    ASSERT_TRUE(staleArgs.at(2).toBool())
+        << staleArgs.at(3).toString().toStdString();
+    EXPECT_TRUE(session->lastBoard3DStepExportMessage().contains(
+        QStringLiteral("上次构建模型")));
+    EXPECT_TRUE(std::any_of(
+        exportLogs.cbegin(), exportLogs.cend(), [](const QString& message) {
+            return message.contains(QStringLiteral("3D 模型已过期")) &&
+                   message.contains(QStringLiteral("保留上次成功构建的几何"));
+        }));
+    EXPECT_TRUE(std::filesystem::is_regular_file(stalePath));
+    EXPECT_TRUE(canReadStepGeometry(stalePath));
+
+    ASSERT_TRUE(workspace.closeDocumentView(modelViewKey));
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            return workspace.activeDocumentViewKey() ==
+                   QStringLiteral("p:0:2d");
+        },
+        1000));
+    EXPECT_EQ(buildCalls.load(std::memory_order_relaxed), 1);
+    EXPECT_TRUE(session->board3DCanExportStep());
+    EXPECT_NE(rowForKey(session->tree(), modelKey), -1);
+
+    const auto lastSuccessPath = session->lastBoard3DStepExportPath();
+    const auto lastSuccessBytes = session->lastBoard3DStepExportBytes();
+    EXPECT_FALSE(session->exportBoardModelStep(
+        modelKey, QUrl::fromLocalFile(exportDirectory.path())));
+    EXPECT_EQ(session->lastBoard3DStepExportPath(), lastSuccessPath);
+    EXPECT_TRUE(session->lastBoard3DStepExportMessage().contains(
+        QStringLiteral("目录")));
+
+    const auto failedTarget =
+        filesystemPath(exportDirectory.filePath(QStringLiteral("保留 原文件.step")));
+    fixture::write_file(failedTarget, "existing-step-target");
+    session->boardModels()->setStepExportFunctionForTests(
+        [](const easydrc::board3d::BoardBRep&,
+           const std::filesystem::path&) {
+            easydrc::board3d::StepExportResult result;
+            result.success = false;
+            result.error = "模拟 STEP 写入失败";
+            return result;
+        });
+    QSignalSpy failureFinished(
+        session, &easydrc::app::ProjectSession::board3DStepExportFinished);
+    ASSERT_TRUE(session->exportBoardModelStep(
+        modelKey, QUrl::fromLocalFile(pathString(failedTarget))));
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            return !session->board3DStepExportBusy() &&
+                   failureFinished.count() == 1;
+        },
+        30000));
+    const auto failureArgs = failureFinished.takeFirst();
+    EXPECT_FALSE(failureArgs.at(2).toBool());
+    EXPECT_EQ(session->lastBoard3DStepExportPath(), lastSuccessPath);
+    EXPECT_EQ(session->lastBoard3DStepExportBytes(), lastSuccessBytes);
+    EXPECT_TRUE(session->lastBoard3DStepExportMessage().contains(
+        QStringLiteral("模拟 STEP 写入失败")));
+    EXPECT_TRUE(std::any_of(
+        exportLogs.cbegin(), exportLogs.cend(), [](const QString& message) {
+            return message.contains(QStringLiteral("模拟 STEP 写入失败"));
+        }));
+    EXPECT_EQ(readBytes(failedTarget), QByteArray("existing-step-target"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(exportedPath));
+
+    session->deleteBoardModel(modelKey);
+    EXPECT_FALSE(session->board3DCanExportStep());
+    EXPECT_TRUE(session->activeBoardModelKey().isEmpty());
+}
+
+TEST(Board3DController, StepExportCannotOverwriteSourceArchive) {
+    const auto root = fixture::make_f1("board3d_step_export_source_guard");
+    QTemporaryDir sourceDirectory;
+    ASSERT_TRUE(sourceDirectory.isValid());
+    const auto sourcePath = filesystemPath(
+        sourceDirectory.filePath(QStringLiteral("原始工程.tgz")));
+    fixture::write_file(sourcePath, "protected-odb-archive");
+
+    auto document = std::make_shared<edb::PcbDocument>();
+    ASSERT_TRUE(easydrc::io::import_odb_directory(*document, root).ok);
+    const auto step = document->current_root_step();
+    ASSERT_TRUE(step.valid());
+    easydrc::app::ProjectSession session(
+        document, step, QStringLiteral("protected-source"),
+        pathString(sourcePath), QStringLiteral("top"));
+    session.setBoardModelPersistenceEnabled(false);
+
+    std::atomic_int exportCalls{0};
+    session.boardModels()->setStepExportFunctionForTests(
+        [&](const easydrc::board3d::BoardBRep&,
+            const std::filesystem::path&) {
+            exportCalls.fetch_add(1, std::memory_order_relaxed);
+            easydrc::board3d::StepExportResult result;
+            result.error = "不应执行";
+            return result;
+        });
+    session.create3DModel();
+    if (session.board3DThicknessRequired())
+        session.submit3DThickness(
+            easydrc::board3d::kDefaultThicknessMm, false);
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] { return !session.board3DBusy() && session.board3DReady(); },
+        30000));
+    const auto modelKey = session.activeBoardModelKey();
+    ASSERT_FALSE(modelKey.isEmpty());
+    ASSERT_TRUE(session.board3DCanExportStep());
+
+    EXPECT_FALSE(session.exportBoardModelStep(
+        modelKey, QUrl::fromLocalFile(pathString(sourcePath))));
+    EXPECT_EQ(exportCalls.load(std::memory_order_relaxed), 0);
+    EXPECT_TRUE(session.lastBoard3DStepExportMessage().contains(
+        QStringLiteral("不能覆盖当前工程的 ODB++ 源路径")));
+    EXPECT_EQ(readBytes(sourcePath), QByteArray("protected-odb-archive"));
+}
+
+TEST(Shell, StepExportEntriesReflectModelAvailability) {
+    using easydrc::app::ProjectWorkspace;
+    const auto root = fixture::make_f1("shell_step_export_entries");
+    ProjectWorkspace workspace;
+    workspace.setBoardModelPersistenceEnabled(false);
+    ASSERT_TRUE(workspace.openProject(pathString(root), QStringLiteral("pcb"))
+                    .isEmpty());
+    auto* session = workspace.currentSession();
+    ASSERT_NE(session, nullptr);
+
+    QQmlEngine engine;
+    QQmlComponent component(&engine, QUrl(QStringLiteral("qrc:/app/qml/Shell.qml")));
+    if (component.isLoading())
+        ASSERT_TRUE(QTest::qWaitFor([&] { return !component.isLoading(); }, 30000));
+    ASSERT_FALSE(component.isError()) << component.errorString().toStdString();
+    std::unique_ptr<QObject> object(component.createWithInitialProperties(
+        {{QStringLiteral("workspace"), QVariant::fromValue(&workspace)}}));
+    ASSERT_NE(object, nullptr) << component.errorString().toStdString();
+    auto* window = qobject_cast<QQuickWindow*>(object.get());
+    ASSERT_NE(window, nullptr);
+    QCoreApplication::processEvents();
+
+    auto* exportAction =
+        window->findChild<QObject*>(QStringLiteral("exportCurrent3DModelStep"));
+    auto* exportDialog =
+        window->findChild<QObject*>(QStringLiteral("board3DStepExportDialog"));
+    auto* contextMenu =
+        window->findChild<QObject*>(QStringLiteral("board3DContextMenu"));
+    auto* treeExport =
+        window->findChild<QObject*>(QStringLiteral("exportBoard3DStep"));
+    auto* projectPanel =
+        window->findChild<QObject*>(QStringLiteral("projectPanel"));
+    ASSERT_NE(exportAction, nullptr);
+    ASSERT_NE(exportDialog, nullptr);
+    ASSERT_NE(contextMenu, nullptr);
+    ASSERT_NE(treeExport, nullptr);
+    ASSERT_NE(projectPanel, nullptr);
+    EXPECT_EQ(exportDialog->property("fileMode").toInt(),
+              static_cast<int>(2)); // FileDialog.SaveFile
+    EXPECT_EQ(exportDialog->property("defaultSuffix").toString(),
+              QStringLiteral("step"));
+    EXPECT_TRUE(exportDialog->property("nameFilters").toStringList().join(
+        QLatin1Char(' ')).contains(QStringLiteral("*.step")));
+
+    QQmlExpression generatedNameExpression(
+        engine.rootContext(), object.get(),
+        QStringLiteral(
+            "makeStepExportFileName('project:漂亮<>', 'pcb?')"));
+    bool generatedNameUndefined = false;
+    const QVariant generatedName =
+        generatedNameExpression.evaluate(&generatedNameUndefined);
+    ASSERT_FALSE(generatedNameExpression.hasError())
+        << generatedNameExpression.error().toString().toStdString();
+    EXPECT_FALSE(generatedNameUndefined);
+    EXPECT_EQ(generatedName.toString(),
+              QStringLiteral("project-漂亮-pcb-.step"));
+
+    ASSERT_TRUE(QMetaObject::invokeMethod(
+        object.get(), "create3DModel", Qt::DirectConnection));
+    if (session->board3DThicknessRequired())
+        session->submit3DThickness(
+            easydrc::board3d::kDefaultThicknessMm, true);
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            return !session->board3DBusy() && session->board3DReady() &&
+                   workspace.activeDocumentViewKind() == QStringLiteral("3d");
+        },
+        30000));
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] { return exportAction->property("enabled").toBool(); }, 5000));
+
+    EXPECT_FALSE(workspace.outputVisible());
+    QTemporaryDir failureDirectory;
+    ASSERT_TRUE(failureDirectory.isValid());
+    session->boardModels()->setStepExportFunctionForTests(
+        [](const easydrc::board3d::BoardBRep&,
+           const std::filesystem::path&) {
+            easydrc::board3d::StepExportResult result;
+            result.success = false;
+            result.error = "UI 日志可见性测试";
+            return result;
+        });
+    QSignalSpy failedExport(
+        session, &easydrc::app::ProjectSession::board3DStepExportFinished);
+    ASSERT_TRUE(session->exportBoardModelStep(
+        session->activeBoardModelKey(),
+        QUrl::fromLocalFile(failureDirectory.filePath(
+            QStringLiteral("failed.step")))));
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            return !session->board3DStepExportBusy() &&
+                   failedExport.count() == 1;
+        },
+        30000));
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] { return workspace.outputVisible(); }, 1000));
+
+    contextMenu->setProperty("canExport", true);
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] { return treeExport->property("enabled").toBool(); }, 1000));
+
+    const auto modelKey = session->activeBoardModelKey();
+    const auto modelViewKey =
+        documentViewKey(workspace, QStringLiteral("3d"), modelKey);
+    ASSERT_FALSE(modelViewKey.isEmpty());
+    ASSERT_TRUE(workspace.closeDocumentView(modelViewKey));
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            return workspace.activeDocumentViewKey() ==
+                   QStringLiteral("p:0:2d");
+        },
+        1000));
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] { return !exportAction->property("enabled").toBool(); }, 1000));
+    EXPECT_TRUE(session->board3DCanExportStep());
+    contextMenu->setProperty("canExport", true);
+    EXPECT_TRUE(treeExport->property("enabled").toBool());
+
+    session->deleteBoardModel(modelKey);
+    EXPECT_FALSE(session->board3DCanExportStep());
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] { return !exportAction->property("enabled").toBool(); }, 1000));
+    EXPECT_FALSE(session->canExportBoardModelStep(modelKey));
+    contextMenu->setProperty("canExport",
+                             session->canExportBoardModelStep(modelKey));
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] { return !treeExport->property("enabled").toBool(); }, 1000));
+}
+
+#include <QElapsedTimer>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <thread>
+
+TEST(Board3DController, DropsRunningBuildWhenSessionIsDestroyed) {
+    const auto root = fixture::make_f1("board3d_controller_lifecycle");
+    auto document = std::make_shared<edb::PcbDocument>();
+    const auto imported = easydrc::io::import_odb_directory(*document, root);
+    ASSERT_TRUE(imported.ok) << imported.error;
+    const auto step = document->current_root_step();
+    ASSERT_TRUE(step.valid());
+
+    std::mutex gateMutex;
+    std::condition_variable gate;
+    bool release = false;
+    std::atomic_bool entered{false};
+    std::atomic_bool workerDone{false};
+
+    easydrc::app::BoardModelController::BuildFunction blockedBuild =
+        [&](const easydrc::board3d::BoardBuildInput& input,
+            const easydrc::board3d::BoardBuildOptions&,
+            easydrc::board3d::CancelCheck) {
+            entered.store(true, std::memory_order_release);
+            std::unique_lock lock(gateMutex);
+            static_cast<void>(gate.wait_for(
+                lock, std::chrono::seconds(10), [&] { return release; }));
+            easydrc::board3d::BoardBuildResult result;
+            result.status = easydrc::board3d::BoardBuildStatus::Failed;
+            result.input = std::make_shared<const easydrc::board3d::BoardBuildInput>(input);
+            workerDone.store(true, std::memory_order_release);
+            return result;
+        };
+
+    int logCount = 0;
+    auto controller = std::make_unique<easydrc::app::BoardModelController>(
+        document, pathString(root));
+    controller->setPersistenceEnabled(false);
+    controller->setActiveProvider([] { return true; });
+    controller->setCurrentStepProvider([step] { return step; });
+    controller->setBuildFunctionForTests(blockedBuild);
+    QObject::connect(controller.get(), &easydrc::app::BoardModelController::logMessage,
+                     &*controller, [&](const QString&, const QString&) { ++logCount; });
+
+    controller->requestCreate(step);
+    if (controller->thicknessRequired())
+        controller->submitThickness(easydrc::board3d::kDefaultThicknessMm, true);
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] { return entered.load(std::memory_order_acquire); }, 5000));
+
+    const int logsBeforeDestruction = logCount;
+    std::thread failSafeRelease([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        std::lock_guard lock(gateMutex);
+        release = true;
+        gate.notify_all();
+    });
+    QElapsedTimer elapsed;
+    elapsed.start();
+    controller.reset();
+    EXPECT_LT(elapsed.elapsed(), 250);
+    failSafeRelease.join();
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] { return workerDone.load(std::memory_order_acquire); }, 5000));
+    QTest::qWait(50);
+    EXPECT_EQ(logCount, logsBeforeDestruction);
+}
+
+TEST(Board3DController, PreviewStatusIdentifiesRoutAndLogsDiagnostics) {
+    const auto root = fixture::make_f1("board3d_preview_diagnostics");
+    auto document = std::make_shared<edb::PcbDocument>();
+    const auto imported = easydrc::io::import_odb_directory(*document, root);
+    ASSERT_TRUE(imported.ok) << imported.error;
+    const auto step = document->current_root_step();
+    ASSERT_TRUE(step.valid());
+
+    easydrc::app::BoardModelController::BuildFunction previewBuild =
+        [](const easydrc::board3d::BoardBuildInput& input,
+           const easydrc::board3d::BoardBuildOptions& options,
+           easydrc::board3d::CancelCheck cancelled) {
+            auto result = easydrc::board3d::build_board(input, options, cancelled);
+            if (!result.success || !result.input)
+                return result;
+
+            auto snapshot = *result.input;
+            snapshot.thickness_confirmed = true;
+            snapshot.thickness_mm = result.thickness.value_mm;
+            snapshot.unhandled_rout_features = 1;
+            result.input =
+                std::make_shared<const easydrc::board3d::BoardBuildInput>(
+                    std::move(snapshot));
+            result.stats.resolved_rout_features = 3;
+            result.stats.unhandled_rout_features = 1;
+            result.stats.rout_profile_evidence_layers = 1;
+            result.status = easydrc::board3d::BoardBuildStatus::Preview;
+            result.thickness.confirmed = true;
+            result.thickness.preview = false;
+            result.diagnostics.push_back({
+                easydrc::board3d::DiagnosticSeverity::Warning,
+                easydrc::board3d::DiagnosticCode::RoutUnhandled,
+                "test ROUT path is not interpreted",
+                std::nullopt,
+            });
+            return result;
+        };
+
+    QStringList logs;
+    easydrc::app::BoardModelController controller(document, pathString(root));
+    controller.setPersistenceEnabled(false);
+    controller.setActiveProvider([] { return true; });
+    controller.setCurrentStepProvider([step] { return step; });
+    controller.setBuildFunctionForTests(previewBuild);
+    QObject::connect(&controller, &easydrc::app::BoardModelController::logMessage,
+                     &controller, [&](const QString&, const QString& message) {
+                         logs.push_back(message);
+                     });
+
+    controller.requestCreate(step);
+    if (controller.thicknessRequired())
+        controller.submitThickness(easydrc::board3d::kDefaultThicknessMm, false);
+    ASSERT_TRUE(QTest::qWaitFor([&] { return !controller.busy(); }, 30000));
+
+    const auto model = controller.snapshotForStep(step);
+    ASSERT_TRUE(model.meshReady);
+    EXPECT_TRUE(controller.canExportStep(model.key));
+    EXPECT_TRUE(model.preview);
+    EXPECT_EQ(model.status, QStringLiteral("预览 · ROUT 刀路未解释"));
+
+    const auto properties = controller.properties(model.key);
+    EXPECT_TRUE(properties.value(QStringLiteral("thicknessConfirmed")).toBool());
+    EXPECT_TRUE(properties.value(QStringLiteral("brepPresent")).toBool());
+    EXPECT_TRUE(properties.value(QStringLiteral("brepReady")).toBool());
+    EXPECT_TRUE(properties.value(QStringLiteral("brepClosed")).toBool());
+    EXPECT_EQ(properties.value(QStringLiteral("resolvedRoutFeatures")).toULongLong(),
+              3u);
+    EXPECT_EQ(properties.value(QStringLiteral("unhandledRoutFeatures")).toULongLong(),
+              1u);
+    EXPECT_EQ(properties.value(QStringLiteral("routProfileEvidenceLayers"))
+                  .toULongLong(),
+              1u);
+    for (const QString& field : {
+             QStringLiteral("resolvedBlindHoles"),
+             QStringLiteral("resolvedBuriedHoles"),
+             QStringLiteral("resolvedFiniteDepthSlots"),
+             QStringLiteral("brepWireCount"),
+             QStringLiteral("brepShellCount"),
+             QStringLiteral("brepEdgeCount"),
+             QStringLiteral("brepBadEdgeCount"),
+         }) {
+        EXPECT_TRUE(properties.contains(field)) << field.toStdString();
+    }
+    EXPECT_GT(properties.value(QStringLiteral("brepShellCount")).toULongLong(),
+              0u);
+    EXPECT_GT(properties.value(QStringLiteral("brepEdgeCount")).toULongLong(),
+              0u);
+    const auto diagnostics =
+        properties.value(QStringLiteral("diagnostics")).toString();
+    EXPECT_TRUE(diagnostics.contains(QStringLiteral("rout_unhandled")));
+    EXPECT_TRUE(diagnostics.contains(QStringLiteral("test ROUT path")));
+    EXPECT_TRUE(std::any_of(logs.cbegin(), logs.cend(), [&](const QString& line) {
+        return line.contains(QStringLiteral("ROUT 刀路未解释")) &&
+               line.contains(QStringLiteral("rout_unhandled"));
+    }));
+}
+
+TEST(Board3DController, RejectsSuccessfulMeshWithoutOcctBrep) {
+    const auto root = fixture::make_f1("board3d_missing_brep");
+    auto document = std::make_shared<edb::PcbDocument>();
+    const auto imported = easydrc::io::import_odb_directory(*document, root);
+    ASSERT_TRUE(imported.ok) << imported.error;
+    const auto step = document->current_root_step();
+    ASSERT_TRUE(step.valid());
+
+    easydrc::app::BoardModelController::BuildFunction missingBrep =
+        [](const easydrc::board3d::BoardBuildInput& input,
+           const easydrc::board3d::BoardBuildOptions& options,
+           easydrc::board3d::CancelCheck cancelled) {
+            auto result = easydrc::board3d::build_board(input, options, cancelled);
+            if (result.success)
+                result.brep.reset();
+            return result;
+        };
+
+    QStringList logs;
+    std::atomic_int textureCalls{0};
+    easydrc::app::BoardModelController controller(document, pathString(root));
+    controller.setPersistenceEnabled(false);
+    controller.setActiveProvider([] { return true; });
+    controller.setCurrentStepProvider([step] { return step; });
+    controller.setBuildFunctionForTests(missingBrep);
+    controller.setSurfaceFunctionForTests(
+        [&](const easydrc::view::BoardSurfaceInput&,
+            easydrc::board3d::CancelCheck) {
+            textureCalls.fetch_add(1, std::memory_order_relaxed);
+            return easydrc::view::BoardSurfaceImages{};
+        });
+    QObject::connect(&controller, &easydrc::app::BoardModelController::logMessage,
+                     &controller, [&](const QString&, const QString& message) {
+                         logs.push_back(message);
+                     });
+
+    controller.requestCreate(step);
+    if (controller.thicknessRequired())
+        controller.submitThickness(easydrc::board3d::kDefaultThicknessMm, false);
+    ASSERT_TRUE(QTest::qWaitFor([&] { return !controller.busy(); }, 30000));
+
+    const auto model = controller.snapshotForStep(step);
+    EXPECT_FALSE(model.meshReady);
+    EXPECT_FALSE(model.brepReady);
+    EXPECT_EQ(model.state, QStringLiteral("error"));
+    EXPECT_FALSE(controller.canExportStep(model.key));
+    EXPECT_TRUE(std::any_of(logs.cbegin(), logs.cend(), [](const QString& line) {
+        return line.contains(QStringLiteral("OCCT B-Rep"));
+    }));
+    EXPECT_EQ(textureCalls.load(std::memory_order_relaxed), 0);
+}
+
+TEST(Board3DManifest, PreservesEntryAlgorithmVersionDuringUnrelatedSave) {
+    const auto root = fixture::make_f1("board3d_manifest_version");
+    auto document = std::make_shared<edb::PcbDocument>();
+    const auto imported = easydrc::io::import_odb_directory(*document, root);
+    ASSERT_TRUE(imported.ok) << imported.error;
+    const auto step = document->current_root_step();
+    ASSERT_TRUE(step.valid());
+
+    QString stepName;
+    {
+        const auto view = document->read();
+        const auto* definition = view.find<edb::StepDefinition>(step);
+        ASSERT_NE(definition, nullptr);
+        stepName = QString::fromStdString(definition->name);
+    }
+
+    const auto manifestRoot = root / "manifests";
+    easydrc::app::BoardModelManifestStore store(pathString(manifestRoot));
+    easydrc::app::BoardModelManifest manifest;
+    manifest.sourcePath = pathString(root);
+    {
+        const auto view = document->read();
+        manifest.sourceFingerprint =
+            QString::fromStdString(view.manifest().source_fingerprint);
+    }
+
+    easydrc::app::BoardModelManifestEntry legacy;
+    legacy.stepName = stepName;
+    legacy.algorithmVersion = QStringLiteral("legacy-board-v0");
+    legacy.createdAt = QStringLiteral("2026-01-01T00:00:00.000Z");
+    legacy.updatedAt = legacy.createdAt;
+    manifest.models.push_back(legacy);
+
+    easydrc::app::BoardModelManifestEntry removable;
+    removable.stepName = QStringLiteral("removed-step");
+    removable.algorithmVersion = easydrc::app::board3d_algorithm_version();
+    removable.createdAt = legacy.createdAt;
+    removable.updatedAt = legacy.createdAt;
+    manifest.models.push_back(removable);
+
+    QString saveError;
+    ASSERT_TRUE(store.save(manifest, &saveError)) << saveError.toStdString();
+
+    easydrc::app::BoardModelController controller(
+        document, pathString(root), pathString(manifestRoot));
+    controller.reloadManifest();
+
+    const auto legacySnapshot = controller.snapshotForStep(step);
+    ASSERT_FALSE(legacySnapshot.key.isEmpty());
+    EXPECT_EQ(legacySnapshot.state, QStringLiteral("stale"));
+    EXPECT_EQ(controller.properties(legacySnapshot.key)
+                  .value(QStringLiteral("algorithmVersion"))
+                  .toString(),
+              QStringLiteral("legacy-board-v0"));
+
+    std::atomic_int buildCalls{0};
+    std::atomic_int surfaceCalls{0};
+    QStringList logs;
+    controller.setBuildFunctionForTests(
+        [&](const easydrc::board3d::BoardBuildInput& input,
+            const easydrc::board3d::BoardBuildOptions& options,
+            easydrc::board3d::CancelCheck cancelled) {
+            buildCalls.fetch_add(1, std::memory_order_relaxed);
+            return easydrc::board3d::build_board(
+                input, options, std::move(cancelled));
+        });
+    controller.setSurfaceFunctionForTests(
+        [&](const easydrc::view::BoardSurfaceInput&,
+            easydrc::board3d::CancelCheck) {
+            surfaceCalls.fetch_add(1, std::memory_order_relaxed);
+            return easydrc::view::BoardSurfaceImages{};
+        });
+    QObject::connect(
+        &controller, &easydrc::app::BoardModelController::logMessage,
+        &controller,
+        [&](const QString&, const QString& message) {
+            logs.push_back(message);
+        });
+    EXPECT_FALSE(controller.openModel(legacySnapshot.key));
+    EXPECT_FALSE(controller.busy());
+    EXPECT_EQ(buildCalls.load(std::memory_order_relaxed), 0);
+    EXPECT_EQ(surfaceCalls.load(std::memory_order_relaxed), 0);
+    EXPECT_TRUE(std::any_of(
+        logs.cbegin(), logs.cend(), [](const QString& message) {
+            return message.contains(QStringLiteral("工具 → 创建3D模型"));
+        }));
+
+    QString removableKey;
+    for (const auto& model : controller.snapshots()) {
+        if (model.stepName == QStringLiteral("removed-step")) {
+            removableKey = model.key;
+            break;
+        }
+    }
+    ASSERT_FALSE(removableKey.isEmpty());
+    ASSERT_TRUE(controller.deleteModel(removableKey));
+
+    QFile file(store.manifestPath(pathString(root)));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    const auto saved = QJsonDocument::fromJson(file.readAll()).object();
+    QString savedAlgorithm;
+    for (const auto& value : saved.value(QStringLiteral("models")).toArray()) {
+        const auto object = value.toObject();
+        if (object.value(QStringLiteral("step")).toString() == stepName)
+            savedAlgorithm =
+                object.value(QStringLiteral("algorithm")).toString();
+    }
+    EXPECT_EQ(savedAlgorithm, QStringLiteral("legacy-board-v0"));
+}
+
+TEST(Board3DController, FailedRebuildKeepsOldModelAndParametersAndReportsError) {
+    const auto root = fixture::make_f1("board3d_failed_rebuild_transaction");
+    auto document = std::make_shared<edb::PcbDocument>();
+    const auto imported = easydrc::io::import_odb_directory(*document, root);
+    ASSERT_TRUE(imported.ok) << imported.error;
+    const auto step = document->current_root_step();
+    ASSERT_TRUE(step.valid());
+
+    edb::StepDefinition definition;
+    {
+        const auto view = document->read();
+        const auto* stored = view.find<edb::StepDefinition>(step);
+        ASSERT_NE(stored, nullptr);
+        definition = *stored;
+    }
+    definition.thickness_mm = 1.6;
+    definition.thickness_confirmed = true;
+    ASSERT_TRUE(document->modify(definition).ok);
+
+    easydrc::app::ProjectSession session(
+        document, step, QStringLiteral("failure"), pathString(root),
+        QStringLiteral("top"));
+    session.setBoardModelPersistenceEnabled(false);
+    session.create3DModel();
+    if (session.board3DThicknessRequired())
+        session.submit3DThickness(easydrc::board3d::kDefaultThicknessMm, false);
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] { return !session.board3DBusy() && session.board3DReady(); }, 30000));
+
+    const auto modelKey = session.activeBoardModelKey();
+    ASSERT_FALSE(modelKey.isEmpty());
+    const auto oldMesh = session.boardModels()->activeMesh();
+    ASSERT_NE(oldMesh, nullptr);
+    const auto oldSurfaces = session.boardModels()->activeSurfaces();
+    const auto oldTopCacheKey = oldSurfaces.top.cacheKey();
+    const auto oldBottomCacheKey = oldSurfaces.bottom.cacheKey();
+
+    {
+        const auto view = document->read();
+        const auto* stored = view.find<edb::StepDefinition>(step);
+        ASSERT_NE(stored, nullptr);
+        definition = *stored;
+    }
+    definition.thickness_mm = 0.0;
+    definition.thickness_confirmed = false;
+    const auto changed = document->modify(definition);
+    ASSERT_TRUE(changed.ok) << changed.error;
+    session.boardModels()->documentChanged(changed.revision);
+
+    session.boardModels()->setBuildFunctionForTests(
+        [](const easydrc::board3d::BoardBuildInput& input,
+           const easydrc::board3d::BoardBuildOptions& options,
+           easydrc::board3d::CancelCheck cancelled) {
+            auto result = easydrc::board3d::build_board(
+                input, options, std::move(cancelled));
+            result.brep.reset();
+            return result;
+        });
+
+    session.create3DModel();
+    ASSERT_TRUE(session.board3DThicknessRequired());
+    session.submit3DThickness(2.0, false);
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            return !session.board3DBusy() &&
+                   session.board3DState() == QStringLiteral("error");
+        },
+        30000));
+
+    EXPECT_EQ(session.activeBoardModelKey(), modelKey);
+    EXPECT_EQ(session.boardModels()->activeMesh(), oldMesh);
+    EXPECT_EQ(session.boardModels()->activeSurfaces().top.cacheKey(),
+              oldTopCacheKey);
+    EXPECT_EQ(session.boardModels()->activeSurfaces().bottom.cacheKey(),
+              oldBottomCacheKey);
+    EXPECT_TRUE(session.board3DInfo().value(QStringLiteral("brepReady")).toBool());
+    EXPECT_FALSE(session.board3DReady());
+
+    session.openBoardModel(modelKey);
+    EXPECT_FALSE(session.board3DThicknessRequired());
+    EXPECT_FALSE(session.board3DBusy());
+    EXPECT_EQ(session.activeBoardModelKey(), modelKey);
+    EXPECT_EQ(session.boardModels()->activeMesh(), oldMesh);
+    EXPECT_EQ(session.board3DState(), QStringLiteral("error"));
+}
+
+TEST(Board3DController, FailedManifestWriteRollsBackDelete) {
+    const auto root = fixture::make_f1("board3d_delete_rollback");
+    auto document = std::make_shared<edb::PcbDocument>();
+    const auto imported = easydrc::io::import_odb_directory(*document, root);
+    ASSERT_TRUE(imported.ok) << imported.error;
+    const auto step = document->current_root_step();
+    ASSERT_TRUE(step.valid());
+
+    edb::StepDefinition definition;
+    {
+        const auto view = document->read();
+        const auto* stored = view.find<edb::StepDefinition>(step);
+        ASSERT_NE(stored, nullptr);
+        definition = *stored;
+    }
+    definition.thickness_mm = 1.6;
+    definition.thickness_confirmed = true;
+    ASSERT_TRUE(document->modify(definition).ok);
+
+    easydrc::app::BoardModelController controller(document, pathString(root));
+    controller.setPersistenceEnabled(false);
+    controller.setActiveProvider([] { return true; });
+    controller.setCurrentStepProvider([step] { return step; });
+    controller.requestCreate(step);
+    if (controller.thicknessRequired())
+        controller.submitThickness(easydrc::board3d::kDefaultThicknessMm, false);
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] { return !controller.busy() && !controller.activeKey().isEmpty(); },
+        30000));
+
+    const auto model = controller.snapshotForStep(step);
+    ASSERT_TRUE(model.meshReady);
+    ASSERT_EQ(controller.activeKey(), model.key);
+    const auto oldMesh = controller.activeMesh();
+    ASSERT_NE(oldMesh, nullptr);
+    const auto oldSurfaces = controller.activeSurfaces();
+    const auto oldTopCacheKey = oldSurfaces.top.cacheKey();
+    const auto oldBottomCacheKey = oldSurfaces.bottom.cacheKey();
+    const auto modelCount = controller.snapshots().size();
+
+    const auto blocker = root / "manifest-root-is-a-file";
+    fixture::write_file(blocker, "not a directory");
+    controller.setManifestRoot(pathString(blocker));
+    controller.setPersistenceEnabled(true);
+
+    QStringList rollbackLogs;
+    QObject::connect(&controller, &easydrc::app::BoardModelController::logMessage,
+                     &controller, [&](const QString&, const QString& message) {
+                         rollbackLogs.push_back(message);
+                     });
+    EXPECT_FALSE(controller.deleteModel(model.key));
+    EXPECT_TRUE(std::any_of(
+        rollbackLogs.cbegin(), rollbackLogs.cend(), [](const QString& message) {
+            return message.contains(QStringLiteral("删除已回滚"));
+        }));
+    EXPECT_EQ(controller.activeKey(), model.key);
+    EXPECT_EQ(controller.activeMesh(), oldMesh);
+    EXPECT_EQ(controller.activeSurfaces().top.cacheKey(), oldTopCacheKey);
+    EXPECT_EQ(controller.activeSurfaces().bottom.cacheKey(), oldBottomCacheKey);
+    EXPECT_EQ(controller.snapshots().size(), modelCount);
+    const auto restored = controller.snapshotForStep(step);
+    EXPECT_EQ(restored.key, model.key);
+    EXPECT_TRUE(restored.meshReady);
+    EXPECT_TRUE(restored.brepReady);
+    EXPECT_EQ(restored.state, model.state);
+    EXPECT_EQ(restored.status, model.status);
+}
+
+TEST(Board3DController, CancelledBuildSkipsTextureRasterization) {
+    const auto root = fixture::make_f1("board3d_cancel_before_texture");
+    auto document = std::make_shared<edb::PcbDocument>();
+    const auto imported = easydrc::io::import_odb_directory(*document, root);
+    ASSERT_TRUE(imported.ok) << imported.error;
+    const auto step = document->current_root_step();
+    ASSERT_TRUE(step.valid());
+
+    edb::StepDefinition definition;
+    {
+        const auto view = document->read();
+        const auto* stored = view.find<edb::StepDefinition>(step);
+        ASSERT_NE(stored, nullptr);
+        definition = *stored;
+    }
+    definition.thickness_mm = 1.6;
+    definition.thickness_confirmed = true;
+    ASSERT_TRUE(document->modify(definition).ok);
+
+    std::mutex gateMutex;
+    std::condition_variable gate;
+    bool release = false;
+    std::atomic_bool entered{false};
+    std::atomic_int textureCalls{0};
+
+    easydrc::app::BoardModelController controller(document, pathString(root));
+    controller.setPersistenceEnabled(false);
+    controller.setBuildFunctionForTests(
+        [&](const easydrc::board3d::BoardBuildInput& input,
+            const easydrc::board3d::BoardBuildOptions& options,
+            easydrc::board3d::CancelCheck) {
+            entered.store(true, std::memory_order_release);
+            std::unique_lock lock(gateMutex);
+            gate.wait_for(lock, std::chrono::seconds(10), [&] { return release; });
+            return easydrc::board3d::build_board(input, options);
+        });
+    controller.setSurfaceFunctionForTests(
+        [&](const easydrc::view::BoardSurfaceInput&,
+            easydrc::board3d::CancelCheck) {
+            textureCalls.fetch_add(1, std::memory_order_relaxed);
+            return easydrc::view::BoardSurfaceImages{};
+        });
+
+    controller.requestCreate(step);
+    if (controller.thicknessRequired())
+        controller.submitThickness(easydrc::board3d::kDefaultThicknessMm, false);
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] { return entered.load(std::memory_order_acquire); }, 5000));
+
+    const auto model = controller.snapshotForStep(step);
+    ASSERT_FALSE(model.key.isEmpty());
+    ASSERT_TRUE(controller.deleteModel(model.key));
+
+    {
+        std::lock_guard lock(gateMutex);
+        release = true;
+    }
+    gate.notify_all();
+
+    ASSERT_TRUE(QTest::qWaitFor([&] { return !controller.busy(); }, 30000));
+    EXPECT_EQ(textureCalls.load(std::memory_order_relaxed), 0);
+}
+
+TEST(Board3DController, KeepsInactiveTexturesUntilModelDeletion) {
+    const auto root = fixture::make_f1("board3d_texture_cache");
+    fixture::fs::copy(root / "steps" / "pcb", root / "steps" / "second",
+                      fixture::fs::copy_options::recursive |
+                          fixture::fs::copy_options::overwrite_existing);
+
+    auto document = std::make_shared<edb::PcbDocument>();
+    const auto imported = easydrc::io::import_odb_directory(*document, root);
+    ASSERT_TRUE(imported.ok) << imported.error;
+
+    edb::EntityId firstStep;
+    edb::EntityId secondStep;
+    {
+        const auto view = document->read();
+        if (const auto steps = view.by_type(edb::EntityType::StepDefinition)) {
+            for (const auto id : *steps) {
+                const auto* definition = view.find<edb::StepDefinition>(id);
+                if (!definition)
+                    continue;
+                if (definition->name == "pcb")
+                    firstStep = id;
+                else if (definition->name == "second")
+                    secondStep = id;
+            }
+        }
+    }
+    ASSERT_TRUE(firstStep.valid());
+    ASSERT_TRUE(secondStep.valid());
+
+    auto currentStep = firstStep;
+    easydrc::app::BoardModelController controller(document, pathString(root));
+    controller.setPersistenceEnabled(false);
+    controller.setActiveProvider([] { return true; });
+    controller.setCurrentStepProvider([&] { return currentStep; });
+    std::atomic_int surfaceCalls{0};
+    controller.setSurfaceFunctionForTests(
+        [&](const easydrc::view::BoardSurfaceInput&,
+            easydrc::board3d::CancelCheck) {
+            surfaceCalls.fetch_add(1, std::memory_order_relaxed);
+            easydrc::view::BoardSurfaceImages result;
+            result.top = QImage(4, 4, QImage::Format_RGBA8888);
+            result.bottom = QImage(4, 4, QImage::Format_RGBA8888);
+            result.top.fill(Qt::darkGreen);
+            result.bottom.fill(Qt::darkBlue);
+            result.size = QSize(4, 4);
+            result.pixelsPerMm = 1.0;
+            result.topAvailable = true;
+            result.bottomAvailable = true;
+            return result;
+        });
+
+    controller.requestCreate(firstStep);
+    if (controller.thicknessRequired())
+        controller.submitThickness(easydrc::board3d::kDefaultThicknessMm, false);
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] { return !controller.busy() && !controller.activeKey().isEmpty(); },
+        30000));
+    const auto firstKey = controller.activeKey();
+
+    currentStep = secondStep;
+    controller.requestCreate(secondStep);
+    if (controller.thicknessRequired())
+        controller.submitThickness(easydrc::board3d::kDefaultThicknessMm, false);
+    ASSERT_TRUE(QTest::qWaitFor(
+        [&] {
+            return !controller.busy() &&
+                   !controller.activeKey().isEmpty() &&
+                   controller.activeKey() != firstKey;
+        },
+        30000));
+
+    const auto secondKey = controller.activeKey();
+    EXPECT_TRUE(controller.properties(secondKey)
+                    .value(QStringLiteral("textureCached"))
+                    .toBool());
+    EXPECT_GT(controller.properties(secondKey)
+                  .value(QStringLiteral("textureCacheBytes"))
+                  .toLongLong(),
+              0);
+    EXPECT_TRUE(controller.activeSurfaces().topAvailable);
+    EXPECT_TRUE(controller.activeSurfaces().bottomAvailable);
+    EXPECT_TRUE(controller.properties(firstKey)
+                    .value(QStringLiteral("textureCached"))
+                    .toBool());
+    EXPECT_GT(controller.properties(firstKey)
+                  .value(QStringLiteral("textureCacheBytes"))
+                  .toLongLong(),
+              0);
+    EXPECT_TRUE(controller.snapshotForStep(firstStep).topTextureAvailable);
+    EXPECT_TRUE(controller.snapshotForStep(firstStep).bottomTextureAvailable);
+    const auto firstMesh = controller.meshFor(firstKey);
+    const auto secondMesh = controller.meshFor(secondKey);
+    ASSERT_NE(firstMesh, nullptr);
+    ASSERT_NE(secondMesh, nullptr);
+    EXPECT_EQ(surfaceCalls.load(std::memory_order_relaxed), 2);
+
+    EXPECT_TRUE(controller.openModel(firstKey));
+    EXPECT_FALSE(controller.busy());
+    EXPECT_EQ(surfaceCalls.load(std::memory_order_relaxed), 2);
+    EXPECT_EQ(controller.meshFor(firstKey), firstMesh);
+    EXPECT_EQ(controller.meshFor(secondKey), secondMesh);
 }

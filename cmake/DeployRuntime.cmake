@@ -8,6 +8,7 @@ file(MAKE_DIRECTORY "${DEST}")
 
 set(_patterns
     "klayout_.*\\.dll$"
+    "TK[A-Za-z0-9_]+\\.dll$"
     "easydrc_odb_.*\\.dll$"
     "pthreadVC3.*\\.dll$"
     "z\\.dll$"
@@ -21,6 +22,8 @@ set(_patterns
     "libprotobufd?\\.dll$"
     "libcrypto-3-x64\\.dll$"
     "libssl-3-x64\\.dll$"
+    "freetype\\.dll$"
+    "libpng16\\.dll$"
 )
 
 function(_copy_runtime_dlls dir)
@@ -51,6 +54,7 @@ endfunction()
 _copy_runtime_dlls("${KLAYOUT_BIN}")
 _copy_runtime_dlls("${ODBCORE_BIN}")
 _copy_runtime_dlls("${ODBUTILS_BIN}")
+_copy_runtime_dlls("${TKERNEL_BIN}")
 if(DEFINED VCPKG_BIN AND NOT VCPKG_BIN STREQUAL "")
     _copy_runtime_dlls("${VCPKG_BIN}")
 endif()

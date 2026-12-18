@@ -15,6 +15,7 @@ Rectangle {
     signal openArchiveRequested()
     signal aboutRequested()
     signal manageDfmRequested()
+    signal exportCurrent3DModelRequested()
 
     implicitHeight: Theme.titleBarHeight
     color: Theme.chromeBg
@@ -27,8 +28,28 @@ Rectangle {
         case "view":
             viewMenu.open();
             return true;
+        case "tools":
+            toolsMenu.open();
+            return true;
         case "help":
             helpMenu.open();
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    function triggerAction(name) {
+        switch (String(name).toLowerCase()) {
+        case "create3dmodel":
+            if (!create3DModelAction.enabled)
+                return false;
+            create3DModelAction.trigger();
+            return true;
+        case "exportcurrent3dmodelstep":
+            if (!exportCurrent3DModelStep.enabled)
+                return false;
+            exportCurrent3DModelStep.trigger();
             return true;
         default:
             return false;
@@ -50,6 +71,55 @@ Rectangle {
         text: "打开 ODB++ 归档…"
         shortcut: StandardKey.Open
         onTriggered: root.openArchiveRequested()
+    }
+
+    Action {
+        id: exportCurrent3DModelStep
+        objectName: "exportCurrent3DModelStep"
+        text: "导出当前 3D 模型为 STEP…"
+        enabled: root.workspace.activeDocumentViewKind === "3d"
+                 && root.workspace.currentSession.board3DCanExportStep
+                 && !root.workspace.currentSession.board3DStepExportBusy
+        onTriggered: root.exportCurrent3DModelRequested()
+    }
+
+    Action {
+        id: create3DModelAction
+        objectName: "create3DModel"
+        text: "创建3D模型"
+        enabled: root.workspace.currentSession.board3DCanCreate
+        shortcut: "Ctrl+Shift+3"
+        onTriggered: root.workspace.currentSession.create3DModel()
+    }
+
+    Action {
+        id: autoTileAction
+        objectName: "tileLayoutAuto"
+        text: "自动网格"
+        checkable: true
+        onTriggered: root.workspace.tileLayout = "auto"
+    }
+
+    Action {
+        id: horizontalTileAction
+        objectName: "tileLayoutHorizontal"
+        text: "水平平铺"
+        checkable: true
+        onTriggered: root.workspace.tileLayout = "horizontal"
+    }
+
+    Action {
+        id: verticalTileAction
+        objectName: "tileLayoutVertical"
+        text: "垂直平铺"
+        checkable: true
+        onTriggered: root.workspace.tileLayout = "vertical"
+    }
+
+    ActionGroup {
+        id: tileLayoutGroup
+        exclusive: true
+        actions: [autoTileAction, horizontalTileAction, verticalTileAction]
     }
 
     RowLayout {
@@ -110,6 +180,15 @@ Rectangle {
                 }
                 MenuSeparator {}
                 MenuItem {
+                    action: exportCurrent3DModelStep
+                    ToolTip.visible: hovered
+                    ToolTip.text: enabled
+                                  ? "导出当前活动的最终 OCCT 板体 B-Rep。"
+                                  : "需要活动 3D 模型、有效闭合 B-Rep，且当前没有导出任务。"
+                    ToolTip.delay: 400
+                }
+                MenuSeparator {}
+                MenuItem {
                     action: closeProjectAction
                 }
             }
@@ -132,6 +211,31 @@ Rectangle {
                     text: "日志 / 检查结果"
                     checkable: true
                     onTriggered: root.workspace.outputVisible = checked
+                }
+                MenuSeparator {}
+                AppMenu {
+                    objectName: "tileLayoutMenu"
+                    title: "平铺方式"
+
+                    MenuItem {
+                        action: autoTileAction
+                    }
+                    MenuItem {
+                        action: horizontalTileAction
+                    }
+                    MenuItem {
+                        action: verticalTileAction
+                    }
+                }
+            }
+
+            AppMenu {
+                id: toolsMenu
+                objectName: "toolsMenu"
+                title: "工具"
+
+                MenuItem {
+                    action: create3DModelAction
                 }
             }
 
@@ -176,6 +280,27 @@ Rectangle {
         restoreMode: Binding.RestoreBindingOrValue
     }
 
+    Binding {
+        target: autoTileAction
+        property: "checked"
+        value: root.workspace.tileLayout === "auto"
+        restoreMode: Binding.RestoreBindingOrValue
+    }
+
+    Binding {
+        target: horizontalTileAction
+        property: "checked"
+        value: root.workspace.tileLayout === "horizontal"
+        restoreMode: Binding.RestoreBindingOrValue
+    }
+
+    Binding {
+        target: verticalTileAction
+        property: "checked"
+        value: root.workspace.tileLayout === "vertical"
+        restoreMode: Binding.RestoreBindingOrValue
+    }
+
     Rectangle {
         anchors.left: parent.left
         anchors.right: parent.right
@@ -183,4 +308,5 @@ Rectangle {
         height: 1
         color: Theme.chromeLine
     }
+
 }

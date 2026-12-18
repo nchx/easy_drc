@@ -6,9 +6,15 @@
 # 本目标不链接 Qt Widgets / QuickWidgets。
 # ============================================================================
 find_package(Qt6 6.9 REQUIRED COMPONENTS
-    Quick Qml QuickControls2 QuickLayouts QuickDialogs2)
+    Quick Qml Quick3D QuickControls2 QuickLayouts QuickDialogs2 Concurrent)
 
 add_library(pcb_app_session STATIC
+    board3d/board_model_controller.cpp
+    board3d/board_model_controller.hpp
+    board3d/board_model_manifest.cpp
+    board3d/board_model_manifest.hpp
+    board3d/board_model_presentation.cpp
+    board3d/board_model_presentation.hpp
     dfm/controller.cpp
     dfm/controller.hpp
     dfm/files.cpp
@@ -31,7 +37,14 @@ add_library(pcb_app_session STATIC
     session/workspace_tree_model.hpp
 )
 target_include_directories(pcb_app_session PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(pcb_app_session PUBLIC pcb_render easydrc_dfm)
+target_link_libraries(pcb_app_session
+    PUBLIC
+        pcb_render
+        easydrc_board3d
+        easydrc_dfm
+    PRIVATE
+        Qt6::Concurrent
+)
 set_target_properties(pcb_app_session PROPERTIES AUTOMOC ON)
 
 add_executable(easy_drc main.cpp)
@@ -39,6 +52,7 @@ target_link_libraries(easy_drc PRIVATE
     pcb_app_session
     Qt6::Quick
     Qt6::Qml
+    Qt6::Quick3D
     Qt6::QuickControls2
     Qt6::QuickLayouts
     Qt6::QuickDialogs2
@@ -61,6 +75,7 @@ if(TARGET render_tests)
         Qt6::QuickLayouts
         Qt6::QuickDialogs2
         Qt6::Test
+        TKDESTEP
     )
     qt_add_resources(render_tests app_test_qml PREFIX "/app" FILES ${_app_qml})
     # Tests can run next to a copy of the Qt DLLs without a complete QML deployment.

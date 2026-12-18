@@ -4,12 +4,15 @@ add_executable(db_tests
     test_geometry.cpp
     test_importer.cpp
     test_builder.cpp
+    test_board3d.cpp
 )
 target_link_libraries(db_tests PRIVATE
     easydrc_db
+    easydrc_board3d
     GTest::gtest
     GTest::gtest_main
     LibArchive::LibArchive
+    TKDESTEP
 )
 target_include_directories(db_tests PRIVATE
     "${CMAKE_SOURCE_DIR}/src"

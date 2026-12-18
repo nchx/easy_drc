@@ -225,6 +225,17 @@ struct SpatialConstraint {
 };
 
 // ── 定义对象（DefinitionStore）────────────────────────────────────────
+// ODB++ 板级叠层切片。row 及 Z 方向均按矩阵顺序，从顶层 0 向下递减。
+struct LayerStackSlice {
+    std::string layer_name;
+    LayerType layer_type = LayerType::Unknown;
+    int row = -1;
+    double thickness_mm = 0.0;
+    double top_z_mm = 0.0;    // 仅在 StepDefinition.thickness_confirmed 时有效
+    double bottom_z_mm = 0.0; // 缺任一叠层厚度时保持 0，不推算
+    bool thickness_confirmed = false;
+};
+
 // StepDefinition 表示一个 ODB++ Step 的本地设计/制造单元。
 struct StepDefinition {
     EntityHeader header;
@@ -236,6 +247,7 @@ struct StepDefinition {
     std::string thickness_source;
     bool machining_complete = true;
     std::vector<std::string> incomplete_layers;
+    std::vector<LayerStackSlice> layer_stack; // 铜/介电层切片；逐层确认状态见切片
     // 层次：父 StepDefinition 通过 header.definition_id 表达（根为空）。
 };
 

@@ -23,7 +23,8 @@ public:
     void setZoom(double zoom) { camera(center_, zoom); }
     void camera(QPointF center, double zoom);
     Q_INVOKABLE void pan(double dx, double dy);
-    Q_INVOKABLE void zoomAt(double x, double y, double factor);
+    Q_INVOKABLE void zoomCentered(double factor);
+    Q_INVOKABLE QPointF boardCenter() const;
     Q_INVOKABLE QPointF worldAt(QPointF pixel) const;
     Q_INVOKABLE QPointF screenAt(QPointF point) const;
     quint64 uploadedBytes() const { return bytes_->load(); }
@@ -46,6 +47,8 @@ private:
     LayerInput source_, pending_;
     uint64_t sourceEpoch_ = 0, syncedEpoch_ = 0;
     QPointF center_;
+    QPointF boardCenter_;
+    bool hasBoardCenter_ = false;
     double zoom_ = 10;
     bool mirrored_ = false;
     std::shared_ptr<std::atomic<quint64>> bytes_ = std::make_shared<std::atomic<quint64>>(0);

@@ -4,50 +4,111 @@ import QtQuick.Layouts
 import EasyDRC 1.0
 import "../components"
 
-// 多工程标签条。每个工程保留独立画布，切换活动工程由 ProjectWorkspace 驱动。
+// 文档标签条：和文档区窗格共用 workspace.documentViews，页签与窗格一一对应。
 Rectangle {
     id: root
+    objectName: "documentTabsBar"
 
     required property ProjectWorkspace workspace
 
+    readonly property var tabItems: workspace.documentViews
+    readonly property int activeTabIndex: {
+        for (let index = 0; index < tabItems.length; ++index) {
+            if (tabItems[index].viewKey === workspace.activeDocumentViewKey)
+                return index;
+        }
+        return -1;
+    }
+
     implicitHeight: Theme.dockTabHeight
     color: Theme.chromeBg
-    visible: workspace.projects.length > 0
+    visible: tabItems.length > 0
     clip: true
+
+    function viewTitle(view) {
+        const session = view.session;
+        if (!session)
+            return view.title || "";
+        return view.kind === "3d"
+                ? session.jobName + " · 3D · "
+                  + (view.stepName || session.stepName)
+                : session.jobName + " · 2D";
+    }
+
+    function viewToolTip(view) {
+        const session = view.session;
+        if (!session)
+            return view.toolTip || "";
+        return session.sourcePath + "\n"
+                + (view.kind === "3d"
+                   ? (view.stepName || session.stepName) : session.stepName)
+                + " · "
+                + (view.kind === "3d" ? "3D 视图" : "2D 视图");
+    }
+
+    function activateTab(index) {
+        if (index < 0 || index >= tabItems.length)
+            return;
+        workspace.activateDocumentView(tabItems[index].viewKey);
+    }
+
+    function closeTab(index) {
+        if (index < 0 || index >= tabItems.length)
+            return;
+        workspace.closeDocumentView(tabItems[index].viewKey);
+    }
 
     TabBar {
         id: tabs
         objectName: "documentTabs"
         anchors.fill: parent
         clip: true
-        currentIndex: root.workspace.activeIndex
+        currentIndex: root.activeTabIndex
         background: null
 
-        onCurrentIndexChanged: {
-            if (currentIndex >= 0 && currentIndex !== root.workspace.activeIndex)
-                root.workspace.activateProject(currentIndex);
-        }
-
         Repeater {
-            model: root.workspace.projects
+            model: root.tabItems
 
             TabButton {
                 id: tab
+                required property int index
                 required property var modelData
 
-                text: modelData.title
+                objectName: "documentTab_" + index
+                text: root.viewTitle(modelData)
                 checkable: true
                 autoExclusive: true
+                checked: root.activeTabIndex === index
                 implicitHeight: Theme.dockTabHeight
                 leftPadding: 10
                 rightPadding: 8
+                onClicked: root.activateTab(index)
 
                 ToolTip.visible: hovered
-                ToolTip.text: modelData.path
+                ToolTip.text: root.viewToolTip(modelData)
                 ToolTip.delay: 500
 
                 contentItem: RowLayout {
                     spacing: 7
+
+                    Rectangle {
+                        Layout.preferredWidth: 26
+                        Layout.preferredHeight: 18
+                        radius: 4
+                        color: tab.checked ? Theme.selectedBg : "transparent"
+                        border.width: 1
+                        border.color: modelData.kind === "3d"
+                                      ? Theme.accentBorder : Theme.controlBorder
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: modelData.kind === "3d" ? "3D" : "2D"
+                            color: tab.checked ? Theme.textPrimary : Theme.textSecondary
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontTiny
+                            font.bold: true
+                        }
+                    }
 
                     Text {
                         Layout.fillWidth: true
@@ -59,9 +120,14 @@ Rectangle {
                     }
 
                     CloseIconButton {
+                        objectName: "documentTabClose_" + index
+                        visible: modelData.closeable
                         Layout.preferredWidth: 16
                         Layout.preferredHeight: 16
-                        onClicked: root.workspace.closeProject(index)
+                        onClicked: root.closeTab(index)
+                        ToolTip.visible: hovered
+                        ToolTip.text: "关闭视图"
+                        ToolTip.delay: 500
                     }
                 }
 
@@ -79,14 +145,6 @@ Rectangle {
                     }
                 }
             }
-        }
-    }
-
-    Connections {
-        target: root.workspace
-        function onActiveProjectChanged() {
-            if (tabs.currentIndex !== root.workspace.activeIndex)
-                tabs.currentIndex = root.workspace.activeIndex;
         }
     }
 

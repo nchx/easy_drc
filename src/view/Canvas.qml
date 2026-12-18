@@ -11,6 +11,9 @@ FilmLayer {
             if (pressed) board.pan(mouse.x-last.x, mouse.y-last.y)
             last = Qt.point(mouse.x,mouse.y)
         }
-        onWheel: wheel => board.zoomAt(wheel.x, wheel.y, Math.pow(1.2, wheel.angleDelta.y/120))
+        onWheel: wheel => {
+            board.zoomCentered(Math.pow(1.2, wheel.angleDelta.y / 120));
+            wheel.accepted = true;
+        }
     }
 }

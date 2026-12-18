@@ -17,11 +17,17 @@
 #include "project_tree_model.hpp"
 
 #include <QMetaType>
+#include <QHash>
 #include <QObject>
 #include <QPointer>
 #include <QRectF>
+#include <QSet>
 #include <QString>
+#include <QUrl>
 #include <QVariantList>
+#include <QVariantMap>
+
+#include <functional>
 
 namespace easydrc::view {
 class Canvas;
@@ -29,13 +35,14 @@ class Canvas;
 
 namespace easydrc::app {
 
+class BoardModelController;
+class Board3DModelPresentation;
 class DfmResultsModel;
 class DfmRuleEditorModel;
 
 class ProjectSession : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString jobName READ jobName NOTIFY projectChanged)
-    Q_PROPERTY(QString documentTitle READ documentTitle NOTIFY projectChanged)
     Q_PROPERTY(bool hasProject READ hasProject NOTIFY projectChanged)
     Q_PROPERTY(QString stepName READ stepName NOTIFY stepChanged)
     Q_PROPERTY(QString revisionLabel READ revisionLabel NOTIFY revisionChanged)
@@ -55,6 +62,20 @@ class ProjectSession : public QObject {
     Q_PROPERTY(QString zoomText READ zoomText NOTIFY cameraChanged)
     Q_PROPERTY(DfmResultsModel* results READ results CONSTANT)
     Q_PROPERTY(DfmRuleEditorModel* ruleEditor READ ruleEditor CONSTANT)
+    Q_PROPERTY(bool board3DCanCreate READ board3DCanCreate NOTIFY board3DChanged)
+    Q_PROPERTY(bool board3DBusy READ board3DBusy NOTIFY board3DChanged)
+    Q_PROPERTY(bool board3DStepExportBusy READ board3DStepExportBusy NOTIFY board3DStepExportChanged)
+    Q_PROPERTY(bool board3DCanExportStep READ board3DCanExportStep NOTIFY board3DChanged)
+    Q_PROPERTY(QString lastBoard3DStepExportPath READ lastBoard3DStepExportPath NOTIFY board3DStepExportChanged)
+    Q_PROPERTY(QString lastBoard3DStepExportMessage READ lastBoard3DStepExportMessage NOTIFY board3DStepExportChanged)
+    Q_PROPERTY(qint64 lastBoard3DStepExportBytes READ lastBoard3DStepExportBytes NOTIFY board3DStepExportChanged)
+    Q_PROPERTY(bool board3DThicknessRequired READ board3DThicknessRequired NOTIFY thicknessPromptChanged)
+    Q_PROPERTY(QVariantMap board3DThicknessPrompt READ board3DThicknessPrompt NOTIFY thicknessPromptChanged)
+    Q_PROPERTY(QString activeBoardModelKey READ activeBoardModelKey NOTIFY board3DChanged)
+    Q_PROPERTY(QString board3DState READ board3DState NOTIFY board3DChanged)
+    Q_PROPERTY(QString board3DError READ board3DError NOTIFY board3DChanged)
+    Q_PROPERTY(bool board3DReady READ board3DReady NOTIFY board3DChanged)
+    Q_PROPERTY(QVariantMap board3DInfo READ board3DInfo NOTIFY board3DChanged)
 
 public:
     explicit ProjectSession(QObject* parent = nullptr) : ProjectSession({}, {}, {}, {}, {}, parent) {}
@@ -64,7 +85,9 @@ public:
     ~ProjectSession() override;
 
     QString jobName() const { return displayName_; }
-    QString documentTitle() const { return hasProject() ? displayName_ + QStringLiteral(" / 2D") : QStringLiteral("EasyDRC"); }
+    QString documentTitle() const {
+        return hasProject() ? displayName_ : QStringLiteral("EasyDRC");
+    }
     QString sourcePath() const { return sourcePath_; }
     bool hasProject() const { return document_ != nullptr; }
     QString stepName() const;
@@ -96,6 +119,21 @@ public:
     DfmResultsModel* results() const;
     DfmRuleEditorModel* ruleEditor() const;
     DfmController &dfmController() const { return *controller_; }
+    BoardModelController* boardModels() const { return boardModels_.get(); }
+    bool board3DCanCreate() const;
+    bool board3DBusy() const;
+    bool board3DStepExportBusy() const;
+    bool board3DCanExportStep() const;
+    QString lastBoard3DStepExportPath() const;
+    QString lastBoard3DStepExportMessage() const;
+    qint64 lastBoard3DStepExportBytes() const;
+    bool board3DThicknessRequired() const;
+    QVariantMap board3DThicknessPrompt() const;
+    QString activeBoardModelKey() const;
+    QString board3DState() const;
+    QString board3DError() const;
+    bool board3DReady() const;
+    QVariantMap board3DInfo() const;
     QVariantMap marker() const { return marker_; }
     bool hasMarker() const { return !marker_.isEmpty() || !temporaryLayers_.isEmpty(); }
     Q_INVOKABLE void clearMarker();
@@ -120,6 +158,22 @@ public:
     Q_INVOKABLE void selectTreeObject(const QString& key);
     Q_INVOKABLE void setRuleGroup(const QString& name);
     Q_INVOKABLE void toggleDfm();
+    Q_INVOKABLE void create3DModel();
+    Q_INVOKABLE void submit3DThickness(double thicknessMm, bool preview);
+    Q_INVOKABLE void cancel3DThicknessPrompt();
+    Q_INVOKABLE void openBoardModel(const QString& key);
+    Q_INVOKABLE bool exportBoardModelStep(const QString& key,
+                                          const QUrl& targetUrl);
+    Q_INVOKABLE bool canExportBoardModelStep(const QString& key) const;
+    bool activateBoardModelView(const QString& key);
+    Q_INVOKABLE void deleteBoardModel(const QString& key);
+    Q_INVOKABLE QVariantMap board3DProperties(const QString& key) const;
+    Q_INVOKABLE Board3DModelPresentation* board3DPresentation(const QString& key);
+
+    void setWorkspaceActive(bool active);
+    void setBoard3DFocusEpochProvider(std::function<quint64()> provider);
+    void setBoardModelPersistenceEnabled(bool enabled);
+    void setBoardModelManifestRootForTests(const QString& rootDirectory);
 
 Q_SIGNALS:
     void projectChanged();
@@ -133,6 +187,13 @@ Q_SIGNALS:
     void ruleChanged();
     void markerChanged();
     void dfmFinished();
+    void board3DChanged();
+    void board3DStepExportChanged();
+    void board3DStepExportFinished(const QString& key, const QString& path,
+                                   bool success, const QString& message,
+                                   qint64 byteCount);
+    void thicknessPromptChanged();
+    void board3DLog(const QString& level, const QString& message);
 
   private:
     void setProject(std::shared_ptr<db::PcbDocument> document, db::EntityId step,
@@ -142,6 +203,8 @@ Q_SIGNALS:
     void computeStatus();
     void computeBounds();
     void setStep(db::EntityId step);
+    void syncBoardModelNodes();
+    void syncBoardPresentations();
     void focusSelection();
     void refreshMarkerDisplay();
     db::ReadView view() const;
@@ -167,6 +230,13 @@ Q_SIGNALS:
     std::unique_ptr<DfmRuleEditorModel> ruleEditor_;
     QVariantMap marker_;
     QStringList temporaryLayers_;
+    std::unique_ptr<BoardModelController> boardModels_;
+    QHash<QString, Board3DModelPresentation*> boardPresentations_;
+    bool workspaceAttached_ = false;
+    bool workspaceActive_ = false;
+    bool boardModelPersistenceEnabled_ = true;
+    QString boardModelManifestRoot_;
+    QSet<QString> boardTreeKeys_;
     db::RevisionId revision_ = 0;
     int visibleObjectCount_ = 0;
     int missingObjectCount_ = 0;

@@ -15,10 +15,13 @@
 #include <dbRegion.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -49,6 +52,42 @@ db::Units parse_units(const std::string& units) {
 
 double unit_factor(const std::string& units) {
     return parse_units(units) == db::Units::Inches ? 25.4 : 1.0;
+}
+
+std::string trim_ascii(std::string text) {
+    const auto first = std::find_if_not(text.begin(), text.end(), [](unsigned char c) {
+        return std::isspace(c) != 0;
+    });
+    const auto last = std::find_if_not(text.rbegin(), text.rend(), [](unsigned char c) {
+                          return std::isspace(c) != 0;
+                      }).base();
+    if (first >= last)
+        return {};
+    return std::string(first, last);
+}
+
+std::string declared_tool_units(const db::SourceRecordStore::Files& files,
+                                const std::string& layer_directory,
+                                const std::string& parsed_units) {
+    const auto parent = fs::path(layer_directory).lexically_normal().generic_string();
+    for (const char* filename : {"tools", "tools.Z", "tools.z", "tools.gz"}) {
+        const auto key = parent.empty() ? std::string(filename)
+                                        : parent + "/" + filename;
+        const auto file = files.find(key);
+        if (file == files.end() || !file->second.text)
+            continue;
+        std::istringstream input(*file->second.text);
+        for (std::string line; std::getline(input, line);) {
+            line = trim_ascii(std::move(line));
+            const auto separator = line.find('=');
+            if (separator == std::string::npos ||
+                lower_ascii(trim_ascii(line.substr(0, separator))) != "units")
+                continue;
+            return lower_ascii(trim_ascii(line.substr(separator + 1)));
+        }
+        return {};
+    }
+    return lower_ascii(parsed_units);
 }
 
 using AttributeNames = std::map<std::string, std::string>;
@@ -127,10 +166,25 @@ db::RecordCategory category_for_path(const std::string& path) {
         return db::RecordCategory::EdaData;
     if (text.find("attrlist") != std::string::npos)
         return db::RecordCategory::AttrList;
+    const auto has_component = [&](const std::string& component) {
+        size_t position = 0;
+        while ((position = text.find(component, position)) != std::string::npos) {
+            const bool left =
+                position == 0 || text[position - 1] == '/' || text[position - 1] == '\\';
+            const size_t end = position + component.size();
+            const bool right =
+                end == text.size() || text[end] == '/' || text[end] == '\\';
+            if (left && right)
+                return true;
+            position = end;
+        }
+        return false;
+    };
+    for (const char* component : {"tools", "tools.z", "tools.gz"})
+        if (has_component(component))
+            return db::RecordCategory::Tools;
     if (text.find("symbols") != std::string::npos)
         return db::RecordCategory::Symbol;
-    if (text.find("misc") != std::string::npos || text.find("fonts") != std::string::npos)
-        return db::RecordCategory::MiscInfo;
     return db::RecordCategory::MiscInfo;
 }
 
@@ -163,6 +217,350 @@ db::LayerContext matrix_context(odb::MatrixFile::LayerRecord::Context context) {
     }
     return db::LayerContext::Unknown;
 }
+
+bool stack_layer_type(odb::MatrixFile::LayerRecord::Type type) {
+    using Type = odb::MatrixFile::LayerRecord::Type;
+    return type == Type::Signal || type == Type::PowerGround ||
+           type == Type::Dielectric || type == Type::Mixed;
+}
+
+bool copper_layer_type(odb::MatrixFile::LayerRecord::Type type) {
+    using Type = odb::MatrixFile::LayerRecord::Type;
+    return type == Type::Signal || type == Type::PowerGround || type == Type::Mixed;
+}
+
+bool strict_double(const std::string& text, double& value) {
+    if (text.empty())
+        return false;
+    try {
+        size_t used = 0;
+        const double parsed = std::stod(text, &used);
+        while (used < text.size() && std::isspace(static_cast<unsigned char>(text[used])))
+            ++used;
+        if (used != text.size() || !std::isfinite(parsed))
+            return false;
+        value = parsed;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+struct ComputedLayerStack {
+    std::vector<db::LayerStackSlice> slices;
+    std::unordered_map<std::string, size_t> copper_by_name;
+    size_t first_outer = std::numeric_limits<size_t>::max();
+    size_t last_outer = std::numeric_limits<size_t>::max();
+    bool complete = false;
+    double thickness_mm = 0.0;
+    std::string thickness_source;
+};
+
+ComputedLayerStack compute_layer_stack(const odb::StepDirectory& step,
+                                       const odb::MatrixFile& matrix,
+                                       const std::filesystem::path& source_root) {
+    ComputedLayerStack result;
+    std::unordered_map<std::string, const odb::LayerDirectory*> layer_directories;
+    std::set<std::string> ambiguous_directories;
+    for (const auto& [name, layer] : step.GetLayersByName()) {
+        if (!layer)
+            continue;
+        const auto key = lower_ascii(name);
+        if (!layer_directories.emplace(key, layer.get()).second)
+            ambiguous_directories.insert(key);
+    }
+
+    std::vector<const odb::MatrixFile::LayerRecord*> stack_records;
+    std::vector<const odb::MatrixFile::LayerRecord*> copper_records;
+    for (const auto& record : matrix.GetLayerRecords()) {
+        if (!record || record->context != odb::MatrixFile::LayerRecord::Context::Board ||
+            !stack_layer_type(record->type))
+            continue;
+        stack_records.push_back(record.get());
+        if (copper_layer_type(record->type))
+            copper_records.push_back(record.get());
+    }
+    const auto by_row = [](const auto* a, const auto* b) {
+        if (a->row != b->row)
+            return a->row < b->row;
+        return lower_ascii(a->name) < lower_ascii(b->name);
+    };
+    std::sort(stack_records.begin(), stack_records.end(), by_row);
+    std::sort(copper_records.begin(), copper_records.end(), by_row);
+
+    const bool has_outer_copper = copper_records.size() >= 2;
+    const int first_row = has_outer_copper ? copper_records.front()->row : -1;
+    const int last_row = has_outer_copper ? copper_records.back()->row : -1;
+    std::set<int> rows;
+    bool rows_unique = true;
+    bool all_thicknesses_confirmed = true;
+    double total_thickness = 0.0;
+
+    for (const auto* record : stack_records) {
+        if (has_outer_copper && (record->row < first_row || record->row > last_row))
+            continue;
+        db::LayerStackSlice slice;
+        slice.layer_name = record->name;
+        slice.layer_type = matrix_type(record->type);
+        slice.row = record->row;
+        rows_unique &= rows.insert(record->row).second;
+
+        const auto key = lower_ascii(record->name);
+        const auto directory = layer_directories.find(key);
+        if (directory != layer_directories.end() &&
+            directory->second != nullptr &&
+            !ambiguous_directories.count(key)) {
+            const auto& attrlist = directory->second->GetAttrListFile();
+            std::map<std::string, std::string> attrs;
+            for (const auto& [name, value] : attrlist.GetAttributes())
+                attrs[lower_ascii(name)] = value;
+            const auto units = parse_units(attrlist.GetUnits());
+
+            const bool dielectric_layer =
+                record->type ==
+                odb::MatrixFile::LayerRecord::Type::Dielectric;
+            double source_thickness = 0.0;
+            const bool has_relevant_thickness = strict_double(
+                attrs[dielectric_layer ? ".layer_dielectric"
+                                       : ".copper_weight"],
+                source_thickness);
+            const double thickness =
+                dielectric_layer
+                    ? (units == db::Units::Inches
+                           ? source_thickness * 25.4
+                           : source_thickness)
+                    : (units == db::Units::Inches
+                           ? source_thickness * 0.0343
+                           : source_thickness / 1000.0);
+            if (has_relevant_thickness && source_thickness >= 0.0 &&
+                units != db::Units::Unknown &&
+                std::isfinite(thickness) && thickness > 0.0) {
+                slice.thickness_mm = thickness;
+                slice.thickness_confirmed = true;
+                total_thickness += thickness;
+            }
+            if (!result.thickness_source.empty())
+                result.thickness_source += "; ";
+            const auto relative =
+                directory->second->GetPath().lexically_relative(source_root);
+            result.thickness_source +=
+                (relative.empty() ? directory->second->GetPath().filename()
+                                  : relative)
+                    .generic_string();
+        }
+        all_thicknesses_confirmed &= slice.thickness_confirmed;
+
+        const auto index = result.slices.size();
+        if (copper_layer_type(record->type))
+            result.copper_by_name.emplace(key, index);
+        if (copper_layer_type(record->type) && record->row == first_row)
+            result.first_outer = index;
+        if (copper_layer_type(record->type) && record->row == last_row)
+            result.last_outer = index;
+        result.slices.push_back(std::move(slice));
+    }
+
+    bool dielectric_between_adjacent_copper = true;
+    std::optional<size_t> previous_copper;
+    bool dielectric_since_previous = false;
+    for (size_t i = 0; i < result.slices.size(); ++i) {
+        const auto& slice = result.slices[i];
+        if (slice.layer_type == db::LayerType::Dielectric) {
+            dielectric_since_previous = true;
+        } else if (slice.layer_type == db::LayerType::Signal ||
+                   slice.layer_type == db::LayerType::Mixed ||
+                   slice.layer_type == db::LayerType::PowerGround) {
+            if (previous_copper && !dielectric_since_previous)
+                dielectric_between_adjacent_copper = false;
+            previous_copper = i;
+            dielectric_since_previous = false;
+        }
+    }
+
+    result.complete =
+        has_outer_copper && result.slices.size() >= 3 && rows_unique &&
+        all_thicknesses_confirmed && dielectric_between_adjacent_copper &&
+        result.first_outer != std::numeric_limits<size_t>::max() &&
+        result.last_outer != std::numeric_limits<size_t>::max() &&
+        std::isfinite(total_thickness) && total_thickness > 0.0;
+    if (result.complete) {
+        result.thickness_mm = total_thickness;
+        double z = 0.0;
+        for (auto& slice : result.slices) {
+            slice.top_z_mm = z;
+            z -= slice.thickness_mm;
+            slice.bottom_z_mm = z;
+        }
+    }
+    return result;
+}
+
+struct DrillSpan {
+    db::DrillKind kind = db::DrillKind::Unknown;
+    bool confirmed = false;
+    double z_min_mm = 0.0;
+    double z_max_mm = 0.0;
+};
+
+DrillSpan infer_drill_span(const ComputedLayerStack& stack,
+                           const std::string& start_name,
+                           const std::string& end_name) {
+    if (!stack.complete || start_name.empty() || end_name.empty())
+        return {};
+    const auto start_key = lower_ascii(start_name);
+    const auto end_key = lower_ascii(end_name);
+    if (start_key == end_key)
+        return {};
+    const auto start = stack.copper_by_name.find(start_key);
+    const auto end = stack.copper_by_name.find(end_key);
+    if (start == stack.copper_by_name.end() || end == stack.copper_by_name.end())
+        return {};
+
+    const auto& a = stack.slices[start->second];
+    const auto& b = stack.slices[end->second];
+    const double z_min = std::min(a.bottom_z_mm, b.bottom_z_mm);
+    const double z_max = std::max(a.top_z_mm, b.top_z_mm);
+    if (!std::isfinite(z_min) || !std::isfinite(z_max) || z_max <= z_min)
+        return {};
+
+    DrillSpan span;
+    span.confirmed = true;
+    span.z_min_mm = z_min;
+    span.z_max_mm = z_max;
+    const bool start_outer =
+        start->second == stack.first_outer || start->second == stack.last_outer;
+    const bool end_outer =
+        end->second == stack.first_outer || end->second == stack.last_outer;
+    const bool through =
+        (start->second == stack.first_outer && end->second == stack.last_outer) ||
+        (start->second == stack.last_outer && end->second == stack.first_outer);
+    if (through)
+        span.kind = db::DrillKind::Through;
+    else if (start_outer || end_outer)
+        span.kind = db::DrillKind::Blind;
+    else
+        span.kind = db::DrillKind::Buried;
+    return span;
+}
+
+struct DrillToolMatch {
+    db::Plating plating = db::Plating::Unknown;
+    double drill_diameter_mm = 0.0;
+};
+
+class DrillToolIndex {
+public:
+    DrillToolIndex() = default;
+
+    DrillToolIndex(const odb::ToolsFile& tools, double source_unit_factor,
+                   const std::string& units_text) {
+        const auto tools_units = lower_ascii(units_text);
+        const auto units = parse_units(tools_units);
+        // The bundled OdbDesign parser exposes its UNITS header token instead
+        // of the value for some tools files. Raw source parsing above supplies
+        // the actual unit; this fallback keeps those files on the layer's unit.
+        const bool inherit_source_units =
+            tools_units.empty() || tools_units == "units";
+        if (inherit_source_units) {
+            if (!std::isfinite(source_unit_factor) ||
+                source_unit_factor <= 0.0)
+                return;
+        } else if (units == db::Units::Unknown) {
+            return;
+        }
+        const double factor =
+            inherit_source_units ? source_unit_factor : unit_factor(tools_units);
+        const double scale = factor / 1000.0;
+        entries_.reserve(tools.GetTools().size());
+        for (const auto& [number, tool] : tools.GetTools()) {
+            (void)number;
+            if (!tool)
+                continue;
+            const double match_size =
+                tool->finishSize > 0.0 ? tool->finishSize : tool->drillSize;
+            if (!std::isfinite(match_size) || match_size <= 0.0)
+                continue;
+
+            DrillToolEntry entry;
+            entry.match_size_mm = match_size * scale;
+            if (!std::isfinite(entry.match_size_mm) ||
+                entry.match_size_mm <= 0.0)
+                continue;
+            using ToolType = odb::ToolsFile::ToolsRecord::Type;
+            switch (tool->type) {
+            case ToolType::Plated:
+            case ToolType::Via:
+                entry.plating = db::Plating::Plated;
+                break;
+            case ToolType::NonPlated:
+                entry.plating = db::Plating::Unplated;
+                break;
+            }
+            if (std::isfinite(tool->drillSize) && tool->drillSize > 0.0 &&
+                std::isfinite(tool->drillSize * scale)) {
+                entry.has_cutter = true;
+                entry.cutter_mm = tool->drillSize * scale;
+            }
+            entries_.push_back(entry);
+        }
+        std::sort(entries_.begin(), entries_.end(),
+                  [](const DrillToolEntry& left,
+                     const DrillToolEntry& right) {
+                      return left.match_size_mm < right.match_size_mm;
+                  });
+    }
+
+    DrillToolMatch match(double finished_diameter_mm) const {
+        DrillToolMatch match;
+        if (!std::isfinite(finished_diameter_mm) ||
+            finished_diameter_mm <= 0.0 || entries_.empty())
+            return match;
+
+        const double tolerance = db::kQ_MM / 2.0;
+        const double lower = finished_diameter_mm - tolerance;
+        const double upper = finished_diameter_mm + tolerance;
+        const auto begin = std::upper_bound(
+            entries_.begin(), entries_.end(), lower,
+            [](double value, const DrillToolEntry& entry) {
+                return value < entry.match_size_mm;
+            });
+        const auto end = std::lower_bound(
+            begin, entries_.end(), upper,
+            [](const DrillToolEntry& entry, double value) {
+                return entry.match_size_mm < value;
+            });
+        if (begin == end)
+            return match;
+
+        std::set<db::Plating> platings;
+        std::set<double> cutters;
+        bool cutters_complete = true;
+        for (auto entry = begin; entry != end; ++entry) {
+            if (entry->plating != db::Plating::Unknown)
+                platings.insert(entry->plating);
+            if (entry->has_cutter)
+                cutters.insert(entry->cutter_mm);
+            else
+                cutters_complete = false;
+        }
+        if (platings.size() == 1)
+            match.plating = *platings.begin();
+        if (cutters_complete && cutters.size() == 1 &&
+            *cutters.begin() > 0.0)
+            match.drill_diameter_mm = *cutters.begin();
+        return match;
+    }
+
+private:
+    struct DrillToolEntry {
+        double match_size_mm = 0.0;
+        db::Plating plating = db::Plating::Unknown;
+        bool has_cutter = false;
+        double cutter_mm = 0.0;
+    };
+
+    std::vector<DrillToolEntry> entries_;
+};
 
 db::Contour read_ring(const odb::ContourPolygon& contour, double factor) {
     db::Contour ring;
@@ -639,96 +1037,15 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
             }
         }
 
-        // 叠层厚度（attrlist）：只累加首末铜层之间的铜厚/介电厚，缺项不猜。
-        double thickness = 0.0;
-        bool thickness_complete = false;
-        std::string thickness_source;
-        {
-            struct StackLayer {
-                double dielectric = 0.0;
-                double copper = 0.0;
-                bool valid = false;
-                std::string file;
-            };
-            std::map<std::string, StackLayer> stack;
-            for (const auto& [layer_name, layer_ptr] : step_ptr->GetLayersByName()) {
-                if (!layer_ptr)
-                    continue;
-                std::map<std::string, std::string> attrs;
-                for (const auto& [key, value] : layer_ptr->GetAttrListFile().GetAttributes())
-                    attrs[lower_ascii(key)] = value;
-                const auto units = lower_ascii(layer_ptr->GetAttrListFile().GetUnits());
-                const bool inch = units == "inch";
-                const bool mm = units == "mm";
-                StackLayer value;
-                value.file = const_cast<odb::LayerDirectory&>(*layer_ptr).GetPath().string();
-                try {
-                    const double dielectric = std::stod(attrs[".layer_dielectric"]);
-                    const double copper = std::stod(attrs[".copper_weight"]);
-                    value.dielectric = dielectric * (inch ? 25.4 : 1.0);
-                    value.copper = inch ? copper * 0.0343 : copper / 1000.0;
-                    value.valid = (inch || mm) && dielectric >= 0 && copper >= 0 &&
-                                  !attrs[".layer_dielectric"].empty() && !attrs[".copper_weight"].empty();
-                } catch (...) {
-                    value.valid = false;
-                }
-                stack[lower_ascii(layer_name)] = value;
-            }
-
-            const auto& records = archive.GetMatrixFile().GetLayerRecords();
-            std::vector<const odb::MatrixFile::LayerRecord*> copper_layers;
-            for (const auto& record : records) {
-                if (!record || record->context != odb::MatrixFile::LayerRecord::Context::Board)
-                    continue;
-                if (record->type != odb::MatrixFile::LayerRecord::Type::Signal &&
-                    record->type != odb::MatrixFile::LayerRecord::Type::Mixed &&
-                    record->type != odb::MatrixFile::LayerRecord::Type::PowerGround)
-                    continue;
-                const auto found = stack.find(lower_ascii(record->name));
-                if (found == stack.end() || !found->second.valid || found->second.copper <= 0)
-                    continue;
-                copper_layers.push_back(record.get());
-            }
-            std::sort(copper_layers.begin(), copper_layers.end(),
-                      [](const auto* a, const auto* b) { return a->row < b->row; });
-            if (copper_layers.size() >= 2) {
-                double sum = 0.0;
-                bool complete = true;
-                const int first_row = copper_layers.front()->row;
-                const int last_row = copper_layers.back()->row;
-                for (const auto& record : records) {
-                    if (!record || record->row < first_row || record->row > last_row)
-                        continue;
-                    if (record->type != odb::MatrixFile::LayerRecord::Type::Signal &&
-                        record->type != odb::MatrixFile::LayerRecord::Type::Mixed &&
-                        record->type != odb::MatrixFile::LayerRecord::Type::PowerGround &&
-                        record->type != odb::MatrixFile::LayerRecord::Type::Dielectric)
-                        continue;
-                    const auto found = stack.find(lower_ascii(record->name));
-                    if (found == stack.end() || !found->second.valid ||
-                        (record->type != odb::MatrixFile::LayerRecord::Type::Dielectric &&
-                         found->second.copper <= 0)) {
-                        complete = false;
-                        break;
-                    }
-                    sum += record->type == odb::MatrixFile::LayerRecord::Type::Dielectric
-                               ? found->second.dielectric
-                               : found->second.copper;
-                    if (!thickness_source.empty())
-                        thickness_source += "; ";
-                    thickness_source += found->second.file;
-                }
-                if (complete && sum > 0.1 && sum < 20.0) {
-                    thickness = sum;
-                    thickness_complete = true;
-                }
-            }
-        }
+        // 叠层厚度（attrlist）：统一计算逐层切片和从顶面向下的 Z。
+        const auto layer_stack =
+            compute_layer_stack(*step_ptr, archive.GetMatrixFile(), parser_root);
         if (auto* current = builder.store().find<db::StepDefinition>(step_id)) {
             auto updated = *current;
-            updated.thickness_mm = thickness;
-            updated.thickness_confirmed = thickness_complete && thickness > 0.1 && thickness < 20.0;
-            updated.thickness_source = thickness_source;
+            updated.thickness_mm = layer_stack.thickness_mm;
+            updated.thickness_confirmed = layer_stack.complete;
+            updated.thickness_source = layer_stack.thickness_source;
+            updated.layer_stack = layer_stack.slices;
             builder.store().replace(step_id, db::EntityPayload{std::move(updated)});
         }
 
@@ -755,11 +1072,32 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                                                                  : db::Polarity::Positive;
             const bool drill_layer = matched != matrix_layers.end() &&
                                      matched->second->type == odb::MatrixFile::LayerRecord::Type::Drill;
+            const auto drill_span =
+                drill_layer ? infer_drill_span(layer_stack,
+                                               matched->second->startName,
+                                               matched->second->endName)
+                            : DrillSpan{};
 
             const auto& features = layer_ptr->GetFeaturesFile();
             const auto feature_path = source_file(const_cast<odb::FeaturesFile&>(features).GetPath());
-            const auto names = attribute_names(source_files, feature_path);
-            const double layer_factor = features.GetUnits().empty() ? factor : unit_factor(features.GetUnits());
+            const auto names =
+                attribute_names(source_files, feature_path);
+            const double layer_factor =
+                features.GetUnits().empty() ? factor
+                                            : unit_factor(features.GetUnits());
+            const DrillToolIndex drill_tools = [&] {
+                if (!drill_layer)
+                    return DrillToolIndex{};
+                const auto layer_source_path =
+                    layer_ptr->GetPath()
+                        .lexically_relative(parser_root)
+                        .generic_string();
+                const auto tool_units = declared_tool_units(
+                    source_files, layer_source_path,
+                    layer_ptr->GetToolsFile().GetUnits());
+                return DrillToolIndex(layer_ptr->GetToolsFile(), layer_factor,
+                                      tool_units);
+            }();
             auto& layer_refs = features_by_layer[lookup_key];
             const auto records = features.GetFeatureRecords();
             std::unordered_map<int, std::string> symbols_by_index;
@@ -926,27 +1264,21 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                     drill.header.source = feature_source;
                     drill.start_layer = matched != matrix_layers.end() ? matched->second->startName : "";
                     drill.end_layer = matched != matrix_layers.end() ? matched->second->endName : "";
+                    bool recognized_drill_shape = false;
                     if (feature->type == odb::FeaturesFile::FeatureRecord::Type::Pad) {
                         drill.location = to_point(feature->x, feature->y, layer_factor);
                         const auto* brush = builder.store().find<db::SymbolDefinition>(definitions[feature->sym_num]);
-                        drill.diameter_mm = brush && brush->decode_ok && brush->shape == db::SymbolDefinition::Shape::Circle ? brush->width_mm : 0.0;
-                        // A symbol number is not a tool number. Only assign cutter
-                        // size if the finished aperture matches an unambiguous tool.
-                        const auto& tools = layer_ptr->GetToolsFile();
-                        if (!tools.GetTools().empty()) {
-                            const auto scale = (tools.GetUnits().empty() ? layer_factor : unit_factor(tools.GetUnits())) / 1000;
-                            std::set<double> cutters;
-                            for (const auto& [number, tool] : tools.GetTools()) {
-                                if (tool && tool->finishSize > 0 &&
-                                    std::abs(tool->finishSize * scale - drill.diameter_mm) < db::kQ_MM / 2)
-                                    cutters.insert(tool->drillSize * scale);
-                            }
-                            if (cutters.empty())
-                                drill.diameter_mm = 0;
-                            else if (cutters.size() == 1 && *cutters.begin() > 0)
-                                drill.drill_diameter_mm = *cutters.begin();
-                        }
-                        drill.kind = db::DrillKind::Through;
+                        recognized_drill_shape =
+                            brush && brush->decode_ok &&
+                            brush->shape == db::SymbolDefinition::Shape::Circle &&
+                            std::isfinite(brush->width_mm) && brush->width_mm > 0.0;
+                        drill.diameter_mm = recognized_drill_shape ? brush->width_mm : 0.0;
+                        const auto tool = drill_tools.match(drill.diameter_mm);
+                        drill.plating = tool.plating;
+                        drill.drill_diameter_mm = tool.drill_diameter_mm;
+                        drill.kind = recognized_drill_shape && drill_span.confirmed
+                                         ? drill_span.kind
+                                         : db::DrillKind::Unknown;
                     } else if (feature->type == odb::FeaturesFile::FeatureRecord::Type::Line) {
                         const auto a = to_point(feature->xs, feature->ys, layer_factor);
                         const auto b = to_point(feature->xe, feature->ye, layer_factor);
@@ -955,13 +1287,32 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                         const double dx = (double(b.x()) - a.x()) * db::kQ_MM;
                         const double dy = (double(b.y()) - a.y()) * db::kQ_MM;
                         const auto* brush = builder.store().find<db::SymbolDefinition>(definitions[feature->sym_num]);
-                        drill.slot_width_mm = brush && brush->decode_ok && brush->shape == db::SymbolDefinition::Shape::Circle ? brush->width_mm : 0.0;
+                        recognized_drill_shape =
+                            brush && brush->decode_ok &&
+                            brush->shape == db::SymbolDefinition::Shape::Circle &&
+                            std::isfinite(brush->width_mm) && brush->width_mm > 0.0;
+                        drill.slot_width_mm =
+                            recognized_drill_shape ? brush->width_mm : 0.0;
                         drill.slot_height_mm = std::hypot(dx, dy) + drill.slot_width_mm;
                         drill.rotation_deg = std::atan2(dy, dx) * 180.0 / 3.14159265358979323846 - 90.0;
-                        drill.kind = db::DrillKind::Slot;
+                        const auto tool = drill_tools.match(drill.slot_width_mm);
+                        drill.plating = tool.plating;
+                        drill.drill_diameter_mm = tool.drill_diameter_mm;
+                        drill.kind = recognized_drill_shape ? db::DrillKind::Slot
+                                                            : db::DrillKind::Unknown;
                     }
-                    if (drill.kind == db::DrillKind::Unknown) {
+                    if (drill_span.confirmed) {
+                        drill.span_confirmed = true;
+                        drill.z_min_mm = drill_span.z_min_mm;
+                        drill.z_max_mm = drill_span.z_max_mm;
+                    } else {
+                        incomplete_layers.insert(layer_name);
+                        machining_complete = false;
+                    }
+                    if (!recognized_drill_shape) {
+                        drill.kind = db::DrillKind::Unknown;
                         ++res.unknown_records;
+                        incomplete_layers.insert(layer_name);
                         machining_complete = false;
                     }
                     builder.add(db::EntityPayload{std::move(drill)});

@@ -139,8 +139,14 @@ struct Content {
     void put(const SpatialConstraint& v) {
         fields(v.header, v.kind, v.region, v.height_mm, v.applies_to, v.z_min_mm, v.z_max_mm, v.model_asset_id, v.provenance);
     }
+    void put(const LayerStackSlice& v) {
+        fields(v.layer_name, v.layer_type, v.row, v.thickness_mm,
+               v.top_z_mm, v.bottom_z_mm, v.thickness_confirmed);
+    }
     void put(const StepDefinition& v) {
-        fields(v.header, v.name, v.units, v.thickness_mm, v.profile_complete, v.thickness_confirmed, v.thickness_source, v.machining_complete, v.incomplete_layers);
+        fields(v.header, v.name, v.units, v.thickness_mm, v.profile_complete,
+               v.thickness_confirmed, v.thickness_source, v.machining_complete,
+               v.incomplete_layers, v.layer_stack);
     }
     void put(const LayerDefinition& v) {
         fields(v.header, v.name, v.matrix_context, v.matrix_type, v.polarity, v.row, v.valid);

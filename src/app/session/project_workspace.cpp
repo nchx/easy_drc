@@ -1,5 +1,6 @@
 #include "project_workspace.hpp"
 
+#include "board3d/board_model_controller.hpp"
 #include "dfm/files.hpp"
 
 #include <QFileInfo>
@@ -11,10 +12,15 @@
 namespace easydrc::app {
 
 ProjectWorkspace::ProjectWorkspace(QObject* parent) : QObject(parent) {
+    emptySession_.setWorkspaceActive(false);
     connect(this, &ProjectWorkspace::projectsChanged,
             &projectsTree_, &WorkspaceTreeModel::refresh);
     connect(this, &ProjectWorkspace::activeProjectChanged,
             &projectsTree_, &WorkspaceTreeModel::refresh);
+    connect(this, &ProjectWorkspace::projectsChanged,
+            this, &ProjectWorkspace::refreshDocumentViews);
+    connect(this, &ProjectWorkspace::activeProjectChanged,
+            this, &ProjectWorkspace::refreshDocumentViews);
     projectsTree_.refresh();
 }
 
@@ -26,15 +32,80 @@ void ProjectWorkspace::appendLog(const QString& level, const QString& message) {
         QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss")), level, message));
 }
 
-QVariantList ProjectWorkspace::projects() const {
-    QVariantList tabs;
-    for (const auto& entry : projects_) {
-        tabs.append(QVariantMap{
-            {QStringLiteral("title"), entry.session->documentTitle()},
-            {QStringLiteral("path"), entry.session->sourcePath()},
-        });
+QVariantList ProjectWorkspace::documentViews() const {
+    QVariantList views;
+    for (int projectIndex = 0; projectIndex < projectCount(); ++projectIndex) {
+        const auto& entry = projects_.at(projectIndex);
+        auto* session = entry.session.get();
+        if (!session || !session->hasProject())
+            continue;
+
+        const QString projectTitle = session->jobName();
+        const QVariant sessionValue = QVariant::fromValue(session);
+        for (const auto& documentView : entry.views) {
+            if (documentView.kind == QStringLiteral("2d")) {
+                views.append(QVariantMap{
+                    {QStringLiteral("kind"), QStringLiteral("2d")},
+                    {QStringLiteral("title"), projectTitle + QStringLiteral(" · 2D")},
+                    {QStringLiteral("toolTip"),
+                     session->sourcePath() + QStringLiteral("\n") +
+                         session->stepName() + QStringLiteral(" · 2D 视图")},
+                    {QStringLiteral("path"), session->sourcePath()},
+                    {QStringLiteral("projectIndex"), projectIndex},
+                    {QStringLiteral("modelKey"), QString()},
+                    {QStringLiteral("stepName"), session->stepName()},
+                    {QStringLiteral("state"), QStringLiteral("ready")},
+                    {QStringLiteral("viewKey"),
+                     viewKeyForProject(entry.id, QStringLiteral("2d"))},
+                    {QStringLiteral("session"), sessionValue},
+                    {QStringLiteral("closeable"), true},
+                });
+                continue;
+            }
+
+            auto* models = session->boardModels();
+            if (!models || documentView.modelKey.isEmpty())
+                continue;
+
+            const auto model = models->snapshot(documentView.modelKey);
+            if (model.key.isEmpty() || !model.meshReady)
+                continue;
+
+            views.append(QVariantMap{
+                {QStringLiteral("kind"), QStringLiteral("3d")},
+                {QStringLiteral("title"),
+                 projectTitle + QStringLiteral(" · 3D · ") + model.stepName},
+                {QStringLiteral("toolTip"),
+                 session->sourcePath() + QStringLiteral("\n") +
+                     model.stepName + QStringLiteral(" · 3D 模型")},
+                {QStringLiteral("path"), session->sourcePath()},
+                {QStringLiteral("projectIndex"), projectIndex},
+                {QStringLiteral("modelKey"), model.key},
+                {QStringLiteral("stepName"), model.stepName},
+                {QStringLiteral("state"), model.state},
+                {QStringLiteral("viewKey"),
+                     viewKeyForProject(entry.id, QStringLiteral("3d"), model.key)},
+                {QStringLiteral("session"), sessionValue},
+                {QStringLiteral("closeable"), true},
+            });
+        }
     }
-    return tabs;
+    return views;
+}
+
+QString ProjectWorkspace::activeDocumentViewKey() const {
+    return activeDocumentViewKey_;
+}
+
+QString ProjectWorkspace::activeDocumentViewKind() const {
+    for (const auto& value : documentViews()) {
+        const auto view = value.toMap();
+        if (view.value(QStringLiteral("viewKey")).toString() ==
+            activeDocumentViewKey_) {
+            return view.value(QStringLiteral("kind")).toString();
+        }
+    }
+    return {};
 }
 
 ProjectSession* ProjectWorkspace::currentSession() {
@@ -79,6 +150,19 @@ void ProjectWorkspace::showOutput(int tab) {
     setOutputVisible(true);
 }
 
+void ProjectWorkspace::setTileLayout(const QString& layout) {
+    const QString normalized = layout.toLower();
+    if (normalized != QStringLiteral("auto") &&
+        normalized != QStringLiteral("horizontal") &&
+        normalized != QStringLiteral("vertical")) {
+        return;
+    }
+    if (tileLayout_ == normalized)
+        return;
+    tileLayout_ = normalized;
+    Q_EMIT tileLayoutChanged();
+}
+
 QString ProjectWorkspace::openProject(const QString& sourcePath, const QString& stepName,
                                       const QString& preferredLayer) {
     const QString canonicalPath = QFileInfo(sourcePath).canonicalFilePath();
@@ -86,11 +170,15 @@ QString ProjectWorkspace::openProject(const QString& sourcePath, const QString& 
         return !canonicalPath.isEmpty() && entry.canonicalPath == canonicalPath;
     });
     if (existing != projects_.end()) {
-        activateProject(static_cast<int>(existing - projects_.begin()));
+        const int index = static_cast<int>(existing - projects_.begin());
+        activateProject(index);
         return {};
     }
 
     auto session = std::make_unique<ProjectSession>(this);
+    session->setBoardModelPersistenceEnabled(boardModelPersistenceEnabled_);
+    if (!boardModelManifestRoot_.isEmpty())
+        session->setBoardModelManifestRootForTests(boardModelManifestRoot_);
     appendLog(QStringLiteral("信息"), QStringLiteral("开始导入 %1").arg(sourcePath));
     QStringList diagnostics;
     const QString error = session->openProject(sourcePath, stepName, preferredLayer, diagnostics);
@@ -107,15 +195,65 @@ QString ProjectWorkspace::openProject(const QString& sourcePath, const QString& 
 
     auto* opened = session.get();
     connectSession(opened);
-    projects_.push_back({canonicalPath, std::move(session)});
+    for (auto& project : projects_)
+        project.session->setWorkspaceActive(false);
+    Entry entry;
+    entry.id = nextProjectId_++;
+    entry.canonicalPath = canonicalPath;
+    entry.session = std::move(session);
+    entry.focusedViewKey = viewKeyForProject(entry.id, QStringLiteral("2d"));
+    entry.views.push_back({QStringLiteral("2d"), {}});
+    projects_.push_back(std::move(entry));
     activeIndex_ = static_cast<int>(projects_.size()) - 1;
-    Q_EMIT activeProjectChanged();
+    opened->setWorkspaceActive(true);
+    setActiveDocumentViewKey(
+        viewKeyForProject(projects_.back().id, QStringLiteral("2d")));
     Q_EMIT projectsChanged();
+    Q_EMIT activeProjectChanged();
     return {};
 }
 
 void ProjectWorkspace::connectSession(ProjectSession* session) {
     const QPointer<ProjectSession> guard(session);
+    session->setBoard3DFocusEpochProvider([this] { return focusEpoch_; });
+    connect(session, &ProjectSession::stepChanged, this, [this, guard] {
+        if (guard && guard.data() == currentSession())
+            bumpFocusEpoch();
+    });
+    connect(session, &ProjectSession::board3DLog, this,
+            [this](const QString& level, const QString& message) {
+                appendLog(QStringLiteral("板体/%1").arg(level), message);
+                Q_EMIT logTextChanged();
+            });
+    connect(session, &ProjectSession::board3DChanged,
+            this, [this] {
+                refreshDocumentViews();
+            });
+    if (auto* models = session->boardModels()) {
+        connect(models, &BoardModelController::modelPresented, this,
+                [this, guard](const QString& key, bool focusAllowed) {
+                    auto* targetSession = guard.data();
+                    if (!targetSession)
+                        return;
+                    const auto found = std::find_if(
+                        projects_.begin(), projects_.end(),
+                        [targetSession](const Entry& entry) {
+                            return entry.session.get() == targetSession;
+                        });
+                    if (found == projects_.end())
+                        return;
+                    Entry& entry = *found;
+                    const bool added =
+                        ensureDocument3DView(entry, key);
+                    (void)targetSession->board3DPresentation(key);
+                    const QString viewKey =
+                        viewKeyFor(entry, QStringLiteral("3d"), key);
+                    if (added)
+                        refreshDocumentViews();
+                    if (focusAllowed)
+                        activateDocumentView(viewKey);
+                });
+    }
     connect(session, &ProjectSession::dfmFinished, this, [this, guard] {
         auto* session = guard.data();
         if (!session)
@@ -155,31 +293,302 @@ QString ProjectWorkspace::openProjectUrl(const QUrl& url) {
 }
 
 void ProjectWorkspace::activateProject(int index) {
-    if (index < 0 || index >= static_cast<int>(projects_.size()) || index == activeIndex_)
+    if (index < 0 || index >= static_cast<int>(projects_.size()))
         return;
 
-    activeIndex_ = index;
-    Q_EMIT activeProjectChanged();
+    Entry& target = projects_.at(index);
+    const bool projectChanged = index != activeIndex_;
+    if (projectChanged) {
+        if (auto* current = sessionAt(activeIndex_))
+            current->setWorkspaceActive(false);
+        activeIndex_ = index;
+        if (auto* current = sessionAt(activeIndex_))
+            current->setWorkspaceActive(true);
+        bumpFocusEpoch();
+    }
+    const QString preferred = preferredViewKey(index);
+    const bool viewChanged = activeDocumentViewKey_ != preferred;
+    if (viewChanged)
+        target.focusedViewKey = preferred;
+    setActiveDocumentViewKey(preferred);
+    (void)synchronizeActiveDocumentModel(preferred);
+    if (projectChanged)
+        Q_EMIT activeProjectChanged();
+    if (projectChanged || viewChanged) {
+        refreshDocumentViews();
+    }
+}
+
+bool ProjectWorkspace::activateDocumentView(const QString& viewKey) {
+    const auto views = documentViews();
+    for (const auto& value : views) {
+        const auto view = value.toMap();
+        if (view.value(QStringLiteral("viewKey")).toString() != viewKey)
+            continue;
+        const int projectIndex =
+            view.value(QStringLiteral("projectIndex"), -1).toInt();
+        if (projectIndex < 0 ||
+            projectIndex >= static_cast<int>(projects_.size()))
+            return false;
+        const bool projectChanged = projectIndex != activeIndex_;
+        if (projectChanged) {
+            if (auto* current = sessionAt(activeIndex_))
+                current->setWorkspaceActive(false);
+            activeIndex_ = projectIndex;
+            if (auto* current = sessionAt(activeIndex_))
+                current->setWorkspaceActive(true);
+        }
+        projects_[projectIndex].focusedViewKey = viewKey;
+        const bool viewChanged = activeDocumentViewKey_ != viewKey;
+        setActiveDocumentViewKey(viewKey);
+        (void)synchronizeActiveDocumentModel(viewKey);
+        if (projectChanged)
+            Q_EMIT activeProjectChanged();
+        Q_EMIT documentViewFocusRequested();
+        return true;
+    }
+    return false;
+}
+
+bool ProjectWorkspace::closeDocumentView(const QString& viewKey) {
+    for (auto& entry : projects_) {
+        for (int index = 0; index < entry.views.size(); ++index) {
+            const auto& view = entry.views.at(index);
+            if (viewKeyFor(entry, view.kind, view.modelKey) != viewKey)
+                continue;
+            const bool activeRemoved = activeDocumentViewKey_ == viewKey;
+            entry.views.removeAt(index);
+            if (entry.focusedViewKey == viewKey)
+                entry.focusedViewKey.clear();
+            if (activeRemoved) {
+                const QString fallback = preferredViewKey(activeIndex_);
+                setActiveDocumentViewKey(fallback);
+                (void)synchronizeActiveDocumentModel(fallback);
+            }
+            refreshDocumentViews();
+            Q_EMIT documentViewFocusRequested();
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ProjectWorkspace::openDocument2DView(int projectIndex) {
+    if (projectIndex < 0 || projectIndex >= projectCount())
+        return false;
+    Entry& entry = projects_.at(projectIndex);
+    const bool added = ensureDocument2DView(entry);
+    const QString key = viewKeyFor(entry, QStringLiteral("2d"));
+    if (added)
+        refreshDocumentViews();
+    return activateDocumentView(key);
 }
 
 void ProjectWorkspace::closeProject(int index) {
     if (index < 0 || index >= static_cast<int>(projects_.size()))
         return;
 
+    const int previousActiveIndex = activeIndex_;
+    const bool closedActiveProject = index == previousActiveIndex;
     // 先释放文档资源，再移除标签并通知 QML 切换活动会话。
     auto closed = std::move(projects_[index].session);
+    closed->setWorkspaceActive(false);
     closed->closeDocument();
     projects_.erase(projects_.begin() + index);
+    const bool activeProjectWasAffected = index <= activeIndex_;
     if (index == activeIndex_) {
         activeIndex_ = std::min(index, static_cast<int>(projects_.size()) - 1);
-        Q_EMIT activeProjectChanged();
     } else if (index < activeIndex_) {
         --activeIndex_;
-        Q_EMIT activeProjectChanged();
+    }
+    for (int current = 0; current < projectCount(); ++current)
+        projects_[current].session->setWorkspaceActive(current == activeIndex_);
+    if (closedActiveProject) {
+        const QString preferred =
+            projects_.empty() ? QString{} : preferredViewKey(activeIndex_);
+        setActiveDocumentViewKey(preferred);
+        (void)synchronizeActiveDocumentModel(preferred);
     }
     Q_EMIT projectsChanged();
+    if (activeProjectWasAffected || projects_.empty())
+        Q_EMIT activeProjectChanged();
     if (projects_.empty())
         setOutputVisible(false);
+}
+
+void ProjectWorkspace::setBoardModelPersistenceEnabled(bool enabled) {
+    boardModelPersistenceEnabled_ = enabled;
+    for (auto& entry : projects_)
+        entry.session->setBoardModelPersistenceEnabled(enabled);
+}
+
+void ProjectWorkspace::setBoardModelManifestRootForTests(const QString& rootDirectory) {
+    boardModelManifestRoot_ = rootDirectory;
+    for (auto& entry : projects_)
+        entry.session->setBoardModelManifestRootForTests(rootDirectory);
+}
+
+void ProjectWorkspace::refreshDocumentViews() {
+    if (refreshingDocumentViews_)
+        return;
+    refreshingDocumentViews_ = true;
+    reconcileDocumentViews();
+    const auto views = documentViews();
+    QStringList signature;
+    for (const auto& value : views) {
+        const auto view = value.toMap();
+        const QStringList fields{
+            view.value(QStringLiteral("viewKey")).toString(),
+            view.value(QStringLiteral("kind")).toString(),
+            view.value(QStringLiteral("title")).toString(),
+            view.value(QStringLiteral("toolTip")).toString(),
+            view.value(QStringLiteral("path")).toString(),
+            QString::number(view.value(QStringLiteral("projectIndex")).toInt()),
+            view.value(QStringLiteral("modelKey")).toString(),
+            view.value(QStringLiteral("stepName")).toString(),
+            view.value(QStringLiteral("state")).toString(),
+        };
+        signature.append(fields.join(QChar(0x1f)));
+    }
+    const bool viewsChanged = signature != documentViewSignature_;
+    QString fallback = preferredViewKey(activeIndex_);
+    bool activeIsValid = false;
+    for (const auto& value : views) {
+        const auto view = value.toMap();
+        if (view.value(QStringLiteral("viewKey")).toString() ==
+                activeDocumentViewKey_ &&
+            view.value(QStringLiteral("projectIndex")).toInt() ==
+                activeIndex_) {
+            activeIsValid = true;
+            break;
+        }
+    }
+    if (!activeIsValid && fallback != activeDocumentViewKey_) {
+        if (activeIndex_ >= 0 &&
+            activeIndex_ < static_cast<int>(projects_.size())) {
+            projects_[activeIndex_].focusedViewKey = fallback;
+        }
+        setActiveDocumentViewKey(fallback);
+        (void)synchronizeActiveDocumentModel(fallback);
+    }
+    if (viewsChanged) {
+        documentViewSignature_ = signature;
+        Q_EMIT documentViewsChanged();
+    }
+    refreshingDocumentViews_ = false;
+}
+
+void ProjectWorkspace::reconcileDocumentViews() {
+    for (auto& entry : projects_) {
+        auto* models = entry.session ? entry.session->boardModels() : nullptr;
+        for (int index = entry.views.size() - 1; index >= 0; --index) {
+            auto& view = entry.views[index];
+            if (view.kind != QStringLiteral("3d"))
+                continue;
+            const auto model =
+                models ? models->snapshot(view.modelKey)
+                       : BoardModelController::Snapshot{};
+            if (model.key.isEmpty() || !model.meshReady) {
+                const QString key = viewKeyFor(entry, view.kind, view.modelKey);
+                if (entry.focusedViewKey == key)
+                    entry.focusedViewKey.clear();
+                entry.views.removeAt(index);
+            }
+        }
+    }
+}
+
+void ProjectWorkspace::setActiveDocumentViewKey(const QString& viewKey) {
+    if (activeDocumentViewKey_ == viewKey)
+        return;
+    activeDocumentViewKey_ = viewKey;
+    bumpFocusEpoch();
+    Q_EMIT activeDocumentViewChanged();
+}
+
+bool ProjectWorkspace::synchronizeActiveDocumentModel(const QString& viewKey) {
+    if (viewKey.isEmpty())
+        return true;
+    for (auto& entry : projects_) {
+        for (const auto& view : entry.views) {
+            if (viewKeyFor(entry, view.kind, view.modelKey) != viewKey)
+                continue;
+            if (view.kind != QStringLiteral("3d"))
+                return true;
+            return entry.session &&
+                   entry.session->activateBoardModelView(view.modelKey);
+        }
+    }
+    return false;
+}
+
+void ProjectWorkspace::bumpFocusEpoch() {
+    ++focusEpoch_;
+}
+
+QString ProjectWorkspace::preferredViewKey(int projectIndex) const {
+    if (projectIndex < 0 ||
+        projectIndex >= static_cast<int>(projects_.size()))
+        return {};
+    const auto& entry = projects_.at(projectIndex);
+    const bool focusedExists = std::any_of(
+        entry.views.cbegin(), entry.views.cend(), [&](const DocumentView& view) {
+            return viewKeyFor(entry, view.kind, view.modelKey) ==
+                   entry.focusedViewKey;
+        });
+    if (focusedExists)
+        return entry.focusedViewKey;
+    for (const auto& view : entry.views) {
+        if (view.kind == QStringLiteral("2d"))
+            return viewKeyFor(entry, view.kind);
+    }
+    return entry.views.isEmpty()
+               ? QString{}
+               : viewKeyFor(entry, entry.views.front().kind,
+                            entry.views.front().modelKey);
+}
+
+QString ProjectWorkspace::viewKeyFor(const Entry& entry,
+                                     const QString& kind,
+                                     const QString& modelKey) const {
+    return viewKeyForProject(entry.id, kind, modelKey);
+}
+
+QString ProjectWorkspace::viewKeyForProject(quint64 projectId,
+                                            const QString& kind,
+                                            const QString& modelKey) {
+    QString key = QStringLiteral("p:%1:%2").arg(projectId).arg(kind);
+    if (kind == QStringLiteral("3d") && !modelKey.isEmpty())
+        key += QLatin1Char(':') + modelKey;
+    return key;
+}
+
+bool ProjectWorkspace::ensureDocument2DView(Entry& entry) {
+    const auto found = std::find_if(
+        entry.views.begin(), entry.views.end(), [](const DocumentView& view) {
+            return view.kind == QStringLiteral("2d");
+        });
+    if (found != entry.views.end())
+        return false;
+    DocumentView view;
+    view.kind = QStringLiteral("2d");
+    entry.views.prepend(std::move(view));
+    return true;
+}
+
+bool ProjectWorkspace::ensureDocument3DView(Entry& entry,
+                                            const QString& modelKey) {
+    if (modelKey.isEmpty())
+        return false;
+    for (auto& view : entry.views) {
+        if (view.kind == QStringLiteral("3d") && view.modelKey == modelKey)
+            return false;
+    }
+    DocumentView view;
+    view.kind = QStringLiteral("3d");
+    view.modelKey = modelKey;
+    entry.views.push_back(std::move(view));
+    return true;
 }
 
 } // namespace easydrc::app

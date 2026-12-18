@@ -1,3 +1,4 @@
+#include "db/content.hpp"
 #include "db/transform.hpp"
 #include "io/odb_importer.hpp"
 #include "odb_fixture.hpp"
@@ -6,10 +7,14 @@
 #include <archive_entry.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using namespace easydrc;
@@ -95,6 +100,100 @@ bool material_at(const edb::Surface& surface, edb::Point point) {
     return false;
 }
 
+std::string stack_attrlist(double dielectric_mm, double copper_um) {
+    std::ostringstream output;
+    output << "UNITS=MM\n"
+           << ".layer_dielectric = " << dielectric_mm << "\n"
+           << ".copper_weight = " << copper_um << "\n";
+    return output.str();
+}
+
+std::string compact_stack_attrlist(bool dielectric_layer, double thickness) {
+    std::ostringstream output;
+    output << "UNITS=MM\n";
+    if (dielectric_layer)
+        output << ".layer_dielectric = " << thickness << "\n";
+    else
+        output << ".copper_weight = " << thickness << "\n";
+    return output.str();
+}
+
+std::string stack_matrix(const std::string& start, const std::string& end) {
+    return "LAYER {\nNAME=top\nROW=1\nCONTEXT=BOARD\nTYPE=SIGNAL\nPOLARITY=POSITIVE\n}\n"
+           "LAYER {\nNAME=dielectric_1\nROW=2\nCONTEXT=BOARD\nTYPE=DIELECTRIC\nPOLARITY=POSITIVE\n}\n"
+           "LAYER {\nNAME=inner_1\nROW=3\nCONTEXT=BOARD\nTYPE=MIXED\nPOLARITY=POSITIVE\n}\n"
+           "LAYER {\nNAME=dielectric_2\nROW=4\nCONTEXT=BOARD\nTYPE=DIELECTRIC\nPOLARITY=POSITIVE\n}\n"
+           "LAYER {\nNAME=inner_2\nROW=5\nCONTEXT=BOARD\nTYPE=POWER_GROUND\nPOLARITY=POSITIVE\n}\n"
+           "LAYER {\nNAME=dielectric_3\nROW=6\nCONTEXT=BOARD\nTYPE=DIELECTRIC\nPOLARITY=POSITIVE\n}\n"
+           "LAYER {\nNAME=bottom\nROW=7\nCONTEXT=BOARD\nTYPE=SIGNAL\nPOLARITY=POSITIVE\n}\n"
+           "LAYER {\nNAME=drill\nROW=8\nCONTEXT=BOARD\nTYPE=DRILL\nPOLARITY=POSITIVE\n"
+           "START_NAME=" + start + "\nEND_NAME=" + end + "\n}\n";
+}
+
+void write_stack_layer(const fs::path& job,
+                       const std::string& name,
+                       double dielectric_mm,
+                       double copper_um,
+                       bool missing_thickness = false) {
+    if (name != "top")
+        fixture::write_file(job / "steps" / "pcb" / "layers" / name / "features", "UNITS=MM\n");
+    fixture::write_file(
+        job / "steps" / "pcb" / "layers" / name / "attrlist",
+        missing_thickness ? std::string("UNITS=MM\n")
+                          : stack_attrlist(dielectric_mm, copper_um));
+}
+
+fs::path make_complete_stack(const std::string& name,
+                             const std::string& start,
+                             const std::string& end,
+                             const std::string& missing_layer = {}) {
+    const auto job = fixture::make_f1(name);
+    fixture::write_file(job / "matrix" / "matrix", stack_matrix(start, end));
+    const struct {
+        const char* name;
+        double dielectric;
+        double copper;
+    } layers[] = {
+        {"top", 0.0, 35.0},
+        {"dielectric_1", 0.1, 0.0},
+        {"inner_1", 0.0, 35.0},
+        {"dielectric_2", 0.2, 0.0},
+        {"inner_2", 0.0, 35.0},
+        {"dielectric_3", 0.3, 0.0},
+        {"bottom", 0.0, 35.0},
+    };
+    for (const auto& layer : layers) {
+        write_stack_layer(job, layer.name, layer.dielectric, layer.copper,
+                          missing_layer == layer.name);
+    }
+    return job;
+}
+
+void make_two_layer_stack(const fs::path& job,
+                          const std::string& start,
+                          const std::string& end) {
+    fixture::write_file(
+        job / "matrix" / "matrix",
+        "LAYER {\nNAME=top\nROW=1\nCONTEXT=BOARD\nTYPE=SIGNAL\nPOLARITY=POSITIVE\n}\n"
+        "LAYER {\nNAME=dielectric_1\nROW=2\nCONTEXT=BOARD\nTYPE=DIELECTRIC\nPOLARITY=POSITIVE\n}\n"
+        "LAYER {\nNAME=bot\nROW=3\nCONTEXT=BOARD\nTYPE=SIGNAL\nPOLARITY=POSITIVE\n}\n"
+        "LAYER {\nNAME=drill\nROW=4\nCONTEXT=BOARD\nTYPE=DRILL\nPOLARITY=POSITIVE\n"
+        "START_NAME=" + start + "\nEND_NAME=" + end + "\n}\n");
+    fixture::write_file(job / "steps" / "pcb" / "layers" / "dielectric_1" / "features",
+                        "UNITS=MM\n");
+    fixture::write_file(job / "steps" / "pcb" / "layers" / "top" / "attrlist",
+                        stack_attrlist(0.0, 35.0));
+    fixture::write_file(job / "steps" / "pcb" / "layers" / "dielectric_1" / "attrlist",
+                        stack_attrlist(0.1, 0.0));
+    fixture::write_file(job / "steps" / "pcb" / "layers" / "bot" / "attrlist",
+                        stack_attrlist(0.0, 35.0));
+}
+
+void write_drill_tools(const fs::path& job, const std::string& records) {
+    fixture::write_file(job / "steps" / "pcb" / "layers" / "drill" / "tools",
+                        "UNITS=MM\nTHICKNESS=740\n" + records);
+}
+
 void make_tgz(const fs::path& root, const fs::path& archive_path) {
     auto* archive = archive_write_new();
     ASSERT_NE(archive, nullptr);
@@ -126,10 +225,15 @@ void make_tgz(const fs::path& root, const fs::path& archive_path) {
 // I01 F1：目录导入，比对层序、特征、板框、净铜、钻孔、器件与网络。
 TEST(Importer, I01_ImportF1Directory) {
     const auto job = fixture::make_f1();
+    make_two_layer_stack(job, "top", "bot");
+    write_drill_tools(
+        job,
+        "TOOLS {\nNUM=1\nTYPE=PLATED\nTYPE2=STANDARD\nMIN_TOL=0\nMAX_TOL=0\n"
+        "BIT=\nFINISH_SIZE=1000\nDRILL_SIZE=900\n}\n");
     edb::PcbDocument doc;
     const auto result = io::import_odb_directory(doc, job);
     ASSERT_TRUE(result.ok) << result.error;
-    EXPECT_EQ(result.layers, 3u);
+    EXPECT_EQ(result.layers, 4u);
     EXPECT_EQ(result.drills, 1u);
     EXPECT_EQ(result.components, 1u);
     EXPECT_EQ(result.unknown_records, 0u);
@@ -143,6 +247,11 @@ TEST(Importer, I01_ImportF1Directory) {
     ASSERT_NE(step, nullptr);
     EXPECT_EQ(step->name, "pcb");
     EXPECT_TRUE(step->profile_complete);
+    ASSERT_EQ(step->layer_stack.size(), 3u);
+    EXPECT_TRUE(step->thickness_confirmed);
+    EXPECT_NEAR(step->thickness_mm, 0.17, 1e-12);
+    EXPECT_DOUBLE_EQ(step->layer_stack.front().top_z_mm, 0.0);
+    EXPECT_NEAR(step->layer_stack.back().bottom_z_mm, -step->thickness_mm, 1e-12);
     const auto* profiles = view.profiles_of(step->header.id);
     ASSERT_TRUE(profiles);
     ASSERT_EQ(profiles->size(), 1u);
@@ -199,6 +308,11 @@ TEST(Importer, I01_ImportF1Directory) {
     EXPECT_DOUBLE_EQ(drill->diameter_mm, 1.0);
     EXPECT_EQ(drill->start_layer, "top");
     EXPECT_EQ(drill->end_layer, "bot");
+    EXPECT_TRUE(drill->span_confirmed);
+    EXPECT_DOUBLE_EQ(drill->z_max_mm, 0.0);
+    EXPECT_NEAR(drill->z_min_mm, -step->thickness_mm, 1e-12);
+    EXPECT_EQ(drill->plating, edb::Plating::Plated);
+    EXPECT_NEAR(drill->drill_diameter_mm, 0.9, 1e-12);
 
     // 器件与 PRP。
     const auto* components = view.by_type(edb::EntityType::Component);
@@ -224,6 +338,524 @@ TEST(Importer, I01_ImportF1Directory) {
     EXPECT_EQ(view.sources().failed_count(), 0u);
     EXPECT_FALSE(view.sources().files().empty());
     EXPECT_EQ(view.manifest().product_model_name, "F1");
+}
+
+TEST(Importer, RoutLayerPreservesSupportedFeaturesAndMetadata) {
+    const auto job = fixture::make_f1("rout-layer");
+    fixture::write_file(
+        job / "matrix" / "matrix",
+        fixture::f1_matrix() +
+            "LAYER {\nNAME=rout\nROW=4\nCONTEXT=BOARD\nTYPE=ROUT\n"
+            "POLARITY=NEGATIVE\n}\n");
+    fixture::write_file(
+        job / "steps" / "pcb" / "layers" / "rout" / "features",
+        "UNITS=MM\n$1 r1000\n"
+        "L 1 1 5 1 1 N 0;\n"
+        "A 6 2 8 2 7 3 1 N 0 Y;\n"
+        "P 10 3 1 N 0 2;\n"
+        "S P 0;\n"
+        "OB 12 2 I\nOS 16 2\nOS 16 6\nOS 12 6\nOS 12 2\nOE\nSE\n");
+
+    edb::PcbDocument doc;
+    const auto result = io::import_odb_directory(doc, job);
+    ASSERT_TRUE(result.ok) << result.error;
+    EXPECT_EQ(result.unknown_records, 0u);
+    EXPECT_TRUE(result.all_parsed());
+
+    const auto view = doc.read();
+    const auto* layers = view.by_type(edb::EntityType::LayerDefinition);
+    ASSERT_NE(layers, nullptr);
+    const edb::LayerDefinition* rout = nullptr;
+    for (const auto id : *layers) {
+        const auto* layer = view.find<edb::LayerDefinition>(id);
+        if (layer && layer->name == "rout")
+            rout = layer;
+    }
+    ASSERT_NE(rout, nullptr);
+    EXPECT_TRUE(rout->header.id.valid());
+    EXPECT_EQ(rout->matrix_type, edb::LayerType::Rout);
+    EXPECT_EQ(rout->matrix_context, edb::LayerContext::Board);
+    EXPECT_EQ(rout->polarity, edb::Polarity::Negative);
+    EXPECT_EQ(rout->row, 4);
+
+    const auto* refs = view.by_layer("rout");
+    ASSERT_NE(refs, nullptr);
+    ASSERT_EQ(refs->size(), 4u);
+    size_t lines = 0, arcs = 0, flashes = 0, surfaces = 0;
+    for (size_t index = 0; index < refs->size(); ++index) {
+        const auto& ref = (*refs)[index];
+        switch (ref.type) {
+        case edb::EntityType::LineStroke: {
+            ++lines;
+            const auto* line = view.find<edb::LineStroke>(ref.id);
+            ASSERT_NE(line, nullptr);
+            EXPECT_EQ(line->header.layer, "rout");
+            EXPECT_EQ(line->header.layer_id, rout->header.id);
+            EXPECT_EQ(line->header.definition_id, view.root_step());
+            EXPECT_EQ(line->header.draw_order, static_cast<edb::DrawOrder>(index));
+            EXPECT_EQ(line->header.polarity, edb::Polarity::Negative);
+            EXPECT_EQ(line->header.source.category, edb::RecordCategory::Features);
+            EXPECT_EQ(line->header.source.file,
+                      "steps/pcb/layers/rout/features");
+            EXPECT_EQ(line->seg.p1(), (edb::Point{10000, 10000}));
+            EXPECT_EQ(line->seg.p2(), (edb::Point{50000, 10000}));
+            const auto* symbol = view.find<edb::SymbolDefinition>(line->symbol_id);
+            ASSERT_NE(symbol, nullptr);
+            EXPECT_EQ(symbol->shape, edb::SymbolDefinition::Shape::Circle);
+            EXPECT_NEAR(symbol->width_mm, 1.0, 1e-12);
+            break;
+        }
+        case edb::EntityType::ArcStroke: {
+            ++arcs;
+            const auto* arc = view.find<edb::ArcStroke>(ref.id);
+            ASSERT_NE(arc, nullptr);
+            EXPECT_EQ(arc->header.layer, "rout");
+            EXPECT_EQ(arc->header.layer_id, rout->header.id);
+            EXPECT_EQ(arc->header.polarity, edb::Polarity::Negative);
+            EXPECT_EQ(arc->arc.start, (edb::Point{60000, 20000}));
+            EXPECT_EQ(arc->arc.end, (edb::Point{80000, 20000}));
+            EXPECT_EQ(arc->arc.center, (edb::Point{70000, 30000}));
+            EXPECT_TRUE(arc->arc.clockwise);
+            EXPECT_TRUE(arc->symbol_id.valid());
+            break;
+        }
+        case edb::EntityType::Flash: {
+            ++flashes;
+            const auto* flash = view.find<edb::Flash>(ref.id);
+            ASSERT_NE(flash, nullptr);
+            EXPECT_EQ(flash->header.layer, "rout");
+            EXPECT_EQ(flash->header.layer_id, rout->header.id);
+            EXPECT_EQ(flash->header.polarity, edb::Polarity::Negative);
+            EXPECT_EQ(flash->location, (edb::Point{100000, 30000}));
+            EXPECT_EQ(flash->symbol_name, "r1000");
+            EXPECT_FALSE(flash->mirror);
+            EXPECT_DOUBLE_EQ(flash->scale, 1.0);
+            EXPECT_NEAR(flash->rotation_deg, 180.0, 1e-12);
+            EXPECT_TRUE(flash->symbol_id.valid());
+            break;
+        }
+        case edb::EntityType::Surface: {
+            ++surfaces;
+            const auto* surface = view.find<edb::Surface>(ref.id);
+            ASSERT_NE(surface, nullptr);
+            EXPECT_EQ(surface->header.layer, "rout");
+            EXPECT_EQ(surface->header.layer_id, rout->header.id);
+            EXPECT_EQ(surface->header.polarity, edb::Polarity::Positive);
+            EXPECT_NEAR(surface_area(*surface), 16.0, 1e-6);
+            break;
+        }
+        default:
+            ADD_FAILURE() << "unexpected ROUT entity type";
+            break;
+        }
+    }
+    EXPECT_EQ(lines, 1u);
+    EXPECT_EQ(arcs, 1u);
+    EXPECT_EQ(flashes, 1u);
+    EXPECT_EQ(surfaces, 1u);
+}
+
+TEST(Importer, DrillSpanUsesCompleteStackAndAcceptsReverseEndpoints) {
+    struct Case {
+        const char* name;
+        const char* start;
+        const char* end;
+        edb::DrillKind kind;
+        double z_min;
+        double z_max;
+    };
+    const Case cases[] = {
+        {"span-through", "top", "bottom", edb::DrillKind::Through, -0.74, 0.0},
+        {"span-blind", "top", "inner_1", edb::DrillKind::Blind, -0.17, 0.0},
+        {"span-buried", "inner_1", "inner_2", edb::DrillKind::Buried, -0.405, -0.135},
+        {"span-reverse", "inner_2", "inner_1", edb::DrillKind::Buried, -0.405, -0.135},
+        {"span-through-reverse", "bottom", "top", edb::DrillKind::Through, -0.74, 0.0},
+    };
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.name);
+        const auto job = make_complete_stack(test.name, test.start, test.end);
+        edb::PcbDocument doc;
+        const auto result = io::import_odb_directory(doc, job);
+        ASSERT_TRUE(result.ok) << result.error;
+        const auto view = doc.read();
+        const auto* step = view.find<edb::StepDefinition>(view.root_step());
+        ASSERT_NE(step, nullptr);
+        EXPECT_TRUE(step->thickness_confirmed);
+        EXPECT_TRUE(step->machining_complete);
+        EXPECT_NEAR(step->thickness_mm, 0.74, 1e-12);
+        ASSERT_EQ(step->layer_stack.size(), 7u);
+        for (size_t i = 0; i < step->layer_stack.size(); ++i) {
+            const auto& slice = step->layer_stack[i];
+            EXPECT_TRUE(slice.thickness_confirmed) << slice.layer_name;
+            if (i == 0)
+                EXPECT_DOUBLE_EQ(slice.top_z_mm, 0.0);
+            else
+                EXPECT_NEAR(slice.top_z_mm, step->layer_stack[i - 1].bottom_z_mm, 1e-12);
+            EXPECT_NEAR(slice.bottom_z_mm, slice.top_z_mm - slice.thickness_mm, 1e-12);
+        }
+        EXPECT_NEAR(step->layer_stack.back().bottom_z_mm, -0.74, 1e-12);
+
+        const auto* drills = view.drills_of(step->header.id);
+        ASSERT_NE(drills, nullptr);
+        ASSERT_EQ(drills->size(), 1u);
+        const auto* drill = view.find<edb::Drill>(drills->front());
+        ASSERT_NE(drill, nullptr);
+        EXPECT_EQ(drill->kind, test.kind);
+        EXPECT_EQ(drill->start_layer, test.start);
+        EXPECT_EQ(drill->end_layer, test.end);
+        EXPECT_TRUE(drill->span_confirmed);
+        EXPECT_NEAR(drill->z_min_mm, test.z_min, 1e-12);
+        EXPECT_NEAR(drill->z_max_mm, test.z_max, 1e-12);
+    }
+}
+
+TEST(Importer, CompactLayerAttributesStillConfirmDrillSpans) {
+    struct Layer {
+        const char* name;
+        bool dielectric;
+        double thickness;
+    };
+    const Layer layers[] = {
+        {"top", false, 35.0},
+        {"dielectric_1", true, 0.1},
+        {"inner_1", false, 35.0},
+        {"dielectric_2", true, 0.2},
+        {"inner_2", false, 35.0},
+        {"dielectric_3", true, 0.3},
+        {"bottom", false, 35.0},
+    };
+    struct Case {
+        const char* name;
+        const char* start;
+        const char* end;
+        edb::DrillKind kind;
+        double z_min;
+        double z_max;
+    };
+    const Case cases[] = {
+        {"compact-span-blind", "top", "inner_1", edb::DrillKind::Blind,
+         -0.17, 0.0},
+        {"compact-span-buried", "inner_1", "inner_2",
+         edb::DrillKind::Buried, -0.405, -0.135},
+    };
+
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.name);
+        const auto job = make_complete_stack(test.name, test.start, test.end);
+        for (const auto& layer : layers) {
+            fixture::write_file(
+                job / "steps" / "pcb" / "layers" / layer.name / "attrlist",
+                compact_stack_attrlist(layer.dielectric, layer.thickness));
+        }
+
+        edb::PcbDocument doc;
+        const auto result = io::import_odb_directory(doc, job);
+        ASSERT_TRUE(result.ok) << result.error;
+        const auto view = doc.read();
+        const auto* step = view.find<edb::StepDefinition>(view.root_step());
+        ASSERT_NE(step, nullptr);
+        EXPECT_TRUE(step->thickness_confirmed);
+        EXPECT_TRUE(step->machining_complete);
+        EXPECT_NEAR(step->thickness_mm, 0.74, 1e-12);
+        ASSERT_EQ(step->layer_stack.size(), 7u);
+        for (const auto& slice : step->layer_stack)
+            EXPECT_TRUE(slice.thickness_confirmed) << slice.layer_name;
+
+        const auto* drills = view.drills_of(step->header.id);
+        ASSERT_NE(drills, nullptr);
+        ASSERT_EQ(drills->size(), 1u);
+        const auto* drill = view.find<edb::Drill>(drills->front());
+        ASSERT_NE(drill, nullptr);
+        EXPECT_EQ(drill->kind, test.kind);
+        EXPECT_TRUE(drill->span_confirmed);
+        EXPECT_NEAR(drill->z_min_mm, test.z_min, 1e-12);
+        EXPECT_NEAR(drill->z_max_mm, test.z_max, 1e-12);
+    }
+}
+
+TEST(Importer, MissingRelevantLayerThicknessStillLeavesSpanUnknown) {
+    struct Case {
+        const char* name;
+        const char* missing_layer;
+        bool missing_dielectric;
+        double irrelevant_thickness;
+        const char* start;
+        const char* end;
+    };
+    const Case cases[] = {
+        {"compact-missing-copper-thickness", "top", true, 0.0, "top",
+         "bottom"},
+        {"compact-missing-dielectric-thickness", "dielectric_1", false, 0.0,
+         "top", "inner_1"},
+    };
+
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.name);
+        const auto job = make_complete_stack(test.name, test.start, test.end);
+        fixture::write_file(
+            job / "steps" / "pcb" / "layers" / test.missing_layer / "attrlist",
+            compact_stack_attrlist(test.missing_dielectric,
+                                   test.irrelevant_thickness));
+
+        edb::PcbDocument doc;
+        const auto result = io::import_odb_directory(doc, job);
+        ASSERT_TRUE(result.ok) << result.error;
+        const auto view = doc.read();
+        const auto* step = view.find<edb::StepDefinition>(view.root_step());
+        ASSERT_NE(step, nullptr);
+        EXPECT_FALSE(step->thickness_confirmed);
+        EXPECT_FALSE(step->machining_complete);
+        const auto* drills = view.drills_of(step->header.id);
+        ASSERT_NE(drills, nullptr);
+        ASSERT_EQ(drills->size(), 1u);
+        const auto* drill = view.find<edb::Drill>(drills->front());
+        ASSERT_NE(drill, nullptr);
+        EXPECT_EQ(drill->kind, edb::DrillKind::Unknown);
+        EXPECT_FALSE(drill->span_confirmed);
+        EXPECT_DOUBLE_EQ(drill->z_min_mm, 0.0);
+        EXPECT_DOUBLE_EQ(drill->z_max_mm, 0.0);
+    }
+}
+
+TEST(Importer, MissingStackThicknessDoesNotGuessDrillSpan) {
+    const auto job =
+        make_complete_stack("span-missing-thickness", "inner_1", "inner_2", "dielectric_2");
+    edb::PcbDocument doc;
+    const auto result = io::import_odb_directory(doc, job);
+    ASSERT_TRUE(result.ok) << result.error;
+    const auto view = doc.read();
+    const auto* step = view.find<edb::StepDefinition>(view.root_step());
+    ASSERT_NE(step, nullptr);
+    EXPECT_FALSE(step->thickness_confirmed);
+    EXPECT_DOUBLE_EQ(step->thickness_mm, 0.0);
+    ASSERT_EQ(step->layer_stack.size(), 7u);
+    bool found_missing = false;
+    for (const auto& slice : step->layer_stack) {
+        if (slice.layer_name == "dielectric_2") {
+            found_missing = true;
+            EXPECT_FALSE(slice.thickness_confirmed);
+            EXPECT_DOUBLE_EQ(slice.thickness_mm, 0.0);
+        }
+        EXPECT_DOUBLE_EQ(slice.top_z_mm, 0.0);
+        EXPECT_DOUBLE_EQ(slice.bottom_z_mm, 0.0);
+    }
+    EXPECT_TRUE(found_missing);
+
+    const auto* drills = view.drills_of(step->header.id);
+    ASSERT_NE(drills, nullptr);
+    ASSERT_EQ(drills->size(), 1u);
+    const auto* drill = view.find<edb::Drill>(drills->front());
+    ASSERT_NE(drill, nullptr);
+    EXPECT_EQ(drill->kind, edb::DrillKind::Unknown);
+    EXPECT_FALSE(drill->span_confirmed);
+    EXPECT_DOUBLE_EQ(drill->z_min_mm, 0.0);
+    EXPECT_DOUBLE_EQ(drill->z_max_mm, 0.0);
+    EXPECT_FALSE(step->machining_complete);
+    EXPECT_TRUE(
+        std::find(step->incomplete_layers.begin(), step->incomplete_layers.end(), "drill") !=
+        step->incomplete_layers.end());
+}
+
+TEST(Importer, InvalidDrillSymbolsMarkMachiningIncomplete) {
+    struct Case {
+        const char* name;
+        const char* features;
+    };
+    const Case cases[] = {
+        {"missing-pad-symbol",
+         "UNITS=MM\n$1 r500\nP 2 2 9 P 0 0;\n"},
+        {"missing-slot-symbol",
+         "UNITS=MM\n$1 r500\nL 2 2 4 2 9 P 0 0;\n"},
+    };
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.name);
+        const auto job = make_complete_stack(test.name, "top", "bottom");
+        fixture::write_file(
+            job / "steps" / "pcb" / "layers" / "drill" / "features",
+            test.features);
+
+        edb::PcbDocument doc;
+        const auto result = io::import_odb_directory(doc, job);
+        ASSERT_TRUE(result.ok) << result.error;
+        EXPECT_GE(result.unknown_records, 1u);
+        const auto view = doc.read();
+        const auto* step = view.find<edb::StepDefinition>(view.root_step());
+        ASSERT_NE(step, nullptr);
+        EXPECT_FALSE(step->machining_complete);
+        EXPECT_NE(std::find(step->incomplete_layers.begin(),
+                            step->incomplete_layers.end(), "drill"),
+                  step->incomplete_layers.end());
+        const auto* drills = view.drills_of(step->header.id);
+        ASSERT_NE(drills, nullptr);
+        ASSERT_EQ(drills->size(), 1u);
+        const auto* drill = view.find<edb::Drill>(drills->front());
+        ASSERT_NE(drill, nullptr);
+        EXPECT_EQ(drill->kind, edb::DrillKind::Unknown);
+        EXPECT_DOUBLE_EQ(drill->diameter_mm, 0.0);
+        EXPECT_DOUBLE_EQ(drill->slot_width_mm, 0.0);
+    }
+}
+
+TEST(Importer, DrillSlotKeepsSlotKindWithConfirmedFiniteDepth) {
+    const auto job = make_complete_stack("slot-finite-depth", "inner_1", "inner_2");
+    fixture::write_file(job / "steps" / "pcb" / "layers" / "drill" / "features",
+                        "UNITS=MM\n$1 r500\nL 2 2 4 2 1 P 0 0;\n");
+    write_drill_tools(
+        job,
+        "TOOLS {\nNUM=1\nTYPE=PLATED\nTYPE2=STANDARD\nMIN_TOL=0\nMAX_TOL=0\n"
+        "BIT=\nFINISH_SIZE=500\nDRILL_SIZE=500\n}\n");
+    edb::PcbDocument doc;
+    const auto result = io::import_odb_directory(doc, job);
+    ASSERT_TRUE(result.ok) << result.error;
+    const auto view = doc.read();
+    const auto* step = view.find<edb::StepDefinition>(view.root_step());
+    ASSERT_NE(step, nullptr);
+    ASSERT_NE(view.drills_of(step->header.id), nullptr);
+    ASSERT_EQ(view.drills_of(step->header.id)->size(), 1u);
+    const auto* drill = view.find<edb::Drill>(view.drills_of(step->header.id)->front());
+    ASSERT_NE(drill, nullptr);
+    EXPECT_EQ(drill->kind, edb::DrillKind::Slot);
+    EXPECT_TRUE(drill->span_confirmed);
+    EXPECT_NEAR(drill->z_min_mm, -0.405, 1e-12);
+    EXPECT_NEAR(drill->z_max_mm, -0.135, 1e-12);
+    EXPECT_NEAR(drill->slot_width_mm, 0.5, 1e-12);
+    EXPECT_NEAR(drill->slot_height_mm, 2.5, 1e-12);
+    EXPECT_EQ(drill->plating, edb::Plating::Plated);
+    EXPECT_NEAR(drill->drill_diameter_mm, 0.5, 1e-12);
+}
+
+TEST(Importer, LayerThicknessSourceAndFingerprintStayStableAcrossArchive) {
+    const auto job =
+        make_complete_stack("stable-thickness-source", "inner_1", "inner_2");
+    const auto archive = job.parent_path() / "stable-thickness-source.tgz";
+    make_tgz(job, archive);
+
+    edb::PcbDocument directory_document;
+    ASSERT_TRUE(io::import_odb_directory(directory_document, job).ok);
+    edb::PcbDocument archive_document;
+    ASSERT_TRUE(io::import_odb_archive(archive_document, archive).ok);
+
+    const auto directory_view = directory_document.read();
+    const auto archive_view = archive_document.read();
+    const auto* directory_step =
+        directory_view.find<edb::StepDefinition>(directory_view.root_step());
+    const auto* archive_step =
+        archive_view.find<edb::StepDefinition>(archive_view.root_step());
+    ASSERT_NE(directory_step, nullptr);
+    ASSERT_NE(archive_step, nullptr);
+    EXPECT_EQ(archive_step->thickness_source, directory_step->thickness_source);
+    EXPECT_FALSE(directory_step->thickness_source.empty());
+    EXPECT_EQ(directory_step->thickness_source.find(
+                  job.filename().generic_string()),
+              std::string::npos);
+    EXPECT_EQ(directory_document.content_fingerprint(),
+              archive_document.content_fingerprint());
+}
+
+TEST(Importer, DrillToolFallbackAndAmbiguityRemainConservative) {
+    const auto import_job = [](const std::string& name, const std::string& tools) {
+        const auto job = make_complete_stack(name, "top", "bottom");
+        write_drill_tools(job, tools);
+        auto document = std::make_unique<edb::PcbDocument>();
+        const auto result = io::import_odb_directory(*document, job);
+        return std::make_tuple(std::move(document), result);
+    };
+
+    const auto fallback = import_job(
+        "tool-fallback",
+        "TOOLS {\nNUM=1\nTYPE=PLATED\nTYPE2=STANDARD\nMIN_TOL=0\nMAX_TOL=0\n"
+        "BIT=\nFINISH_SIZE=0\nDRILL_SIZE=1000\n}\n");
+    ASSERT_TRUE(std::get<1>(fallback).ok) << std::get<1>(fallback).error;
+    {
+        const auto view = std::get<0>(fallback)->read();
+        const auto* drills = view.by_type(edb::EntityType::Drill);
+        ASSERT_NE(drills, nullptr);
+        ASSERT_EQ(drills->size(), 1u);
+        const auto* drill = view.find<edb::Drill>(drills->front());
+        ASSERT_NE(drill, nullptr);
+        EXPECT_EQ(drill->plating, edb::Plating::Plated);
+        EXPECT_NEAR(drill->drill_diameter_mm, 1.0, 1e-12);
+    }
+    bool tools_categorized = false;
+    for (const auto& item : std::get<1>(fallback).items) {
+        if (fs::path(item.file).filename() == "tools") {
+            tools_categorized = true;
+            EXPECT_EQ(item.category, edb::RecordCategory::Tools);
+        }
+    }
+    EXPECT_TRUE(tools_categorized);
+
+    const auto plating_conflict = import_job(
+        "tool-plating-conflict",
+        "TOOLS {\nNUM=1\nTYPE=PLATED\nTYPE2=STANDARD\nMIN_TOL=0\nMAX_TOL=0\n"
+        "BIT=\nFINISH_SIZE=1000\nDRILL_SIZE=900\n}\n"
+        "TOOLS {\nNUM=2\nTYPE=NON_PLATED\nTYPE2=STANDARD\nMIN_TOL=0\nMAX_TOL=0\n"
+        "BIT=\nFINISH_SIZE=1000\nDRILL_SIZE=900\n}\n");
+    ASSERT_TRUE(std::get<1>(plating_conflict).ok)
+        << std::get<1>(plating_conflict).error;
+    {
+        const auto view = std::get<0>(plating_conflict)->read();
+        const auto* drills = view.by_type(edb::EntityType::Drill);
+        ASSERT_NE(drills, nullptr);
+        ASSERT_EQ(drills->size(), 1u);
+        const auto* drill = view.find<edb::Drill>(drills->front());
+        ASSERT_NE(drill, nullptr);
+        EXPECT_EQ(drill->plating, edb::Plating::Unknown);
+        EXPECT_NEAR(drill->drill_diameter_mm, 0.9, 1e-12);
+    }
+
+    const auto cutter_conflict = import_job(
+        "tool-cutter-conflict",
+        "TOOLS {\nNUM=1\nTYPE=PLATED\nTYPE2=STANDARD\nMIN_TOL=0\nMAX_TOL=0\n"
+        "BIT=\nFINISH_SIZE=1000\nDRILL_SIZE=900\n}\n"
+        "TOOLS {\nNUM=2\nTYPE=PLATED\nTYPE2=STANDARD\nMIN_TOL=0\nMAX_TOL=0\n"
+        "BIT=\nFINISH_SIZE=1000\nDRILL_SIZE=1100\n}\n");
+    ASSERT_TRUE(std::get<1>(cutter_conflict).ok)
+        << std::get<1>(cutter_conflict).error;
+    {
+        const auto view = std::get<0>(cutter_conflict)->read();
+        const auto* drills = view.by_type(edb::EntityType::Drill);
+        ASSERT_NE(drills, nullptr);
+        ASSERT_EQ(drills->size(), 1u);
+        const auto* drill = view.find<edb::Drill>(drills->front());
+        ASSERT_NE(drill, nullptr);
+        EXPECT_EQ(drill->plating, edb::Plating::Plated);
+        EXPECT_DOUBLE_EQ(drill->drill_diameter_mm, 0.0);
+    }
+}
+
+TEST(Importer, LayerStackFieldsAffectStepContentHash) {
+    const auto job = make_complete_stack("layer-stack-content", "top", "bottom");
+    edb::PcbDocument doc;
+    const auto result = io::import_odb_directory(doc, job);
+    ASSERT_TRUE(result.ok) << result.error;
+    const auto view = doc.read();
+    const auto* step = view.find<edb::StepDefinition>(view.root_step());
+    ASSERT_NE(step, nullptr);
+    ASSERT_FALSE(step->layer_stack.empty());
+    const auto baseline = edb::content_hash(edb::EntityPayload{*step});
+
+    auto changed = *step;
+    changed.layer_stack.front().layer_name += "-changed";
+    EXPECT_NE(edb::content_hash(edb::EntityPayload{changed}), baseline);
+    changed = *step;
+    changed.layer_stack.front().layer_type = edb::LayerType::PowerGround;
+    EXPECT_NE(edb::content_hash(edb::EntityPayload{changed}), baseline);
+    changed = *step;
+    changed.layer_stack.front().row += 10;
+    EXPECT_NE(edb::content_hash(edb::EntityPayload{changed}), baseline);
+    changed = *step;
+    changed.layer_stack.front().thickness_mm += 0.001;
+    EXPECT_NE(edb::content_hash(edb::EntityPayload{changed}), baseline);
+    changed = *step;
+    changed.layer_stack.front().top_z_mm -= 0.001;
+    EXPECT_NE(edb::content_hash(edb::EntityPayload{changed}), baseline);
+    changed = *step;
+    changed.layer_stack.front().bottom_z_mm -= 0.001;
+    EXPECT_NE(edb::content_hash(edb::EntityPayload{changed}), baseline);
+    changed = *step;
+    changed.layer_stack.front().thickness_confirmed = false;
+    EXPECT_NE(edb::content_hash(edb::EntityPayload{changed}), baseline);
 }
 
 // I01 F2：STEP-REPEAT 四单元；单实例 +1 mm 命中 x=3/34/63/93，撤销/重做跟随。
@@ -521,7 +1153,8 @@ TEST(Importer, F5_RealSamplesIfPresent) {
         GTEST_SKIP() << "optional large fixtures are not present";
 
     size_t sailwind_entities = 0;
-    const auto check = [&](const fs::path& job, size_t minimum_entities, size_t* entity_count) {
+    const auto check = [&](const fs::path& job, size_t minimum_entities,
+                           double expected_thickness, size_t* entity_count) {
         edb::PcbDocument doc;
         const auto result = io::import_odb_directory(doc, job);
         ASSERT_TRUE(result.ok) << result.error;
@@ -540,8 +1173,34 @@ TEST(Importer, F5_RealSamplesIfPresent) {
         EXPECT_EQ(step->name, "pcb");
         EXPECT_GT(step->thickness_mm, 0.1);
         EXPECT_LT(step->thickness_mm, 20.0);
+        EXPECT_NEAR(step->thickness_mm, expected_thickness, 1e-12);
+        EXPECT_TRUE(step->thickness_confirmed);
+        EXPECT_TRUE(step->machining_complete);
         EXPECT_TRUE(step->profile_complete);
-        ASSERT_NE(view.drills_of(step->header.id), nullptr);
+        ASSERT_GE(step->layer_stack.size(), 3u);
+        EXPECT_DOUBLE_EQ(step->layer_stack.front().top_z_mm, 0.0);
+        for (size_t i = 0; i < step->layer_stack.size(); ++i) {
+            const auto& slice = step->layer_stack[i];
+            EXPECT_TRUE(slice.thickness_confirmed) << slice.layer_name;
+            if (i == 0)
+                EXPECT_DOUBLE_EQ(slice.top_z_mm, 0.0);
+            else
+                EXPECT_NEAR(slice.top_z_mm, step->layer_stack[i - 1].bottom_z_mm, 1e-12);
+            EXPECT_NEAR(slice.bottom_z_mm, slice.top_z_mm - slice.thickness_mm, 1e-12);
+        }
+        EXPECT_NEAR(step->layer_stack.back().bottom_z_mm, -step->thickness_mm, 1e-12);
+        const auto* step_drills = view.drills_of(step->header.id);
+        ASSERT_NE(step_drills, nullptr);
+        ASSERT_FALSE(step_drills->empty());
+        for (const auto id : *step_drills) {
+            const auto* drill = view.find<edb::Drill>(id);
+            ASSERT_NE(drill, nullptr);
+            EXPECT_TRUE(drill->span_confirmed);
+            EXPECT_NEAR(drill->z_max_mm, 0.0, 1e-12);
+            EXPECT_NEAR(drill->z_min_mm, -step->thickness_mm, 1e-12);
+            if (drill->kind != edb::DrillKind::Slot)
+                EXPECT_EQ(drill->kind, edb::DrillKind::Through);
+        }
         EXPECT_FALSE(view.sources().fingerprint().empty());
         EXPECT_EQ(view.sources().fingerprint().size(), 64u);
         EXPECT_EQ(view.sources().failed_count(), 0u);
@@ -646,9 +1305,9 @@ TEST(Importer, F5_RealSamplesIfPresent) {
     };
 
     if (!sailwind.empty())
-        check(sailwind, 10000, &sailwind_entities);
+        check(sailwind, 10000, 1.56362, &sailwind_entities);
     if (!rk3368.empty())
-        check(rk3368, 10000, nullptr);
+        check(rk3368, 10000, 0.89916, nullptr);
 
     // 同一真实样本经 .tgz 归档导入，实体/板厚/根 Step 与目录一致。
     if (!sailwind.empty()) {

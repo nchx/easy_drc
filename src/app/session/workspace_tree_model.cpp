@@ -31,6 +31,8 @@ QVariant WorkspaceTreeModel::data(const QModelIndex& index, int role) const {
 
     if (role == ProjectActiveRole)
         return row.project == workspace_->activeIndex();
+    if (role == ProjectIndexRole)
+        return row.project;
     if (role == ExpandedRole && row.root && row.project != workspace_->activeIndex())
         return false;
     return tree->index(row.treeRow, 0).data(role);
@@ -49,6 +51,7 @@ QHash<int, QByteArray> WorkspaceTreeModel::roleNames() const {
         {DotRole, "dot"},
         {KeyRole, "key"},
         {ProjectActiveRole, "projectActive"},
+        {ProjectIndexRole, "projectIndex"},
     };
 }
 

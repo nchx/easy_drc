@@ -20,7 +20,7 @@ Item {
             anchors.leftMargin: 14
             anchors.rightMargin: 14
             verticalAlignment: Text.AlignVCenter
-            text: root.session.jobName + " / 2D · " + root.session.stepName
+            text: root.session.jobName + " / " + root.session.stepName
             color: Theme.textSecondary
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontBody
