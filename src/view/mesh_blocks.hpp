@@ -9,7 +9,6 @@ struct BlockRanges {
     std::array<Range, 8> ranges{};
     size_t size = 0;
     void append(uint32_t first, uint32_t count);
-    void coalesce(uint32_t triangleBudget);
     void optimize(double halfWidth, bool curve);
 };
 void partitionMesh(Mesh& mesh);

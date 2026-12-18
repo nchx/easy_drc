@@ -89,21 +89,6 @@ void BlockRanges::append(uint32_t first, uint32_t count) {
 // Only span gaps within one stream of one draw. The gap contains culled
 // triangles, so this trades vertex work for fewer driver calls without
 // changing exposure order, blending, or which visible triangles are covered.
-void BlockRanges::coalesce(uint32_t triangleBudget) {
-    if (size < 2) return;
-    size_t end = 0;
-    for (size_t i=1; i<size; ++i) {
-        auto& last = ranges[end];
-        const auto next = ranges[i];
-        const uint32_t gap = (next.first-last.first-last.count)/3;
-        if (gap <= triangleBudget)
-            last.count = next.first+next.count-last.first;
-        else
-            ranges[++end] = next;
-    }
-    size = end+1;
-}
-
 void BlockRanges::optimize(double halfWidth, bool curve) {
     if (size<2) return;
     // Price the skipped work in vertex/index bytes. A patch fetches three

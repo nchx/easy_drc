@@ -31,7 +31,6 @@ public:
     StateFlags changedStates() const override { return ViewportState | BlendState; }
     std::shared_ptr<std::atomic<quint64>> counter;
     std::shared_ptr<RenderMetrics> metrics;
-    bool reference = false;
     struct Identity {
         std::weak_ptr<db::PcbDocument> document;
         db::RevisionId revision;

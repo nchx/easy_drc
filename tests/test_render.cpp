@@ -212,11 +212,7 @@ TEST(Render, NarrowAnnulusFallbackAndSweep) {
     edb::OutlineBlock outline({island});
     const auto coarse = compileSurface(outline,0.005);
     const auto fine = compileSurface(outline,0.00001);
-    const auto direct=compileSurface(outline,0.005,true);
-    EXPECT_EQ(coarse.indices,direct.indices);
-    EXPECT_EQ(coarse.vertices,direct.vertices);
-    EXPECT_EQ(coarse.curves.size(),direct.curves.size());
-    EXPECT_EQ(coarse.adaptive,direct.adaptive);
+    EXPECT_FALSE(coarse.indices.empty());
     EXPECT_TRUE(coarse.adaptive);
     EXPECT_GT(fine.indices.size(),coarse.indices.size());
     std::vector<edb::Polygon> brush{edb::Polygon(edb::Box(-200,-500,200,500))};
@@ -271,13 +267,13 @@ TEST(Render, AdaptiveRangeBudget) {
     selected.append(30,30);
     selected.append(360,12);
     selected.append(375,9);
-    selected.coalesce(2);
+    selected.optimize(0.1,true);
     ASSERT_EQ(selected.size,2u);
     EXPECT_EQ(selected.ranges[0].first,0u);
     EXPECT_EQ(selected.ranges[0].count,60u);
     EXPECT_EQ(selected.ranges[1].first,360u);
     EXPECT_EQ(selected.ranges[1].count,24u);
-    selected.coalesce(100);
+    selected.optimize(0.1,false);
     ASSERT_EQ(selected.size,1u);
     EXPECT_EQ(selected.ranges[0].count,384u);
 }
@@ -431,14 +427,14 @@ TEST(Render, AsyncRefinementAndRebind) {
     EXPECT_EQ(canvas->renderMetrics().refinements.load(),1u);
 }
 
-TEST(Render, AllCopperSpatialComparison) {
+TEST(Render, AllCopperSpatialViews) {
     const QString output = qEnvironmentVariable("EASYDRC_SPATIAL_REPORT");
-    if (output.isEmpty()) GTEST_SKIP() << "Set EASYDRC_SPATIAL_REPORT to compare all copper layers";
+    if (output.isEmpty()) GTEST_SKIP() << "Set EASYDRC_SPATIAL_REPORT to record copper layer views";
     ASSERT_TRUE(QDir().mkpath(output));
     QFile report(output+"/frames.csv");
     ASSERT_TRUE(report.open(QIODevice::WriteOnly|QIODevice::Truncate));
     QTextStream csv(&report);
-    csv << "board,layer,view,mode,scale,x,y,first_ms,p50_ms,p95_ms,triangles,calls,upload_delta,refinements,changed_pixels,mask_diff,filled,ready_ms,stall_ms,bind_ms,initial_jobs\n";
+    csv << "board,layer,view,scale,x,y,first_ms,p50_ms,p95_ms,triangles,calls,upload_delta,refinements,filled,ready_ms,stall_ms,bind_ms,initial_jobs\n";
     OffscreenBoard target({1280,720});
     ASSERT_TRUE(target.initialize());
     auto* rhi = target.control.rhi();
@@ -495,80 +491,67 @@ TEST(Render, AllCopperSpatialComparison) {
             ASSERT_GT(best,0);
             const QPointF center(edb::coord_to_mm(box.center().x()),edb::coord_to_mm(box.center().y()));
             const double fit=std::min(1200./edb::coord_to_mm(box.width()),680./edb::coord_to_mm(box.height()));
-            std::array<QImage,3> baseline;
-            for (bool reference : {true,false}) {
-                std::unique_ptr<QObject> object(component.create());
-                auto* canvas=qobject_cast<Canvas*>(object.get());
-                ASSERT_TRUE(canvas);
-                canvas->setParentItem(target.window.contentItem());
-                canvas->setSize(target.size);
-                canvas->setReferenceRenderingForTests(reference);
-                QElapsedTimer bindClock;
-                bindClock.start();
-                canvas->bind(doc,step,layer);
-                const double bindMs=bindClock.nsecsElapsed()/1e6;
-                const auto& metrics=canvas->renderMetrics();
-                for (int view=0; view<3; ++view) {
-                    const auto pos=view ? focus : center;
-                    const double scale=view==0 ? fit : view==1 ? 1500. : 200.;
-                    const char* label=view==0 ? "full" : view==1 ? "arc" : "mirror";
-                    const char* mode=reference ? "adaptive" : "stream";
-                    QElapsedTimer clock;
-                    clock.start();
-                    canvas->setMirrored(view==2);
-                    canvas->camera(pos,scale);
+            std::unique_ptr<QObject> object(component.create());
+            auto* canvas=qobject_cast<Canvas*>(object.get());
+            ASSERT_TRUE(canvas);
+            canvas->setParentItem(target.window.contentItem());
+            canvas->setSize(target.size);
+            QElapsedTimer bindClock;
+            bindClock.start();
+            canvas->bind(doc,step,layer);
+            const double bindMs=bindClock.nsecsElapsed()/1e6;
+            const auto& metrics=canvas->renderMetrics();
+            for (int view=0; view<3; ++view) {
+                const auto pos=view ? focus : center;
+                const double scale=view==0 ? fit : view==1 ? 1500. : 200.;
+                const char* label=view==0 ? "full" : view==1 ? "arc" : "mirror";
+                QElapsedTimer clock;
+                clock.start();
+                canvas->setMirrored(view==2);
+                canvas->camera(pos,scale);
+                target.drawAndWait();
+                const double first=clock.nsecsElapsed()/1e6;
+                double stall=first;
+                while (metrics.busy() && clock.elapsed()<30000) {
+                    QThread::msleep(1);
+                    const auto start=clock.nsecsElapsed();
                     target.drawAndWait();
-                    const double first=clock.nsecsElapsed()/1e6;
-                    double stall=first;
-                    while (metrics.busy() && clock.elapsed()<30000) {
-                        QThread::msleep(1);
-                        const auto start=clock.nsecsElapsed();
-                        target.drawAndWait();
-                        stall=std::max(stall,(clock.nsecsElapsed()-start)/1e6);
-                    }
-                    const double ready=clock.nsecsElapsed()/1e6;
-                    ASSERT_FALSE(metrics.compiling.load());
-                    ASSERT_EQ(metrics.pending.load(),0u);
-                    EXPECT_EQ(metrics.initialJobs.load(),1u);
-                    ASSERT_FALSE(metrics.busy());
-                    if (!reference) EXPECT_LE(metrics.peakBytes.load(),2097152u);
-                    auto image=target.frame();
-                    auto name=QString("%1-%2-%3-%4").arg(board,QString::fromStdString(layer),label,mode);
-                    ASSERT_TRUE(image.save(output+"/"+name+".png"));
-                    if (reference) baseline[view]=image;
-                    int diff=0, mask=0, filled=0;
-                    for (int y=0; y<image.height(); ++y) {
-                        const auto* a=baseline[view].constScanLine(y);
-                        const auto* b=image.constScanLine(y);
-                        for (int x=0; x<image.width(); ++x) {
-                            diff+=std::memcmp(a+4*x,b+4*x,4)!=0;
-                            mask+=(a[4*x]>115)!=(b[4*x]>115);
-                            filled+=b[4*x]>115;
-                        }
-                    }
-                    EXPECT_GT(filled,0) << name.toStdString();
-                    EXPECT_LT(filled,image.width()*image.height()) << name.toStdString();
-                    EXPECT_EQ(diff,0) << name.toStdString();
-                    EXPECT_EQ(mask,0) << name.toStdString();
-                    const auto bytes=canvas->uploadedBytes();
-                    uint64_t triangles=0,calls=0;
-                    std::vector<double> times;
-                    for (int i=-12; i<120; ++i) {
-                        clock.restart();
-                        canvas->camera(pos+QPointF(90*std::sin(.22*i),55*std::cos(.19*i))/scale,
-                                       scale*(1+.12*std::sin(.15*i)));
-                        target.drawAndWait();
-                        if (i<0) continue;
-                        times.push_back(clock.nsecsElapsed()/1e6);
-                        triangles+=metrics.triangles.load();
-                        calls+=metrics.calls.load();
-                    }
-                    std::sort(times.begin(),times.end());
-                    csv<<board<<','<<QString::fromStdString(layer)<<','<<label<<','<<mode<<','<<scale<<','<<pos.x()<<','<<pos.y()
-                       <<','<<first<<','<<times[59]<<','<<times[113]<<','<<triangles/120.<<','<<calls/120.<<','
-                       <<canvas->uploadedBytes()-bytes<<','<<metrics.refinements.load()<<','<<diff<<','<<mask<<','<<filled
-                       <<','<<ready<<','<<stall<<','<<bindMs<<','<<metrics.initialJobs.load()<<Qt::endl;
+                    stall=std::max(stall,(clock.nsecsElapsed()-start)/1e6);
                 }
+                const double ready=clock.nsecsElapsed()/1e6;
+                ASSERT_FALSE(metrics.compiling.load());
+                ASSERT_EQ(metrics.pending.load(),0u);
+                EXPECT_EQ(metrics.initialJobs.load(),1u);
+                ASSERT_FALSE(metrics.busy());
+                EXPECT_LE(metrics.peakBytes.load(),2097152u);
+                auto image=target.frame();
+                auto name=QString("%1-%2-%3").arg(board,QString::fromStdString(layer),label);
+                ASSERT_TRUE(image.save(output+"/"+name+".png"));
+                int filled=0;
+                for (int y=0; y<image.height(); ++y) {
+                    const auto* pixels=image.constScanLine(y);
+                    for (int x=0; x<image.width(); ++x) filled+=pixels[4*x]>115;
+                }
+                EXPECT_GT(filled,0) << name.toStdString();
+                EXPECT_LT(filled,image.width()*image.height()) << name.toStdString();
+                const auto bytes=canvas->uploadedBytes();
+                uint64_t triangles=0,calls=0;
+                std::vector<double> times;
+                for (int i=-12; i<120; ++i) {
+                    clock.restart();
+                    canvas->camera(pos+QPointF(90*std::sin(.22*i),55*std::cos(.19*i))/scale,
+                                   scale*(1+.12*std::sin(.15*i)));
+                    target.drawAndWait();
+                    if (i<0) continue;
+                    times.push_back(clock.nsecsElapsed()/1e6);
+                    triangles+=metrics.triangles.load();
+                    calls+=metrics.calls.load();
+                }
+                std::sort(times.begin(),times.end());
+                csv<<board<<','<<QString::fromStdString(layer)<<','<<label<<','<<scale<<','<<pos.x()<<','<<pos.y()
+                   <<','<<first<<','<<times[59]<<','<<times[113]<<','<<triangles/120.<<','<<calls/120.<<','
+                   <<canvas->uploadedBytes()-bytes<<','<<metrics.refinements.load()<<','<<filled
+                   <<','<<ready<<','<<stall<<','<<bindMs<<','<<metrics.initialJobs.load()<<Qt::endl;
             }
         }
     }
@@ -647,11 +630,9 @@ TEST(Render, ExternalCopperLoad) {
     QFile report(output+"/external.csv");
     ASSERT_TRUE(report.open(QIODevice::WriteOnly|QIODevice::Truncate));
     QTextStream csv(&report);
-    csv<<"board,layer,mode,objects,bind_ms,first_ms,ready_ms,stall_ms,initial_jobs,filled,changed_pixels,mirror_calls,mirror_p95_ms,mirror_diff,refinements,capture_ms,compile_ms,upload_ms,upload_frames,peak_bytes,total_bytes,full_calls,draw_ms,events_ms,sync_ms,render_ms,finish_ms,mirror_triangles,mirror_p50_ms,working_peak,private_peak,working_ready,private_ready,gpu_bytes,cpu_mesh_bytes,row,full_ms,import_ws_peak,import_commit_peak,process_ws_peak,process_commit_peak,pool_bytes,pool_hits,cached_mesh_bytes,cache_hits,import_ws,import_private,pid,poll_ms,frames_to_full\n";
+    csv<<"board,layer,bind_ms,first_ms,ready_ms,stall_ms,initial_jobs,filled,mirror_calls,mirror_p95_ms,refinements,capture_ms,compile_ms,upload_ms,upload_frames,peak_bytes,total_bytes,full_calls,draw_ms,events_ms,sync_ms,render_ms,finish_ms,mirror_triangles,mirror_p50_ms,working_peak,private_peak,working_ready,private_ready,gpu_bytes,cpu_mesh_bytes,row,full_ms,import_ws_peak,import_commit_peak,process_ws_peak,process_commit_peak,pool_bytes,pool_hits,cached_mesh_bytes,cache_hits,import_ws,import_private,pid,poll_ms,frames_to_full\n";
     const auto only=qEnvironmentVariable("EASYDRC_SINGLE_BOARD");
-    const bool isolated=!only.isEmpty();
-    const bool reuse=qEnvironmentVariableIsSet("EASYDRC_REUSE");
-    const bool fast=reuse && qEnvironmentVariableIsSet("EASYDRC_FAST_LOAD");
+    if (only.isEmpty()) GTEST_SKIP() << "Use tools/bench_layer_switch.py for isolated processes";
     OffscreenBoard target({1280,720});
     ASSERT_TRUE(target.initialize());
     QQmlEngine engine;
@@ -659,17 +640,15 @@ TEST(Render, ExternalCopperLoad) {
     const bool profile=qEnvironmentVariableIsSet("EASYDRC_FPGA_PROFILE");
     for (auto board : {"fpga_logic_pi","demo2","hqv6s_gf_vup_gcv02_05141330","odb++_pcb_2026-12-18.tgz","rk3368_v1_0","sailwind_nbiot-1"}) {
         if (profile && std::string(board)!="fpga_logic_pi") continue;
-        if (isolated && only!=QString::fromLatin1(board)) continue;
+        if (only!=QString::fromLatin1(board)) continue;
         auto doc=std::make_shared<edb::PcbDocument>();
         auto path=std::filesystem::path(root.toStdWString())/board;
         if (std::string(board)=="rk3368_v1_0" || std::string(board)=="sailwind_nbiot-1")
             path=std::filesystem::path(__FILE__).parent_path().parent_path()/"data"/board;
         MemorySample before;
         before.sample();
-        using easydrc::io::ParserLifetime;
-        const auto lifetime=isolated && !reuse ? ParserLifetime::KeepUntilCommit : ParserLifetime::ReleaseConverted;
-        auto result=path.extension()==".tgz" ? easydrc::io::import_odb_archive(*doc,path,"importer",{},{},lifetime)
-                                             : easydrc::io::import_odb_directory(*doc,path,"importer",{},{},lifetime);
+        auto result=path.extension()==".tgz" ? easydrc::io::import_odb_archive(*doc,path)
+                                             : easydrc::io::import_odb_directory(*doc,path);
         ASSERT_TRUE(result.ok) << board << result.error;
         MemorySample imported;
         imported.sample();
@@ -693,152 +672,122 @@ TEST(Render, ExternalCopperLoad) {
         printf("external %s features %zu layers %zu\n",board,result.features,layers.size());
         const QPointF center(edb::coord_to_mm(box.center().x()),edb::coord_to_mm(box.center().y()));
         const auto fit=std::min(1200./edb::coord_to_mm(box.width()),680./edb::coord_to_mm(box.height()));
-        std::array<std::unique_ptr<QObject>,2> owners;
-        for (int i=0;!isolated && i<2;++i) {
-            owners[i].reset(component.create());
-            auto* item=qobject_cast<Canvas*>(owners[i].get());
-            ASSERT_TRUE(item);
-            item->setSize(target.size);
-            item->setReferenceRenderingForTests(i==0);
-        }
+        std::unique_ptr<QObject> owner;
         if (profile) {
             layers.clear();
             for (int i=0;i<8;++i) {
-                if (isolated) layers.emplace(2*i,"inner_layer1");
+                layers.emplace(2*i,"inner_layer1");
                 layers.emplace(2*i+1,"top_layer");
             }
         }
         for (const auto& [row,layer] : layers) {
             SCOPED_TRACE(layer);
-            const auto objects=isolated ? 0 : easydrc::view::readLayer(doc->read(),step,layer).objects.size();
-            QImage full, mirror;
             QPointF focus=center;
-            for (bool reference : {true,false}) {
-                if (isolated && reference) continue;
-                QElapsedTimer timer;
-                timer.start();
-                if (isolated) {
-                    // Match CanvasView's Loader. Tear down the old item and create a new one.
-                    owners[1].reset();
-                    owners[1].reset(component.create());
-                } else {
-                    qobject_cast<Canvas*>(owners[reference ? 1 : 0].get())->setParentItem(nullptr);
-                }
-                auto* canvas=qobject_cast<Canvas*>(owners[reference ? 0 : 1].get());
-                ASSERT_TRUE(canvas);
-                canvas->setSize(target.size);
-                canvas->setResourceReuseForTests(isolated && reuse);
-                canvas->setFastLoadForTests(fast);
-                canvas->setParentItem(target.window.contentItem());
-                canvas->setMirrored(false);
-                const auto& metrics=canvas->renderMetrics();
-                const auto priorBytes=canvas->uploadedBytes(), priorJobs=metrics.initialJobs.load();
-                MemorySample peakMemory,readyMemory;
-                peakMemory.sample();
-                if (!isolated) timer.restart();
-                canvas->bind(doc,step,layer);
-                const double bind=timer.nsecsElapsed()/1e6;
-                timer.restart();
-                canvas->camera(center,fit);
+            QElapsedTimer timer;
+            timer.start();
+            // Recreate the layer as CanvasView's Loader does.
+            owner.reset();
+            owner.reset(component.create());
+            auto* canvas=qobject_cast<Canvas*>(owner.get());
+            ASSERT_TRUE(canvas);
+            canvas->setSize(target.size);
+            canvas->setParentItem(target.window.contentItem());
+            canvas->setMirrored(false);
+            const auto& metrics=canvas->renderMetrics();
+            const auto priorBytes=canvas->uploadedBytes(), priorJobs=metrics.initialJobs.load();
+            MemorySample peakMemory,readyMemory;
+            peakMemory.sample();
+            canvas->bind(doc,step,layer);
+            const double bind=timer.nsecsElapsed()/1e6;
+            timer.restart();
+            canvas->camera(center,fit);
+            target.drawAndWait();
+            const double first=timer.nsecsElapsed()/1e6;
+            double stall=first+bind;
+            auto worst=target.last;
+            peakMemory.sample();
+            qint64 pollNs=0;
+            unsigned framesToFull=1;
+            while (metrics.busy() && timer.elapsed()<60000) {
+                const auto prior=timer.nsecsElapsed();
+                QThread::msleep(1);
+                const auto start=timer.nsecsElapsed();
+                pollNs+=start-prior;
+                ++framesToFull;
                 target.drawAndWait();
-                const double first=timer.nsecsElapsed()/1e6;
-                double stall=first+(isolated ? bind : 0);
-                auto worst=target.last;
+                const double frameMs=(timer.nsecsElapsed()-start)/1e6;
+                if (frameMs>stall) { stall=frameMs; worst=target.last; }
                 peakMemory.sample();
-                qint64 pollNs=0;
-                unsigned framesToFull=1;
-                while (metrics.busy() && timer.elapsed()<60000) {
-                    const auto prior=timer.nsecsElapsed();
-                    QThread::msleep(1);
-                    const auto start=timer.nsecsElapsed();
-                    pollNs+=start-prior;
-                    ++framesToFull;
-                    target.drawAndWait();
-                    const double frameMs=(timer.nsecsElapsed()-start)/1e6;
-                    if (frameMs>stall) { stall=frameMs; worst=target.last; }
-                    peakMemory.sample();
-                }
-                const double ready=timer.nsecsElapsed()/1e6;
-                readyMemory.sample();
-                const auto gpuBytes=metrics.gpuBytes.load(),cpuBytes=metrics.cpuMeshBytes.load();
-                ASSERT_FALSE(metrics.busy());
-                if (!reference) EXPECT_LE(metrics.peakBytes.load(),2097152u);
-                const auto fullCalls=metrics.calls.load(), drawNs=metrics.drawNs.load();
-                const auto totalBytes=canvas->uploadedBytes()-priorBytes;
-                const auto peak=metrics.peakBytes.load(), frames=metrics.uploadFrames.load(), upload=metrics.uploadNs.load();
-                ASSERT_FALSE(metrics.compiling.load());
-                ASSERT_EQ(metrics.pending.load(),0u);
-                if (isolated) ASSERT_GT(metrics.completedFrames.load(),0u);
-                auto frame=target.frame();
-                if (reference || isolated) full=frame;
-                int filled=0, diff=0, best=INT_MAX;
-                for (int y=0; y<frame.height(); ++y) {
-                    auto a=full.constScanLine(y), b=frame.constScanLine(y);
-                    for (int x=0; x<frame.width(); ++x) {
-                        filled+=b[4*x]>115;
-                        diff+=std::memcmp(a+4*x,b+4*x,4)!=0;
-                        if ((reference || isolated) && x>0 && (a[4*x]>115)!=(a[4*x-4]>115)) {
-                            int distance=std::abs(x-640)+std::abs(y-360);
-                            if (distance<best) { best=distance; focus=canvas->worldAt({double(x),y+.5}); }
-                        }
+            }
+            const double ready=timer.nsecsElapsed()/1e6;
+            readyMemory.sample();
+            const auto gpuBytes=metrics.gpuBytes.load(),cpuBytes=metrics.cpuMeshBytes.load();
+            ASSERT_FALSE(metrics.busy());
+            EXPECT_LE(metrics.peakBytes.load(),2097152u);
+            const auto fullCalls=metrics.calls.load(), drawNs=metrics.drawNs.load();
+            const auto totalBytes=canvas->uploadedBytes()-priorBytes;
+            const auto peak=metrics.peakBytes.load(), frames=metrics.uploadFrames.load(), upload=metrics.uploadNs.load();
+            ASSERT_FALSE(metrics.compiling.load());
+            ASSERT_EQ(metrics.pending.load(),0u);
+            ASSERT_GT(metrics.completedFrames.load(),0u);
+            auto frame=target.frame();
+            int filled=0, best=INT_MAX;
+            for (int y=0; y<frame.height(); ++y) {
+                auto a=frame.constScanLine(y);
+                for (int x=0; x<frame.width(); ++x) {
+                    filled+=a[4*x]>115;
+                    if (x>0 && (a[4*x]>115)!=(a[4*x-4]>115)) {
+                        int distance=std::abs(x-640)+std::abs(y-360);
+                        if (distance<best) { best=distance; focus=canvas->worldAt({double(x),y+.5}); }
                     }
                 }
-                EXPECT_EQ(diff,0);
-                if (!reference && !profile) ASSERT_TRUE(frame.save(output+QString("/%1-%2-full.png").arg(board).arg(row)));
-                canvas->setMirrored(true);
-                canvas->camera(focus,200);
-                ASSERT_TRUE(QTest::qWaitFor([&]{target.drawAndWait();return !metrics.busy();},60000));
-                auto local=target.frame();
-                if (!reference && !profile) ASSERT_TRUE(local.save(output+QString("/%1-%2-mirror.png").arg(board).arg(row)));
-                if (reference || isolated) mirror=local;
-                int changed=0;
-                for (int y=0; y<local.height(); ++y) for (int x=0; x<local.width(); ++x)
-                    changed+=std::memcmp(local.constScanLine(y)+4*x,mirror.constScanLine(y)+4*x,4)!=0;
-                EXPECT_EQ(changed,0);
-                std::vector<double> times;
-                uint64_t calls=0, triangles=0;
-                for (int i=-8; i<60; ++i) {
-                    timer.restart();
-                    canvas->camera(focus+QPointF(.45*std::sin(i*.22),.275*std::cos(i*.19)),200*(1+.12*std::sin(.15*i)));
-                    target.drawAndWait();
-                    if (i>=0) { times.push_back(timer.nsecsElapsed()/1e6); calls+=metrics.calls.load(); triangles+=metrics.triangles.load(); }
-                }
-                std::sort(times.begin(),times.end());
-                MemorySample process;
-                process.sample();
-                csv<<board<<','<<QString::fromStdString(layer)<<','<<(reference ? "adaptive" : fast ? "fast" : isolated && reuse ? "reuse" : "stream")<<',';
-                if (!isolated) csv<<objects;
-                csv
-                   <<','<<bind<<','<<first<<','<<ready<<','<<stall<<','<<metrics.initialJobs.load()-priorJobs<<','<<filled<<','<<diff
-                   <<','<<calls/60.<<','<<times[56]<<','<<changed<<','<<metrics.refinements.load()
-                   <<','<<metrics.captureNs.load()/1e6<<','<<metrics.compileNs.load()/1e6<<','<<upload/1e6<<','<<frames
-                   <<','<<peak<<','<<totalBytes<<','<<fullCalls<<','<<drawNs/1e6<<','<<worst.events<<','<<worst.sync
-                   <<','<<worst.render<<','<<worst.finish<<','<<triangles/60.<<','<<times[29]
-                   <<','<<peakMemory.working<<','<<peakMemory.committed<<','<<readyMemory.working
-                   <<','<<readyMemory.committed<<','<<gpuBytes<<','<<cpuBytes<<','<<row<<','<<bind+ready<<','<<imported.peakWorking<<','<<imported.peakCommit
-                   <<','<<process.peakWorking<<','<<process.peakCommit<<','<<metrics.poolBytes.load()<<','<<metrics.poolHits.load()
-                   <<','<<metrics.cachedMeshBytes.load()<<','<<metrics.cacheHits.load()<<','<<imported.working<<','<<imported.committed
-                   <<','<<QCoreApplication::applicationPid()<<','<<pollNs/1e6<<','<<framesToFull<<Qt::endl;
             }
+            ASSERT_GT(filled,0);
+            if (!profile) ASSERT_TRUE(frame.save(output+QString("/%1-%2-full.png").arg(board).arg(row)));
+            canvas->setMirrored(true);
+            canvas->camera(focus,200);
+            ASSERT_TRUE(QTest::qWaitFor([&]{target.drawAndWait();return !metrics.busy();},60000));
+            auto local=target.frame();
+            if (!profile) ASSERT_TRUE(local.save(output+QString("/%1-%2-mirror.png").arg(board).arg(row)));
+            ASSERT_FALSE(local.isNull());
+            std::vector<double> times;
+            uint64_t calls=0, triangles=0;
+            for (int i=-8; i<60; ++i) {
+                timer.restart();
+                canvas->camera(focus+QPointF(.45*std::sin(i*.22),.275*std::cos(i*.19)),200*(1+.12*std::sin(.15*i)));
+                target.drawAndWait();
+                if (i>=0) { times.push_back(timer.nsecsElapsed()/1e6); calls+=metrics.calls.load(); triangles+=metrics.triangles.load(); }
+            }
+            std::sort(times.begin(),times.end());
+            MemorySample process;
+            process.sample();
+            csv<<board<<','<<QString::fromStdString(layer)<<','<<bind<<','<<first<<','<<ready<<','<<stall<<','<<metrics.initialJobs.load()-priorJobs<<','<<filled
+               <<','<<calls/60.<<','<<times[56]<<','<<metrics.refinements.load()
+               <<','<<metrics.captureNs.load()/1e6<<','<<metrics.compileNs.load()/1e6<<','<<upload/1e6<<','<<frames
+               <<','<<peak<<','<<totalBytes<<','<<fullCalls<<','<<drawNs/1e6<<','<<worst.events<<','<<worst.sync
+               <<','<<worst.render<<','<<worst.finish<<','<<triangles/60.<<','<<times[29]
+               <<','<<peakMemory.working<<','<<peakMemory.committed<<','<<readyMemory.working
+               <<','<<readyMemory.committed<<','<<gpuBytes<<','<<cpuBytes<<','<<row<<','<<bind+ready<<','<<imported.peakWorking<<','<<imported.peakCommit
+               <<','<<process.peakWorking<<','<<process.peakCommit<<','<<metrics.poolBytes.load()<<','<<metrics.poolHits.load()
+               <<','<<metrics.cachedMeshBytes.load()<<','<<metrics.cacheHits.load()<<','<<imported.working<<','<<imported.committed
+               <<','<<QCoreApplication::applicationPid()<<','<<pollNs/1e6<<','<<framesToFull<<Qt::endl;
         }
-        if (isolated) {
-            MemorySample loaded,hidden;
-            loaded.sample();
-            owners[1].reset();
-            target.drawAndWait();
-            ASSERT_TRUE(QThreadPool::globalInstance()->waitForDone(30000));
-            QTest::qWait(200);
-            target.drawAndWait();
-            hidden.sample();
-            writeResidency(output,doc->read(),before,imported,loaded,hidden);
-            doc.reset();
-            QTest::qWait(200);
-            MemorySample closed;
-            closed.sample();
-            QFile tail(output+"/residency.csv");
-            ASSERT_TRUE(tail.open(QIODevice::Append));
-            QTextStream(&tail)<<"closed_ws,"<<closed.working<<"\nclosed_private,"<<closed.committed<<"\n";
-        }
+        MemorySample loaded,hidden;
+        loaded.sample();
+        owner.reset();
+        target.drawAndWait();
+        ASSERT_TRUE(QThreadPool::globalInstance()->waitForDone(30000));
+        QTest::qWait(200);
+        target.drawAndWait();
+        hidden.sample();
+        writeResidency(output,doc->read(),before,imported,loaded,hidden);
+        doc.reset();
+        QTest::qWait(200);
+        MemorySample closed;
+        closed.sample();
+        QFile tail(output+"/residency.csv");
+        ASSERT_TRUE(tail.open(QIODevice::Append));
+        QTextStream(&tail)<<"closed_ws,"<<closed.working<<"\nclosed_private,"<<closed.committed<<"\n";
     }
 }
 
@@ -945,7 +894,7 @@ TEST(Render, CopperBoards) {
                    bytes, canvas->uploadedBytes()-bytes);
         }
         easydrc::view::LayerCache cache;
-        cache.reset(input,true);
+        cache.prepare2D(input);
         size_t patches=0, adaptive=0;
         for (const auto& [ref,mesh] : cache.meshes) {
             patches += mesh.curves.size()/3;

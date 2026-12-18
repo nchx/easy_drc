@@ -90,9 +90,9 @@ void resolveOverlaps(Rings& rings) {
     }
 }
 
-std::vector<Piece> splitRing(const db::Contour& ring, P origin, bool hole, bool reserve=false) {
+std::vector<Piece> splitRing(const db::Contour& ring, P origin, bool hole) {
     std::vector<Piece> out;
-    if (reserve) out.reserve(std::max<size_t>(4,ring.size()));
+    out.reserve(std::max<size_t>(4,ring.size()));
     double twiceArea = 0;
     for (const auto& part : ring) {
         if (const auto* line = std::get_if<db::Edge>(&part)) {
@@ -131,7 +131,7 @@ void flatten(std::vector<db::Point>& points, const Piece& p, double tol, double 
 }
 } // namespace
 
-Mesh compileSurface(const db::OutlineBlock& outline, double tolerance, bool fast) {
+Mesh compileSurface(const db::OutlineBlock& outline, double tolerance) {
     Mesh mesh;
     mesh.tolerance = tolerance;
     const auto box = outline.bbox();
@@ -143,22 +143,20 @@ Mesh compileSurface(const db::OutlineBlock& outline, double tolerance, bool fast
     auto vertex = [unit](db::Point p) { return Vertex{float(p.x()*unit),float(p.y()*unit)}; };
     for (const auto& island : outline.islands()) {
         Rings rings;
-        if (fast) {
-            rings.reserve(1+island.holes.size());
-            rings.push_back(splitRing(island.outer,origin,false,true));
-        } else rings=Rings{splitRing(island.outer,origin,false)};
-        for (const auto& hole : island.holes) rings.push_back(splitRing(hole,origin,true,fast));
+        rings.reserve(1+island.holes.size());
+        rings.push_back(splitRing(island.outer,origin,false));
+        for (const auto& hole : island.holes) rings.push_back(splitRing(hole,origin,true));
         // A pair of straight segments never triggers patch overlap handling.
-        if (!fast || std::any_of(rings.begin(),rings.end(),[](const auto& ring) {
+        if (std::any_of(rings.begin(),rings.end(),[](const auto& ring) {
                 return std::any_of(ring.begin(),ring.end(),[](const Piece& p){return p.sweep!=0;});
             })) resolveOverlaps(rings);
         db::Polygon interior;
         for (size_t i=0; i<rings.size(); ++i) {
             std::vector<db::Point> path;
-            if (fast) path.reserve(rings[i].size());
+            path.reserve(rings[i].size());
             for (const auto& p : rings[i]) {
                 const auto a = grid(p.a);
-                if (fast && !p.sweep) { path.push_back(a); continue; }
+                if (!p.sweep) { path.push_back(a); continue; }
                 const auto b = grid(p.b), c = grid(p.tip);
                 if (p.fallback || (p.sweep && (a==b || a==c || c==b))) {
                     mesh.adaptive = true;
@@ -166,7 +164,6 @@ Mesh compileSurface(const db::OutlineBlock& outline, double tolerance, bool fast
                     continue;
                 }
                 path.push_back(a);
-                if (!p.sweep) continue;
                 if (!p.convex) path.push_back(c);
                 const float w = float(std::cos(p.sweep/2)*(p.convex ? 1 : -1));
                 mesh.curves.push_back({vertex(a),1,0,0,w});
@@ -179,10 +176,8 @@ Mesh compileSurface(const db::OutlineBlock& outline, double tolerance, bool fast
             else interior.insert_hole(path.begin(),path.end());
         }
         if (interior.is_empty()) continue;
-        if (fast) {
-            InteriorSink sink(mesh,unit);
-            ::db::decompose_trapezoids(interior,::db::TD_simple,sink);
-        } else appendMesh(mesh,interior,0,0,unit);
+        InteriorSink sink(mesh,unit);
+        ::db::decompose_trapezoids(interior,::db::TD_simple,sink);
     }
     return mesh;
 }

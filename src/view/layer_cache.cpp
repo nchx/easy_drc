@@ -60,7 +60,7 @@ PageKey pageAt(db::Point p, db::EntityRef mesh = {}) {
 }
 
 LayerInput readLayer(const db::ReadView& view, db::EntityId step, const std::string& layer,
-                     const std::set<db::EntityRef>* changes, bool geometryOnly) {
+                     const std::set<db::EntityRef>* changes) {
     LayerInput input;
     input.root = step;
     const auto layerId = view.layer_id(layer);
@@ -68,7 +68,7 @@ LayerInput readLayer(const db::ReadView& view, db::EntityId step, const std::str
         input.negative = definition->polarity == db::Polarity::Negative;
 
     const auto collect = [&](db::EntityRef ref) {
-        if (geometryOnly && input.objects.count(ref)) return;
+        if (input.objects.count(ref)) return;
         db::EntityId symbol;
         const db::FeatureHeader* header = nullptr;
         if (ref.type == db::EntityType::LineStroke) {
@@ -90,53 +90,50 @@ LayerInput readLayer(const db::ReadView& view, db::EntityId step, const std::str
             if (const auto* surface = view.find<db::Surface>(ref.id))
                 header = &surface->header;
         }
-        if (!header || (!geometryOnly && input.objects.count(ref)) ||
+        if (!header ||
             (header->layer_id.valid() ? header->layer_id != layerId : header->layer != layer))
             return;
-        if (geometryOnly) {
-            // Avoid copying source paths, fingerprints and net metadata into the
-            // 2D snapshot. Preserve placement identity and exposure ordering.
-            auto& value=input.objects.try_emplace(ref).first->second;
-            auto copyHeader=[&](db::FeatureHeader& out) {
-                out.id=ref.id;
-                out.type=ref.type;
-                out.definition_id=header->definition_id;
-                out.layer_id=header->layer_id;
-                out.draw_order=header->draw_order;
-                out.polarity=header->polarity;
-            };
-            if (ref.type==db::EntityType::LineStroke) {
-                auto& out=std::get<db::LineStroke>(value);
-                const auto& src=*view.find<db::LineStroke>(ref.id);
-                copyHeader(out.header);
-                out.seg=src.seg;
-                out.width_mm=src.width_mm;
-                out.symbol_id=symbol;
-            } else if (ref.type==db::EntityType::ArcStroke) {
-                auto& out=value.emplace<db::ArcStroke>();
-                const auto& src=*view.find<db::ArcStroke>(ref.id);
-                copyHeader(out.header);
-                out.arc=src.arc;
-                out.width_mm=src.width_mm;
-                out.symbol_id=symbol;
-            } else if (ref.type==db::EntityType::Flash) {
-                auto& out=value.emplace<db::Flash>();
-                const auto& src=*view.find<db::Flash>(ref.id);
-                copyHeader(out.header);
-                out.location=src.location;
-                out.rotation_deg=src.rotation_deg;
-                out.mirror=src.mirror;
-                out.scale=src.scale;
-                out.symbol_id=symbol;
-            } else {
-                auto& out=value.emplace<db::Surface>();
-                const auto& src=*view.find<db::Surface>(ref.id);
-                copyHeader(out.header);
-                out.role=src.role;
-                out.outline=src.outline;
-            }
-        } else if (auto value = view.store().copy_payload(ref.id, ref.type))
-            input.objects.try_emplace(ref, std::move(*value));
+        // Avoid copying source paths, fingerprints and net metadata into the
+        // 2D snapshot. Preserve placement identity and exposure ordering.
+        auto& value=input.objects.try_emplace(ref).first->second;
+        auto copyHeader=[&](db::FeatureHeader& out) {
+            out.id=ref.id;
+            out.type=ref.type;
+            out.definition_id=header->definition_id;
+            out.layer_id=header->layer_id;
+            out.draw_order=header->draw_order;
+            out.polarity=header->polarity;
+        };
+        if (ref.type==db::EntityType::LineStroke) {
+            auto& out=std::get<db::LineStroke>(value);
+            const auto& src=*view.find<db::LineStroke>(ref.id);
+            copyHeader(out.header);
+            out.seg=src.seg;
+            out.width_mm=src.width_mm;
+            out.symbol_id=symbol;
+        } else if (ref.type==db::EntityType::ArcStroke) {
+            auto& out=value.emplace<db::ArcStroke>();
+            const auto& src=*view.find<db::ArcStroke>(ref.id);
+            copyHeader(out.header);
+            out.arc=src.arc;
+            out.width_mm=src.width_mm;
+            out.symbol_id=symbol;
+        } else if (ref.type==db::EntityType::Flash) {
+            auto& out=value.emplace<db::Flash>();
+            const auto& src=*view.find<db::Flash>(ref.id);
+            copyHeader(out.header);
+            out.location=src.location;
+            out.rotation_deg=src.rotation_deg;
+            out.mirror=src.mirror;
+            out.scale=src.scale;
+            out.symbol_id=symbol;
+        } else {
+            auto& out=value.emplace<db::Surface>();
+            const auto& src=*view.find<db::Surface>(ref.id);
+            copyHeader(out.header);
+            out.role=src.role;
+            out.outline=src.outline;
+        }
         if (symbol.valid() && !input.symbols.count(symbol))
             if (const auto* definition = view.find<db::SymbolDefinition>(symbol))
                 input.symbols.emplace(symbol, *definition);
@@ -164,7 +161,7 @@ LayerInput readLayer(const db::ReadView& view, db::EntityId step, const std::str
             const auto* indexed=view.by_layer(definition,layerId);
             if (named) for (auto ref : *named) collect(ref);
             // Matching names and IDs normally index exactly the same ordered list.
-            if (indexed && (!geometryOnly || !named || *named!=*indexed))
+            if (indexed && (!named || *named!=*indexed))
                 for (auto ref : *indexed) collect(ref);
             if (const auto* ids = view.instances_of(definition)) {
                 for (auto id : *ids) {
@@ -196,12 +193,20 @@ LayerInput readLayer(const db::ReadView& view, db::EntityId step, const std::str
     return input;
 }
 
-void LayerCache::reset(const LayerInput& input, bool analytic, bool partition, bool compact, bool fast) {
+void LayerCache::reset(const LayerInput& input) {
+    initialize(input,false);
+}
+
+void LayerCache::prepare2D(const LayerInput& input) {
+    initialize(input,true);
+    draws();
+    batchSmallSurfaces();
+    for (auto& entry : pages) pageBounds(entry.second);
+}
+
+void LayerCache::initialize(const LayerInput& input, bool analytic) {
     *this = LayerCache{};
-    initializing_ = compact;
-    compact_ = compact && analytic;
-    analytic_ = analytic;
-    partition_ = partition;
+    initializing_ = compact_ = analytic_ = analytic;
     negativeFilm = input.negative;
     steps_ = input.steps;
     uint64_t occurrence = 0;
@@ -222,7 +227,7 @@ void LayerCache::reset(const LayerInput& input, bool analytic, bool partition, b
         }
     };
     place(input.root);
-    bulk_=fast && input.children.empty();
+    bulk_=analytic && input.children.empty();
     for (const auto& entry : input.objects) {
         if (!bulk_) put(input,entry.first);
         else if (db::header_of(entry.second).definition_id==input.root)
@@ -258,7 +263,7 @@ void LayerCache::reset(const LayerInput& input, bool analytic, bool partition, b
         }
     }
     initializing_=false;
-    if (compact) {
+    if (analytic) {
         for (auto& [key,page] : pages) {
             page.instances.shrink_to_fit();
             page.slotBounds.shrink_to_fit();
@@ -532,7 +537,7 @@ bool LayerCache::put(const LayerInput& input, Feature feature, const std::vector
         if (surface) {
             surfaceOutlines_[ref] = surface->outline;
             if (analytic_)
-                mesh = compileSurface(*surface->outline, db::kOutlineToleranceMm,bulk_);
+                mesh = compileSurface(*surface->outline, db::kOutlineToleranceMm);
             else
                 for (const auto& poly : surface->outline->polygons())
                     appendMesh(mesh, poly, mm(localAnchor.x()), mm(localAnchor.y()));
@@ -551,7 +556,7 @@ bool LayerCache::put(const LayerInput& input, Feature feature, const std::vector
             for (const auto& poly : artwork(symbol->exposures))
                 appendMesh(mesh, poly, 0, 0);
         }
-        if (partition_ && (surface || arc)) partitionMesh(mesh);
+        if (analytic_ && (surface || arc)) partitionMesh(mesh);
         meshes[meshRef] = std::move(mesh);
         dirtyMeshes.insert(meshRef);
     }
@@ -652,7 +657,7 @@ void LayerCache::update(const LayerInput& input, const std::set<db::EntityRef>& 
                 // Only static analytic surfaces enter a batch. Recreate original
                 // local coordinates from the outline, never by subtracting floats.
                 auto mesh=compileSurface(*surfaceOutlines_.at(key.mesh),db::kOutlineToleranceMm);
-                if (partition_) partitionMesh(mesh);
+                if (analytic_) partitionMesh(mesh);
                 meshes.insert_or_assign(key.mesh,std::move(mesh));
                 dirtyMeshes.insert(key.mesh);
             }
@@ -702,7 +707,7 @@ std::function<Mesh()> LayerCache::refinement(db::EntityRef ref, double pixelsPer
     const double floor = sweep != sweeps_.end() ? db::kQ_MM/2 : 1e-7;
     const double tolerance = std::max(floor, 0.25/level);
     if (tolerance >= it->second.tolerance) return {};
-    const bool partition = partition_;
+    const bool partition = analytic_;
     const auto outline = sweep == sweeps_.end() ? surfaceOutlines_.at(ref) : db::Outline{};
     return [outline, source = outline ? Sweep{} : sweep->second, tolerance, partition] {
         auto mesh = outline ? compileSurface(*outline, tolerance) : sweepArc(source.arc, source.brush, tolerance);

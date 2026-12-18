@@ -24,7 +24,7 @@ thread_local PackedHint lastPacked;
 Canvas::Canvas(QQuickItem* parent) : QQuickItem(parent) { setFlag(ItemHasContents); }
 Canvas::~Canvas() {
     if (doc_) doc_->unsubscribe(subscription_);
-    if (reuse_ && !reference_ && source_ && source_->objects.size() >= 512)
+    if (source_ && source_->objects.size() >= 512)
         QThreadPool::globalInstance()->start([retired=std::move(source_)] {});
 }
 
@@ -44,7 +44,7 @@ void Canvas::bind(std::shared_ptr<db::PcbDocument> doc, db::EntityId step, std::
     changed_.clear();
     pendingChanges_.clear();
     // A large map can itself take milliseconds to destroy during layer switching.
-    if (source_ && !reference_ && source_->objects.size() >= 512)
+    if (source_ && source_->objects.size() >= 512)
         QThreadPool::globalInstance()->start([retired=std::move(source_)] {});
     source_ = {};
     pending_ = {};
@@ -91,7 +91,7 @@ void Canvas::captureAsync() {
     const std::weak_ptr<QObject> weak = relay_;
     const bool mayHit=lastPacked.window==window() && lastPacked.document.lock()==doc_ &&
         lastPacked.step==step_ && lastPacked.revision==notifiedRevision_ && lastPacked.layer==layer_;
-    QThreadPool::globalInstance()->start([weak,epoch,fast=fastLoad_ && reuse_ && !mayHit,doc=doc_,step=step_,layer=layer_,self=QPointer<Canvas>(this)] {
+    QThreadPool::globalInstance()->start([weak,epoch,mayHit,doc=doc_,step=step_,layer=layer_,self=QPointer<Canvas>(this)] {
         if (weak.expired()) return;
         QElapsedTimer timer;
         timer.start();
@@ -103,7 +103,7 @@ void Canvas::captureAsync() {
             const auto view = doc->read();
             revision = view.revision();
             box = db::board_feature_bounds(view,step);
-            data = readLayer(view,step,layer,nullptr,fast);
+            data = readLayer(view,step,layer);
             ok = true;
         } catch (...) {
             qWarning("PCB layer capture interrupted");
@@ -113,15 +113,12 @@ void Canvas::captureAsync() {
         const auto elapsed=timer.nsecsElapsed();
         std::shared_ptr<LayerCache> prepared;
         qint64 compileNs=0;
-        if (fast && ok && !weak.expired()) {
+        if (!mayHit && ok && !weak.expired()) {
             timer.restart();
             try {
                 prepared=std::make_shared<LayerCache>();
-                prepared->reset(data,true,true,true,true);
+                prepared->prepare2D(data);
                 if (weak.expired()) return;
-                prepared->draws();
-                prepared->batchSmallSurfaces();
-                for (auto& page : prepared->pages) prepared->pageBounds(page.second);
                 compileNs=timer.nsecsElapsed();
             } catch (...) {
                 prepared.reset(); // keep the original asynchronous retry path
@@ -163,7 +160,7 @@ void Canvas::collect() {
         const auto view = doc_->read();
         full |= notifiedRevision_ != view.revision();
         notifiedRevision_ = view.revision();
-        if (full && !reference_) {
+        if (full) {
             const auto* named = view.by_layer(step_,layer_);
             const auto id = view.layer_id(layer_);
             const auto* indexed = view.by_layer(step_,id);
@@ -274,10 +271,8 @@ QSGNode* Canvas::updatePaintNode(QSGNode* old, UpdatePaintNodeData*) {
         node = new RenderNode(window());
         node->counter = bytes_;
         node->metrics = metrics_;
-        node->reference = reference_;
         node->owner = this;
-        if (reuse_ && !reference_)
-            node->enableReuse({doc_,notifiedRevision_,step_,layer_});
+        node->enableReuse({doc_,notifiedRevision_,step_,layer_});
         if (prepared_) node->adoptPrepared(std::move(*prepared_),source_->objects.size()<=8192 && source_->children.empty());
         else node->replaceLayer(source_);
         prepared_.reset();

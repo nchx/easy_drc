@@ -134,7 +134,7 @@ RenderNode::~RenderNode() {
         }
     }
     if (metrics) metrics->uploading = false;
-    if (!reference && (cache.pages.size()>64 || (pool_ && cache.placementCount()>128))) {
+    if (cache.pages.size()>64 || cache.placementCount()>128) {
         auto retired=std::make_shared<LayerCache>(std::move(cache));
         QThreadPool::globalInstance()->start([retired] {});
     }
@@ -293,18 +293,11 @@ void RenderNode::replaceLayer(std::shared_ptr<const LayerInput> source) {
     metrics->compiling = true;
     ++metrics->initialJobs;
     cancelInitial_ = std::make_shared<std::atomic_bool>(false);
-    auto work = std::make_shared<std::packaged_task<LayerCache()>>([snapshot=initialSource_,cancel=cancelInitial_,stats=metrics,pack=!reference,compact=bool(pool_)] {
+    auto work = std::make_shared<std::packaged_task<LayerCache()>>([snapshot=initialSource_,cancel=cancelInitial_,stats=metrics] {
         QElapsedTimer timer;
         timer.start();
         LayerCache result;
-        if (!cancel->load()) {
-            result.reset(*snapshot,true,true,compact);
-            if (!cancel->load()) {
-                result.draws();
-                if (pack) result.batchSmallSurfaces();
-                for (auto& page : result.pages) result.pageBounds(page.second);
-            }
-        }
+        if (!cancel->load()) result.prepare2D(*snapshot);
         if (!cancel->load()) stats->compileNs = timer.nsecsElapsed();
         return result;
     });
@@ -326,10 +319,10 @@ bool RenderNode::acceptInitial() {
             cache = initial_.get();
         } catch (...) {
             qWarning("PCB background compilation failed, retrying on render thread");
-            cache.reset(*initialSource_,true,true,bool(pool_));
+            cache.prepare2D(*initialSource_);
         }
     } else {
-        cache.reset(*initialSource_,true,true,bool(pool_));
+        cache.prepare2D(*initialSource_);
     }
     initialSource_.reset();
     return true;
@@ -350,7 +343,7 @@ void RenderNode::prepare() {
         for (auto& item : gpu_) if (item.second.copying) item.second.copied=0;
     }
     for (const auto& update : pending_) cache.update(update.input,update.changed);
-    if (!pending_.empty() && !reference) cache.batchSmallSurfaces();
+    if (!pending_.empty()) cache.batchSmallSurfaces();
     pending_.clear();
     auto* rhi = window_->rhi();
     if (!rhi) return;
@@ -398,7 +391,6 @@ void RenderNode::prepare() {
     uploadClock.start();
     constexpr quint64 budget = 2*1024*1024;
     auto remaining = [&]() -> quint64 {
-        if (reference) return std::numeric_limits<quint32>::max();
         if (uploaded>=budget || (uploaded && uploadClock.nsecsElapsed()>=3000000)) return 0;
         return budget-uploaded;
     };
@@ -495,7 +487,7 @@ void RenderNode::prepare() {
         if (!gpu.instances || page.instances.size() > gpu.capacity) {
             constexpr auto maxInstances = uint32_t(std::numeric_limits<int>::max() / sizeof(Instance));
             if (page.instances.size() > maxInstances) { fail(); return; }
-            const uint32_t minimum = !reference && key.mesh.valid() ? 1u : 64u;
+            const uint32_t minimum = key.mesh.valid() ? 1u : 64u;
             gpu.capacity = std::max(uint32_t(page.instances.size()),
                                     std::min(maxInstances, std::max(minimum, gpu.capacity*2)));
             gpu.instances = buffer(rhi,QRhiBuffer::Dynamic,QRhiBuffer::VertexBuffer,gpu.capacity*sizeof(Instance));
@@ -585,16 +577,8 @@ void RenderNode::render(const RenderState*) {
                     center.y()-draw.page.tileY*double(LayerCache::tileMm),halfWidth_,halfHeight_);
                 interior = selectBlocks(cpu.interiorBlocks,mesh->second.indexCount,v);
                 curves = selectBlocks(cpu.curveBlocks,mesh->second.curveCount,v);
-                if (!reference) {
-                    interior.optimize(halfWidth_,false);
-                    curves.optimize(halfWidth_,true);
-                } else {
-                    // A wider viewport intersects more fragmented leaves. Keep
-                    // tight cuts for high zoom and for the heavier curve vertices.
-                    const uint32_t budget = uint32_t(std::clamp(halfWidth_*768.,256.,4096.));
-                    interior.coalesce(budget);
-                    curves.coalesce(budget/2);
-                }
+                interior.optimize(halfWidth_,false);
+                curves.optimize(halfWidth_,true);
             } else {
                 interior.append(0,mesh->second.indexCount);
                 curves.append(0,mesh->second.curveCount);

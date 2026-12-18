@@ -88,13 +88,15 @@ struct LayerInput {
 };
 
 LayerInput readLayer(const db::ReadView&, db::EntityId step, const std::string& layer,
-                     const std::set<db::EntityRef>* changes = nullptr, bool geometryOnly = false);
+                     const std::set<db::EntityRef>* changes = nullptr);
 
 // One cache per document/step/layer. Only the render thread accesses it.
 class LayerCache {
 public:
     static constexpr int tileMm = 32;
-    void reset(const LayerInput&, bool analytic = false, bool partition = false, bool compact = false, bool fast = false);
+    // 3D board textures consume polygons. Only 2D uses arc patches and BVHs.
+    void reset(const LayerInput&);
+    void prepare2D(const LayerInput&);
     size_t packedCount() const { return unpackedPages_.size(); }
     size_t placementCount() const { return spans_.size(); }
     std::function<Mesh()> refinement(db::EntityRef ref, double pixelsPerMm) const;
@@ -110,6 +112,7 @@ public:
     bool negativeFilm = false;
     db::Box pageBounds(Page& page);
 private:
+    void initialize(const LayerInput&, bool analytic);
     using Feature = std::pair<db::EntityRef, uint64_t>;
     bool put(const LayerInput&, db::EntityRef);
     bool put(const LayerInput&, Feature, const std::vector<db::PlacementRef>&, const db::EntityPayload* = nullptr);
@@ -130,7 +133,7 @@ private:
         std::vector<db::Polygon> brush;
     };
     std::map<db::EntityRef, Sweep> sweeps_;
-    bool analytic_ = false, partition_ = false;
+    bool analytic_ = false;
     bool compact_ = false, initializing_ = false, bulk_ = false;
     // Original pages survive packing so incremental edits can restore entity identity.
     std::map<PageKey,Page> unpackedPages_;

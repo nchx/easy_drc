@@ -891,7 +891,7 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                                   const fs::path& root,
                                   const std::string& operator_id,
                                   CancelCheck cancelled,
-                                  const fs::path& temporary_fallback, ParserLifetime lifetime) try {
+                                  const fs::path& temporary_fallback) try {
     ImportResult res;
     const auto stop = [&] {
         if (cancelled && cancelled()) {
@@ -1323,8 +1323,7 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
 
             // EDA references use layer_refs from here on. The document owns the
             // converted primitives and the source ledger retains the input files.
-            if (lifetime == ParserLifetime::ReleaseConverted)
-                layer_ptr->ReleaseFeatureRecords();
+            layer_ptr->ReleaseFeatureRecords();
 
             // components
             const auto& component_file = layer_ptr->GetComponentsFile();
@@ -1592,11 +1591,9 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
     if (!res.error.empty())
         return res;
 
-    if (lifetime == ParserLifetime::ReleaseConverted) {
-        step_builds.clear();
-        matrix_layers.clear();
-        parser.reset(); // avoid overlapping the parser graph with index construction
-    }
+    step_builds.clear();
+    matrix_layers.clear();
+    parser.reset(); // avoid overlapping the parser graph with index construction
     manifest.source_fingerprint = fingerprint;
     builder.sources.set_fingerprint(fingerprint);
     builder.sources.set_files(std::move(source_files));
@@ -1619,13 +1616,13 @@ ImportResult import_odb_archive(db::PcbDocument& doc,
                                 const fs::path& archive,
                                 const std::string& operator_id,
                                 CancelCheck cancelled,
-                                const fs::path& temporary_fallback, ParserLifetime lifetime) {
+                                const fs::path& temporary_fallback) {
     ImportResult res;
     if (!fs::is_regular_file(archive)) {
         res.error = "archive not found: " + archive.string();
         return res;
     }
-    return import_odb_directory(doc, archive, operator_id, std::move(cancelled), temporary_fallback, lifetime);
+    return import_odb_directory(doc, archive, operator_id, std::move(cancelled), temporary_fallback);
 }
 
 } // namespace easydrc::io

@@ -29,13 +29,6 @@ public:
     Q_INVOKABLE QPointF screenAt(QPointF point) const;
     quint64 uploadedBytes() const { return bytes_->load(); }
     const RenderMetrics& renderMetrics() const { return *metrics_; }
-    void setFastLoadForTests(bool enabled) { fastLoad_ = enabled; }
-    void setResourceReuseForTests(bool enabled) { reuse_ = enabled; }
-    void setReferenceRenderingForTests(bool value) {
-        reference_ = value;
-        ++sourceEpoch_;
-        update();
-    }
 Q_SIGNALS:
     void filmChanged();
     void viewChanged();
@@ -53,8 +46,6 @@ private:
     db::RevisionId notifiedRevision_ = 0;
     db::EntityId step_;
     std::string layer_;
-    bool reference_ = false;
-    bool reuse_ = true, fastLoad_ = true;
     std::shared_ptr<LayerCache> prepared_;
     std::shared_ptr<RenderMetrics> metrics_ = std::make_shared<RenderMetrics>();
     bool negative_ = false, rebuild_ = true;
