@@ -100,6 +100,7 @@ namespace Odb::Lib::FileModel::Design
 		const SymbolName::StringMap& GetSymbolNamesByName() const;
 		const SymbolName::Vector& GetSymbolNames() const;
 		const FeatureRecord::Vector& GetFeatureRecords() const;
+		void ReleaseFeatureRecords() { FeatureRecord::Vector{}.swap(m_featureRecords); }
 
 		// Inherited via IProtoBuffable
 		std::unique_ptr<Odb::Lib::Protobuf::FeaturesFile> to_protobuf() const override;

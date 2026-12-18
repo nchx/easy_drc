@@ -891,7 +891,7 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                                   const fs::path& root,
                                   const std::string& operator_id,
                                   CancelCheck cancelled,
-                                  const fs::path& temporary_fallback) try {
+                                  const fs::path& temporary_fallback, ParserLifetime lifetime) try {
     ImportResult res;
     const auto stop = [&] {
         if (cancelled && cancelled()) {
@@ -905,7 +905,8 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
 
     OdbInput input;
     const auto parser_root = input.prepare(root, temporary_fallback);
-    odb::FileArchive archive(parser_root.string());
+    auto parser = std::make_unique<odb::FileArchive>(parser_root.string());
+    auto& archive = *parser;
     try {
         if (!archive.ParseFileModel()) {
             res.error = "OdbDesign failed to parse ODB++ source: " + root.string();
@@ -1099,7 +1100,7 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                                       tool_units);
             }();
             auto& layer_refs = features_by_layer[lookup_key];
-            const auto records = features.GetFeatureRecords();
+            const auto& records = features.GetFeatureRecords();
             std::unordered_map<int, std::string> symbols_by_index;
             std::map<int, db::EntityId> definitions;
             for (const auto& symbol : odb::collect_symbols(features)) {
@@ -1319,6 +1320,11 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                     ++res.drills;
                 }
             }
+
+            // EDA references use layer_refs from here on. The document owns the
+            // converted primitives and the source ledger retains the input files.
+            if (lifetime == ParserLifetime::ReleaseConverted)
+                layer_ptr->ReleaseFeatureRecords();
 
             // components
             const auto& component_file = layer_ptr->GetComponentsFile();
@@ -1586,6 +1592,11 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
     if (!res.error.empty())
         return res;
 
+    if (lifetime == ParserLifetime::ReleaseConverted) {
+        step_builds.clear();
+        matrix_layers.clear();
+        parser.reset(); // avoid overlapping the parser graph with index construction
+    }
     manifest.source_fingerprint = fingerprint;
     builder.sources.set_fingerprint(fingerprint);
     builder.sources.set_files(std::move(source_files));
@@ -1608,13 +1619,13 @@ ImportResult import_odb_archive(db::PcbDocument& doc,
                                 const fs::path& archive,
                                 const std::string& operator_id,
                                 CancelCheck cancelled,
-                                const fs::path& temporary_fallback) {
+                                const fs::path& temporary_fallback, ParserLifetime lifetime) {
     ImportResult res;
     if (!fs::is_regular_file(archive)) {
         res.error = "archive not found: " + archive.string();
         return res;
     }
-    return import_odb_directory(doc, archive, operator_id, std::move(cancelled), temporary_fallback);
+    return import_odb_directory(doc, archive, operator_id, std::move(cancelled), temporary_fallback, lifetime);
 }
 
 } // namespace easydrc::io

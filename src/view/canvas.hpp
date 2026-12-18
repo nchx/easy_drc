@@ -28,12 +28,23 @@ public:
     Q_INVOKABLE QPointF worldAt(QPointF pixel) const;
     Q_INVOKABLE QPointF screenAt(QPointF point) const;
     quint64 uploadedBytes() const { return bytes_->load(); }
+    const RenderMetrics& renderMetrics() const { return *metrics_; }
+    void setFastLoadForTests(bool enabled) { fastLoad_ = enabled; }
+    void setResourceReuseForTests(bool enabled) { reuse_ = enabled; }
+    void setReferenceRenderingForTests(bool value) {
+        reference_ = value;
+        ++sourceEpoch_;
+        update();
+    }
 Q_SIGNALS:
     void filmChanged();
     void viewChanged();
 protected:
     QSGNode* updatePaintNode(QSGNode*, UpdatePaintNodeData*) override;
 private:
+    uint64_t captureEpoch_ = 0;
+    void captureAsync();
+    void publish(LayerInput input, db::Box box, bool full);
     void refreshFilm(bool negative);
     void collect();
     std::shared_ptr<db::PcbDocument> doc_;
@@ -42,9 +53,14 @@ private:
     db::RevisionId notifiedRevision_ = 0;
     db::EntityId step_;
     std::string layer_;
+    bool reference_ = false;
+    bool reuse_ = true, fastLoad_ = true;
+    std::shared_ptr<LayerCache> prepared_;
+    std::shared_ptr<RenderMetrics> metrics_ = std::make_shared<RenderMetrics>();
     bool negative_ = false, rebuild_ = true;
     std::set<db::EntityRef> changed_, pendingChanges_;
-    LayerInput source_, pending_;
+    std::shared_ptr<LayerInput> source_;
+    LayerInput pending_;
     uint64_t sourceEpoch_ = 0, syncedEpoch_ = 0;
     QPointF center_;
     QPointF boardCenter_;

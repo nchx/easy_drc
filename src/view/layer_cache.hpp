@@ -2,6 +2,8 @@
 
 #include "db/transform.hpp"
 #include <array>
+#include <atomic>
+#include <functional>
 #include <set>
 
 namespace easydrc::view {
@@ -16,10 +18,31 @@ struct Instance {
 };
 static_assert(sizeof(Instance) == 32);
 using Vertex = std::array<float, 2>;
+struct CurveVertex {
+    Vertex position;
+    float start, control, end, signedWeight;
+};
+struct MeshBlock {
+    float left, bottom, right, top;
+    uint32_t first, count, next;
+};
+struct RenderMetrics {
+    std::atomic<bool> compiling{false}, collecting{false}, uploading{false};
+    std::atomic<uint64_t> captureNs{0}, compileNs{0}, uploadNs{0}, drawNs{0}, uploadFrames{0}, peakBytes{0};
+    bool busy() const { return collecting || compiling || uploading || pending; }
+    std::atomic<uint64_t> gpuBytes{0}, cpuMeshBytes{0};
+    std::atomic<uint64_t> poolBytes{0}, poolHits{0}, cachedMeshBytes{0}, cacheHits{0}, completedFrames{0};
+    std::atomic<uint64_t> initialJobs{0};
+    std::atomic<uint64_t> triangles{0}, calls{0}, refinements{0}, pending{0};
+};
 struct Mesh {
     std::vector<Vertex> vertices;
     std::vector<uint32_t> indices;
-    bool empty() const { return indices.empty(); }
+    std::vector<CurveVertex> curves;
+    std::vector<MeshBlock> interiorBlocks, curveBlocks;
+    bool adaptive = false;
+    double tolerance = 0;
+    bool empty() const { return indices.empty() && curves.empty(); }
 };
 enum class Exposure { Add, Clear, Profile };
 
@@ -65,13 +88,19 @@ struct LayerInput {
 };
 
 LayerInput readLayer(const db::ReadView&, db::EntityId step, const std::string& layer,
-                     const std::set<db::EntityRef>* changes = nullptr);
+                     const std::set<db::EntityRef>* changes = nullptr, bool geometryOnly = false);
 
 // One cache per document/step/layer. Only the render thread accesses it.
 class LayerCache {
 public:
     static constexpr int tileMm = 32;
-    void reset(const LayerInput&);
+    void reset(const LayerInput&, bool analytic = false, bool partition = false, bool compact = false, bool fast = false);
+    size_t packedCount() const { return unpackedPages_.size(); }
+    size_t placementCount() const { return spans_.size(); }
+    std::function<Mesh()> refinement(db::EntityRef ref, double pixelsPerMm) const;
+    void install(db::EntityRef ref, Mesh result);
+    void batchSmallSurfaces();
+    uint64_t meshBytes() const;
     void update(const LayerInput&, const std::set<db::EntityRef>& changed);
     const std::vector<Draw>& draws();
     std::map<PageKey, Page> pages;
@@ -83,7 +112,7 @@ public:
 private:
     using Feature = std::pair<db::EntityRef, uint64_t>;
     bool put(const LayerInput&, db::EntityRef);
-    bool put(const LayerInput&, Feature, const std::vector<db::PlacementRef>&);
+    bool put(const LayerInput&, Feature, const std::vector<db::PlacementRef>&, const db::EntityPayload* = nullptr);
     void erase(db::EntityRef);
     void erase(Feature);
     void freeSlot(const Span&);
@@ -96,6 +125,16 @@ private:
     std::map<db::EntityId, std::vector<PlacedStep>> placements_;
     std::map<db::EntityId, db::StepInstance> steps_;
     std::map<db::EntityRef, db::Outline> surfaceOutlines_;
+    struct Sweep {
+        db::Arc arc;
+        std::vector<db::Polygon> brush;
+    };
+    std::map<db::EntityRef, Sweep> sweeps_;
+    bool analytic_ = false, partition_ = false;
+    bool compact_ = false, initializing_ = false, bulk_ = false;
+    // Original pages survive packing so incremental edits can restore entity identity.
+    std::map<PageKey,Page> unpackedPages_;
+    std::map<db::EntityRef,Mesh> unpackedMeshes_;
     std::vector<Draw> draws_;
     bool orderDirty_ = true;
 };

@@ -24,8 +24,21 @@ void main() {
         world = (a+b)*0.5 + mat2(dir,vec2(-dir.y,dir.x))*p;
         shape.x = len*0.5;
     } else if (kind == 3u) {
-        p = vertex * (b.x + halfWidth + pad);
-        world = a+p;
+        // Bound the spine in a frame aligned with the angular bisector. In
+        // this frame even a very short arc needs only its chord and sagitta.
+        float mid = b.y + angle*0.5;
+        float halfSweep = min(abs(angle)*0.5,3.14159265);
+        float h = sin(halfSweep*0.5);
+        float dx = b.x*h*h;
+        float dy = b.x*sin(min(halfSweep,1.57079633));
+        vec2 q = vec2(b.x-dx,0) + vertex*(vec2(dx,dy)+halfWidth+pad);
+        float c = cos(mid), s = sin(mid);
+        world = a + mat2(c,s,-s,c)*q;
+        // Fold both directions onto the same symmetric arc in the fragment stage.
+        // The upper endpoint also represents the angular cutoff for the spine.
+        p = q;
+        shape.y = b.x*cos(halfSweep);
+        shape.w = b.x*max(0.0,sin(halfSweep));
     } else {
         p = kind == 4u ? vertex*b.x : vertex*(b+pad);
         float c = cos(angle), s = sin(angle);

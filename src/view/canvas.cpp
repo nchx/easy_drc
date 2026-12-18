@@ -2,21 +2,50 @@
 #include "db/feature_bounds.hpp"
 #include "render_node.hpp"
 #include <QPointer>
+#include <QQuickWindow>
+#include <QElapsedTimer>
+#include <QThreadPool>
 
 #include <cmath>
 
 namespace easydrc::view {
+namespace {
+// GUI-thread scheduling hint only. A stale hint falls back to RenderNode's
+// revision-checked lookup and never authorizes reuse or retains geometry.
+struct PackedHint {
+    QPointer<QQuickWindow> window;
+    std::weak_ptr<db::PcbDocument> document;
+    db::EntityId step;
+    db::RevisionId revision{};
+    std::string layer;
+};
+thread_local PackedHint lastPacked;
+}
 Canvas::Canvas(QQuickItem* parent) : QQuickItem(parent) { setFlag(ItemHasContents); }
-Canvas::~Canvas() { if (doc_) doc_->unsubscribe(subscription_); }
+Canvas::~Canvas() {
+    if (doc_) doc_->unsubscribe(subscription_);
+    if (reuse_ && !reference_ && source_ && source_->objects.size() >= 512)
+        QThreadPool::globalInstance()->start([retired=std::move(source_)] {});
+}
 
 void Canvas::bind(std::shared_ptr<db::PcbDocument> doc, db::EntityId step, std::string layer) {
     if (doc_) doc_->unsubscribe(subscription_);
     relay_.reset();
+    ++captureEpoch_;
+    prepared_.reset();
+    metrics_->collecting = metrics_->uploading = false;
+    metrics_->captureNs = metrics_->compileNs = metrics_->uploadNs = metrics_->drawNs = 0;
+    metrics_->uploadFrames = metrics_->peakBytes = 0;
+    metrics_->poolHits = metrics_->cacheHits = metrics_->completedFrames = 0;
+    metrics_->poolBytes = metrics_->cachedMeshBytes = 0;
     doc_ = std::move(doc);
     step_ = step;
     layer_ = std::move(layer);
     changed_.clear();
     pendingChanges_.clear();
+    // A large map can itself take milliseconds to destroy during layer switching.
+    if (source_ && !reference_ && source_->objects.size() >= 512)
+        QThreadPool::globalInstance()->start([retired=std::move(source_)] {});
     source_ = {};
     pending_ = {};
     rebuild_ = true;
@@ -56,60 +85,146 @@ void Canvas::bind(std::shared_ptr<db::PcbDocument> doc, db::EntityId step, std::
     }
 }
 
+void Canvas::captureAsync() {
+    const auto epoch = ++captureEpoch_;
+    metrics_->collecting = true;
+    const std::weak_ptr<QObject> weak = relay_;
+    const bool mayHit=lastPacked.window==window() && lastPacked.document.lock()==doc_ &&
+        lastPacked.step==step_ && lastPacked.revision==notifiedRevision_ && lastPacked.layer==layer_;
+    QThreadPool::globalInstance()->start([weak,epoch,fast=fastLoad_ && reuse_ && !mayHit,doc=doc_,step=step_,layer=layer_,self=QPointer<Canvas>(this)] {
+        if (weak.expired()) return;
+        QElapsedTimer timer;
+        timer.start();
+        LayerInput data;
+        db::Box box;
+        db::RevisionId revision = 0;
+        bool ok = false;
+        try {
+            const auto view = doc->read();
+            revision = view.revision();
+            box = db::board_feature_bounds(view,step);
+            data = readLayer(view,step,layer,nullptr,fast);
+            ok = true;
+        } catch (...) {
+            qWarning("PCB layer capture interrupted");
+        }
+        // No read token during tessellation. Leave candidates for the window's
+        // packed-layer cache to RenderNode, which can avoid compiling them at all.
+        const auto elapsed=timer.nsecsElapsed();
+        std::shared_ptr<LayerCache> prepared;
+        qint64 compileNs=0;
+        if (fast && ok && !weak.expired()) {
+            timer.restart();
+            try {
+                prepared=std::make_shared<LayerCache>();
+                prepared->reset(data,true,true,true,true);
+                if (weak.expired()) return;
+                prepared->draws();
+                prepared->batchSmallSurfaces();
+                for (auto& page : prepared->pages) prepared->pageBounds(page.second);
+                compileNs=timer.nsecsElapsed();
+            } catch (...) {
+                prepared.reset(); // keep the original asynchronous retry path
+            }
+        }
+        if (auto relay = weak.lock()) {
+            QMetaObject::invokeMethod(relay.get(),[weak,epoch,self,revision,box,ok,elapsed,compileNs,prepared=std::move(prepared),
+                                                   data=std::move(data)]() mutable {
+                if (!self || weak.expired() || self->captureEpoch_ != epoch) return;
+                self->metrics_->collecting = false;
+                if (!ok || self->doc_->state()!=db::DocumentAccess::State::Open) return;
+                if (self->notifiedRevision_ > revision) { self->collect(); return; }
+                self->notifiedRevision_ = revision;
+                self->metrics_->captureNs = elapsed;
+                self->publish(std::move(data),box,true);
+                if (self->captureEpoch_==epoch && prepared) {
+                    if (prepared->packedCount()>=128 && self->source_ && self->source_->objects.size()<=8192)
+                        lastPacked={self->window(),self->doc_,self->step_,revision,self->layer_};
+                    self->prepared_=std::move(prepared);
+                    self->metrics_->compileNs=compileNs;
+                    ++self->metrics_->initialJobs;
+                }
+            },Qt::QueuedConnection);
+        }
+    });
+    update();
+}
+
 void Canvas::collect() {
     LayerInput input;
     if (!doc_ || doc_->state() != db::DocumentAccess::State::Open)
         return;
+    if (metrics_->collecting) return; // completion will recheck the notified revision
+    QElapsedTimer timer;
+    timer.start();
+    db::Box box;
     bool full = rebuild_;
     try {
         const auto view = doc_->read();
         full |= notifiedRevision_ != view.revision();
         notifiedRevision_ = view.revision();
-        const auto board_box = db::board_feature_bounds(view, step_);
-        hasBoardCenter_ = !board_box.empty();
-        if (hasBoardCenter_) {
-            boardCenter_ = QPointF(
-                (db::coord_to_mm(board_box.left()) +
-                 db::coord_to_mm(board_box.right())) /
-                    2.0,
-                (db::coord_to_mm(board_box.bottom()) +
-                 db::coord_to_mm(board_box.top())) /
-                    2.0);
+        if (full && !reference_) {
+            const auto* named = view.by_layer(step_,layer_);
+            const auto id = view.layer_id(layer_);
+            const auto* indexed = view.by_layer(step_,id);
+            const auto* children = view.instances_of(step_);
+            if ((named && named->size()>=512) || (indexed && indexed->size()>=512) ||
+                (children && !children->empty())) {
+                rebuild_ = true;
+                if (const auto* definition=view.find<db::LayerDefinition>(id))
+                    refreshFilm(definition->polarity==db::Polarity::Negative);
+                captureAsync();
+                return;
+            }
         }
+        box = db::board_feature_bounds(view,step_);
         input = readLayer(view, step_, layer_, full ? nullptr : &changed_);
     } catch (const std::runtime_error&) {
         if (doc_->state() == db::DocumentAccess::State::Open) throw;
         return;
     }
 
+    metrics_->captureNs = timer.nsecsElapsed();
+    publish(std::move(input),box,full);
+}
+
+void Canvas::publish(LayerInput input, db::Box box, bool full) {
+    hasBoardCenter_ = !box.empty();
+    if (hasBoardCenter_) {
+        boardCenter_ = QPointF((db::coord_to_mm(box.left())+db::coord_to_mm(box.right()))/2,
+                               (db::coord_to_mm(box.bottom())+db::coord_to_mm(box.top()))/2);
+    }
+    prepared_.reset();
     if (full) {
-        source_ = std::move(input);
+        source_ = std::make_shared<LayerInput>(std::move(input));
         pending_ = {};
         pendingChanges_.clear();
         ++sourceEpoch_;
     } else {
+        // A background compiler can still be reading the previous snapshot.
+        if (!source_.unique()) source_ = std::make_shared<LayerInput>(*source_);
         for (auto ref : changed_) {
             pendingChanges_.insert(ref);
-            source_.objects.erase(ref);
+            source_->objects.erase(ref);
             pending_.objects.erase(ref);
         }
         for (auto id : input.changedSymbols) {
-            source_.symbols.erase(id);
+            source_->symbols.erase(id);
             pending_.symbols.erase(id);
             pending_.changedSymbols.insert(id);
         }
         for (const auto& [id, symbol] : input.symbols)
-            source_.symbols.insert_or_assign(id, symbol);
+            source_->symbols.insert_or_assign(id, symbol);
         for (auto& [id, symbol] : input.symbols)
             pending_.symbols.insert_or_assign(id, std::move(symbol));
         for (const auto& [ref, value] : input.objects)
-            source_.objects.insert_or_assign(ref, value);
+            source_->objects.insert_or_assign(ref, value);
         for (auto& [ref, value] : input.objects)
             pending_.objects.insert_or_assign(ref, std::move(value));
     }
     changed_.clear();
     rebuild_ = false;
-    refreshFilm(source_.negative);
+    refreshFilm(source_->negative);
     update();
 }
 
@@ -153,12 +268,19 @@ void Canvas::zoomCentered(double factor) {
 }
 QSGNode* Canvas::updatePaintNode(QSGNode* old, UpdatePaintNodeData*) {
     auto* node = static_cast<RenderNode*>(old);
-    if (!doc_ || doc_->state() != db::DocumentAccess::State::Open) { delete node; return nullptr; }
+    if (!source_ || !doc_ || doc_->state() != db::DocumentAccess::State::Open) { delete node; return nullptr; }
     if (!node || syncedEpoch_ != sourceEpoch_) {
         delete node;
         node = new RenderNode(window());
         node->counter = bytes_;
-        node->replaceLayer(source_);
+        node->metrics = metrics_;
+        node->reference = reference_;
+        node->owner = this;
+        if (reuse_ && !reference_)
+            node->enableReuse({doc_,notifiedRevision_,step_,layer_});
+        if (prepared_) node->adoptPrepared(std::move(*prepared_),source_->objects.size()<=8192 && source_->children.empty());
+        else node->replaceLayer(source_);
+        prepared_.reset();
         syncedEpoch_ = sourceEpoch_;
     } else if (!pendingChanges_.empty()) {
         node->updateLayer(std::move(pending_), std::move(pendingChanges_));

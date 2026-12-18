@@ -7,6 +7,8 @@ add_library(pcb_render STATIC
     canvas.cpp
     canvas.hpp
     layer_cache.cpp
+    surface_compiler.cpp
+    mesh_blocks.cpp
     render_node.cpp
 )
 set_target_properties(pcb_render PROPERTIES AUTOMOC ON)
@@ -23,7 +25,8 @@ target_link_libraries(pcb_render
 target_compile_definitions(pcb_render PUBLIC QT_NO_KEYWORDS)
 qt_add_resources(pcb_render pcb_qml PREFIX "/pcb" FILES Canvas.qml FilmLayer.qml)
 qt_add_shaders(pcb_render pcb_shaders PREFIX "/pcb" GLSL "300es,330"
-    FILES shaders/primitive.vert shaders/primitive.frag shaders/film.frag)
+    FILES shaders/primitive.vert shaders/primitive.frag shaders/film.frag
+          shaders/curve.vert shaders/curve.frag)
 if(EASYDRC_BUILD_TESTS)
     add_executable(render_tests
         ${PROJECT_SOURCE_DIR}/tests/test_render.cpp

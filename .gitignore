@@ -15,6 +15,9 @@ easydrc-odb-*
 .vscode/
 data/*
 docs/*
+!docs/curve_rendering.md
+!docs/layer_switch.md
+!docs/full_layer.md
 AGENTS.md
 
 # Migration rollback baseline; do not commit the old upstream source tree.

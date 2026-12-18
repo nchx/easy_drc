@@ -1,5 +1,14 @@
 #include "view/canvas.hpp"
 #include "view/layer_cache.hpp"
+#include "view/surface_compiler.hpp"
+#include "view/mesh_blocks.hpp"
+#include "db/feature_bounds.hpp"
+#include <QTextStream>
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#include <psapi.h>
+#endif
+#include <cstring>
 #include "board3d/board_model_controller.hpp"
 #include "board3d/board_model_manifest.hpp"
 #include "board3d/board_model_presentation.hpp"
@@ -13,6 +22,9 @@
 #include <QAbstractItemModel>
 #include <QFile>
 #include <QFileInfo>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QThreadPool>
 #include <QFont>
 #include <QJsonDocument>
 #include <QJsonArray>
@@ -58,6 +70,23 @@ namespace {
 
 class OffscreenBoard {
 public:
+    explicit OffscreenBoard(QSize extent = {400, 200}) : size(extent) {}
+    struct FrameTiming { double events=0, sync=0, render=0, finish=0; } last;
+    void drawAndWait() {
+        QElapsedTimer timer;
+        timer.start();
+        QCoreApplication::processEvents();
+        control.polishItems();
+        last.events=timer.nsecsElapsed()/1e6;
+        control.beginFrame();
+        control.sync();
+        last.sync=timer.nsecsElapsed()/1e6-last.events;
+        control.render();
+        last.render=timer.nsecsElapsed()/1e6-last.events-last.sync;
+        control.endFrame();
+        rhi->finish();
+        last.finish=timer.nsecsElapsed()/1e6-last.events-last.sync-last.render;
+    }
     bool initialize() {
         window.setGeometry(QRect(QPoint(), size));
         window.setColor(Qt::black);
@@ -104,7 +133,7 @@ public:
         return rhi->isYUpInFramebuffer() ? image.flipped(Qt::Vertical) : image.copy();
     }
 
-    const QSize size{400, 200};
+    const QSize size;
     QQuickRenderControl control;
     QQuickWindow window{&control};
 
@@ -115,6 +144,817 @@ private:
     std::unique_ptr<QRhiRenderPassDescriptor> pass;
     std::unique_ptr<QRhiTextureRenderTarget> target;
 };
+
+TEST(Render, CurveExposureAndStrokePixels) {
+    const auto root = fixture::make_f1("analytic_curves");
+    fixture::write_file(root/"steps"/"pcb"/"layers"/"top"/"features",
+        "UNITS=MM\n$1 r400\n$2 r600\nP 5 5 2 P 0 0;\n"
+        "S P 0;\nOB 9 5 I\nOC 9 5 5 5 N\nOE\nOB 7 5 H\nOC 7 5 5 5 N\nOE\nSE\n"
+        "S N 0;\nOB 8.5 5 I\nOC 8.5 5 8 5 Y\nOE\nSE\n"
+        "A 18 5 15 8 15 5 1 P 0 N;\nA 17 5 15 7 15 5 1 P 0 Y;\n"
+        "A 16 5 16 5 15 5 1 P 0 Y;\nA 19 5 18.84 6.12 15 5 1 P 0 N;\n");
+    auto doc = std::make_shared<edb::PcbDocument>();
+    const auto result = easydrc::io::import_odb_directory(*doc,root);
+    ASSERT_TRUE(result.ok) << result.error;
+    const auto step = doc->current_root_step();
+    OffscreenBoard target;
+    ASSERT_TRUE(target.initialize());
+    QQmlEngine engine;
+    QQmlComponent component(&engine, QUrl("qrc:/pcb/Canvas.qml"));
+    std::unique_ptr<QObject> object(component.create());
+    auto* canvas = qobject_cast<Canvas*>(object.get());
+    ASSERT_TRUE(canvas);
+    canvas->setParentItem(target.window.contentItem());
+    canvas->setSize(target.size);
+    canvas->bind(doc,step,"top");
+    canvas->camera({10,5},20);
+    target.frame();
+    const auto bytes = canvas->uploadedBytes();
+    for (bool mirror : {false,true}) {
+        canvas->setMirrored(mirror);
+        auto image = target.frame();
+        int errors = 0;
+        for (int y=0; y<200; ++y) for (int x=0; x<400; ++x) {
+            const auto p = canvas->worldAt({x+.5,y+.5});
+            const double dx = p.x()-15, dy = p.y()-5;
+            const double radius = std::hypot(dx,dy);
+            const double d = std::hypot(p.x()-5,dy);
+            const double ring = std::max(std::abs(d-3)-1,0.5-std::hypot(p.x()-8,dy));
+            const bool first = dx>=0 && dy>=0;
+            const auto arc = [&](double r, bool onArc, double ex, double ey) {
+                return (onArc ? std::abs(radius-r) : std::min(std::hypot(dx-r,dy),std::hypot(dx-ex,dy-ey)))-0.2;
+            };
+            const double distance = std::min({d-0.3,ring,arc(3,first,0,3),arc(2,!first,0,2),
+                std::abs(radius-1)-0.2,arc(4,first && dy*3.84<=dx*1.12,3.84,1.12)});
+            if (std::abs(distance)>0.055 && (distance<0)!=(image.pixelColor(x,y).red()>115)) ++errors;
+        }
+        EXPECT_EQ(errors,0);
+    }
+    canvas->setMirrored(false);
+    canvas->camera({5+std::sqrt(8.0),5+std::sqrt(8.0)},2000);
+    const auto image = target.frame();
+    EXPECT_EQ(canvas->uploadedBytes(),bytes);
+    int errors = 0;
+    for (int y=0; y<200; ++y) for (int x=0; x<400; ++x) {
+        const auto p = canvas->worldAt({x+.5,y+.5});
+        const auto dist = 2000*(std::hypot(p.x()-5,p.y()-5)-4);
+        if (std::abs(dist)>0.25 && (dist<0)!=(image.pixelColor(x,y).red()>115)) ++errors;
+    }
+    EXPECT_EQ(errors,0);
+}
+
+TEST(Render, NarrowAnnulusFallbackAndSweep) {
+    using namespace easydrc::view;
+    auto circle = [](int radius) {
+        return edb::Arc{{radius,0},{radius,0},{0,0},false};
+    };
+    edb::SurfaceIsland island{{circle(100000)},{{circle(99999)}}};
+    edb::OutlineBlock outline({island});
+    const auto coarse = compileSurface(outline,0.005);
+    const auto fine = compileSurface(outline,0.00001);
+    const auto direct=compileSurface(outline,0.005,true);
+    EXPECT_EQ(coarse.indices,direct.indices);
+    EXPECT_EQ(coarse.vertices,direct.vertices);
+    EXPECT_EQ(coarse.curves.size(),direct.curves.size());
+    EXPECT_EQ(coarse.adaptive,direct.adaptive);
+    EXPECT_TRUE(coarse.adaptive);
+    EXPECT_GT(fine.indices.size(),coarse.indices.size());
+    std::vector<edb::Polygon> brush{edb::Polygon(edb::Box(-200,-500,200,500))};
+    auto arc = circle(100000);
+    arc.end = {0,100000};
+    const auto broad = sweepArc(arc,brush,0.005);
+    const auto precise = sweepArc(arc,brush,0.0001);
+    EXPECT_GT(precise.indices.size(),broad.indices.size());
+}
+
+TEST(Render, SpatialRangesAndTransforms) {
+    using namespace easydrc::view;
+    Mesh mesh;
+    for (int i=0; i<1024; ++i) {
+        float x = float((i*113)%1024);
+        for (Vertex v : {Vertex{x,0},Vertex{x+1,0},Vertex{x,1}}) {
+            mesh.indices.push_back(uint32_t(mesh.vertices.size()));
+            mesh.vertices.push_back(v);
+            mesh.curves.push_back({v,1,0,0,1});
+        }
+    }
+    partitionMesh(mesh);
+    Instance inst;
+    inst.ax=5; inst.ay=8; inst.angle=float(edb::kPi/2); inst.bx=2; inst.mirror=1;
+    auto view = localView(inst,4,8-2*512,2,2);
+    for (const auto* blocks : {&mesh.interiorBlocks,&mesh.curveBlocks}) {
+        ASSERT_FALSE(blocks->empty());
+        auto selected = selectBlocks(*blocks,3072,view);
+        size_t count = 0;
+        std::set<int> ids;
+        for (size_t i=0; i<selected.size; ++i) {
+            const auto range = selected.ranges[i];
+            count += range.count;
+            for (auto j=range.first; j<range.first+range.count; j+=3) {
+                auto v = blocks==&mesh.interiorBlocks ? mesh.vertices[mesh.indices[j]] : mesh.curves[j].position;
+                EXPECT_TRUE(ids.insert(int(v[0])).second);
+            }
+        }
+        EXPECT_LT(count,512u);
+        for (int j=510; j<=513; ++j) EXPECT_TRUE(ids.count(j));
+        EXPECT_EQ(selectBlocks(*blocks,3072,{-3,-3,-1,-1}).size,0u);
+        auto all = selectBlocks(*blocks,3072,{-1,-1,1025,2});
+        ASSERT_EQ(all.size,1u);
+        EXPECT_EQ(all.ranges[0].count,3072u);
+    }
+}
+
+TEST(Render, AdaptiveRangeBudget) {
+    using namespace easydrc::view;
+    BlockRanges selected;
+    selected.append(0,24);
+    selected.append(30,30);
+    selected.append(360,12);
+    selected.append(375,9);
+    selected.coalesce(2);
+    ASSERT_EQ(selected.size,2u);
+    EXPECT_EQ(selected.ranges[0].first,0u);
+    EXPECT_EQ(selected.ranges[0].count,60u);
+    EXPECT_EQ(selected.ranges[1].first,360u);
+    EXPECT_EQ(selected.ranges[1].count,24u);
+    selected.coalesce(100);
+    ASSERT_EQ(selected.size,1u);
+    EXPECT_EQ(selected.ranges[0].count,384u);
+}
+
+TEST(Render, PackedLayerReuseAndEdit) {
+    const auto root=fixture::make_f1("reuse_packed");
+    std::string features="UNITS=MM\n$1 r1000\nP 10 5 1 P 0 0;\n";
+    for (int i=0;i<150;++i)
+        features+="S P 0;\nOB 4 5 I\nOC 4 5 3 5 N\nOE\nSE\n";
+    fixture::write_file(root/"steps"/"pcb"/"layers"/"top"/"features",features);
+    auto doc=std::make_shared<edb::PcbDocument>();
+    auto result=easydrc::io::import_odb_directory(*doc,root);
+    ASSERT_TRUE(result.ok) << result.error;
+    const auto step=doc->current_root_step();
+    edb::Flash flash;
+    {
+        auto view=doc->read();
+        for (auto ref : *view.by_layer("top"))
+            if (ref.type==edb::EntityType::Flash) flash=*view.find<edb::Flash>(ref.id);
+    }
+    ASSERT_TRUE(flash.symbol_id.valid());
+    OffscreenBoard target;
+    ASSERT_TRUE(target.initialize());
+    QQmlEngine engine;
+    QQmlComponent component(&engine,QUrl("qrc:/pcb/Canvas.qml"));
+    std::unique_ptr<QObject> object(component.create());
+    auto* canvas=qobject_cast<Canvas*>(object.get());
+    ASSERT_TRUE(canvas);
+    canvas->setParentItem(target.window.contentItem());
+    canvas->setSize(target.size);
+    canvas->camera({10,5},20);
+    const auto& metrics=canvas->renderMetrics();
+    auto settle=[&] { return QTest::qWaitFor([&]{target.drawAndWait();return !metrics.busy();},5000); };
+    canvas->bind(doc,step,"top");
+    ASSERT_TRUE(settle());
+    const auto original=target.frame();
+    ASSERT_GT(original.pixelColor(60,100).red(),150);
+    canvas->bind(doc,step,"missing");
+    ASSERT_TRUE(settle());
+    for (int i=0;i<4;++i) target.drawAndWait();
+    EXPECT_LT(target.frame().pixelColor(60,100).red(),20);
+    canvas->bind(doc,step,"top");
+    ASSERT_TRUE(settle());
+    EXPECT_EQ(metrics.cacheHits.load(),1u);
+    EXPECT_GT(metrics.poolHits.load(),0u);
+    EXPECT_EQ(target.frame(),original);
+    flash.location={130000,50000};
+    ASSERT_TRUE(doc->modify(flash).ok);
+    ASSERT_TRUE(settle());
+    const auto edited=target.frame();
+    EXPECT_LT(edited.pixelColor(200,100).red(),20);
+    EXPECT_GT(edited.pixelColor(260,100).red(),150);
+    EXPECT_GT(edited.pixelColor(60,100).red(),150);
+    canvas->bind(doc,step,"top");
+    ASSERT_TRUE(settle());
+    EXPECT_EQ(metrics.cacheHits.load(),0u);
+    EXPECT_EQ(target.frame(),edited);
+    canvas->bind(doc,step,"missing");
+    ASSERT_TRUE(settle());
+    flash.location={100000,50000};
+    ASSERT_TRUE(doc->modify(flash).ok);
+    canvas->bind(doc,step,"top");
+    ASSERT_TRUE(settle());
+    EXPECT_EQ(metrics.cacheHits.load(),0u);
+    EXPECT_EQ(target.frame(),original);
+}
+
+TEST(Render, AsyncInitialEditAndRebind) {
+    const auto root=fixture::make_f1("async_initial");
+    std::string features="UNITS=MM\n$1 r1000\n";
+    for (int i=0; i<600; ++i) features+="P 3 5 1 P 0 0;\n";
+    features+="P 10 5 1 P 0 0;\n";
+    fixture::write_file(root/"steps"/"pcb"/"layers"/"top"/"features",features);
+    auto doc=std::make_shared<edb::PcbDocument>();
+    auto result=easydrc::io::import_odb_directory(*doc,root);
+    ASSERT_TRUE(result.ok) << result.error;
+    const auto step=doc->current_root_step();
+    edb::Flash flash;
+    {
+        auto view=doc->read();
+        for (auto ref : *view.by_layer("top")) {
+            if (ref.type!=edb::EntityType::Flash) continue;
+            const auto* candidate=view.find<edb::Flash>(ref.id);
+            if (candidate->location.x()==100000) flash=*candidate;
+        }
+    }
+    ASSERT_TRUE(flash.symbol_id.valid());
+    OffscreenBoard target;
+    ASSERT_TRUE(target.initialize());
+    QQmlEngine engine;
+    QQmlComponent component(&engine,QUrl("qrc:/pcb/Canvas.qml"));
+    std::unique_ptr<QObject> object(component.create());
+    auto* canvas=qobject_cast<Canvas*>(object.get());
+    ASSERT_TRUE(canvas);
+    canvas->setParentItem(target.window.contentItem());
+    canvas->setSize(target.size);
+    canvas->bind(doc,step,"top");
+    canvas->camera({10,5},20);
+    target.drawAndWait();
+    EXPECT_TRUE(canvas->renderMetrics().collecting || canvas->renderMetrics().initialJobs.load());
+    // A pending fused capture must never overwrite a more recent edit.
+    flash.location={130000,50000};
+    ASSERT_TRUE(doc->modify(flash).ok);
+    ASSERT_TRUE(QTest::qWaitFor([&]{target.drawAndWait();return !canvas->renderMetrics().busy();},5000));
+    auto frame=target.frame();
+    EXPECT_LT(frame.pixelColor(200,100).red(),20);
+    EXPECT_GT(frame.pixelColor(260,100).red(),150);
+    canvas->bind(doc,step,"top");
+    target.drawAndWait();
+    canvas->bind(doc,step,"no-such-layer");
+    target.drawAndWait();
+    EXPECT_FALSE(canvas->renderMetrics().compiling.load());
+    EXPECT_LT(target.frame().pixelColor(260,100).red(),20);
+}
+
+TEST(Render, AsyncRefinementAndRebind) {
+    const auto root = fixture::make_f1("async_refinement");
+    fixture::write_file(root/"steps"/"pcb"/"layers"/"top"/"features",
+        "UNITS=MM\nS P 0;\nOB 9 5 I\nOC 9 5 5 5 N\nOE\nOB 8.9999 5 H\nOC 8.9999 5 5 5 N\nOE\nSE\n");
+    auto doc = std::make_shared<edb::PcbDocument>();
+    auto result=easydrc::io::import_odb_directory(*doc,root);
+    ASSERT_TRUE(result.ok) << result.error;
+    OffscreenBoard target;
+    ASSERT_TRUE(target.initialize());
+    QQmlEngine engine;
+    QQmlComponent component(&engine, QUrl("qrc:/pcb/Canvas.qml"));
+    std::unique_ptr<QObject> object(component.create());
+    auto* canvas = qobject_cast<Canvas*>(object.get());
+    ASSERT_TRUE(canvas);
+    canvas->setParentItem(target.window.contentItem());
+    canvas->setSize(target.size);
+    const auto step=doc->current_root_step();
+    canvas->bind(doc,step,"top");
+    canvas->camera({9,5},20000);
+    target.drawAndWait();
+    EXPECT_GT(canvas->renderMetrics().pending.load(),0u);
+    const auto bytes=canvas->uploadedBytes();
+    ASSERT_TRUE(QTest::qWaitFor([&]{
+        target.drawAndWait();
+        return canvas->renderMetrics().refinements.load()>0 && !canvas->renderMetrics().pending.load();
+    },5000));
+    EXPECT_GT(canvas->uploadedBytes(),bytes);
+    const auto fine=target.frame();
+    EXPECT_GT(fine.pixelColor(199,100).red(),115);
+    canvas->camera({9,5},80000);
+    target.drawAndWait();
+    canvas->bind(doc,step,"top");
+    canvas->camera({5,5},16);
+    target.drawAndWait();
+    EXPECT_EQ(canvas->renderMetrics().pending.load(),0u);
+    EXPECT_EQ(canvas->renderMetrics().refinements.load(),1u);
+}
+
+TEST(Render, AllCopperSpatialComparison) {
+    const QString output = qEnvironmentVariable("EASYDRC_SPATIAL_REPORT");
+    if (output.isEmpty()) GTEST_SKIP() << "Set EASYDRC_SPATIAL_REPORT to compare all copper layers";
+    ASSERT_TRUE(QDir().mkpath(output));
+    QFile report(output+"/frames.csv");
+    ASSERT_TRUE(report.open(QIODevice::WriteOnly|QIODevice::Truncate));
+    QTextStream csv(&report);
+    csv << "board,layer,view,mode,scale,x,y,first_ms,p50_ms,p95_ms,triangles,calls,upload_delta,refinements,changed_pixels,mask_diff,filled,ready_ms,stall_ms,bind_ms,initial_jobs\n";
+    OffscreenBoard target({1280,720});
+    ASSERT_TRUE(target.initialize());
+    auto* rhi = target.control.rhi();
+    printf("%s %s\n", rhi->backendName(),rhi->driverInfo().deviceName.constData());
+    QQmlEngine engine;
+    QQmlComponent component(&engine,QUrl("qrc:/pcb/Canvas.qml"));
+    for (auto board : {"rk3368_v1_0","sailwind_nbiot-1"}) {
+        auto doc = std::make_shared<edb::PcbDocument>();
+        auto result = easydrc::io::import_odb_directory(*doc,std::filesystem::path(__FILE__).parent_path().parent_path()/"data"/board);
+        ASSERT_TRUE(result.ok) << result.error;
+        const auto step=doc->current_root_step();
+        std::map<int,std::string> layers;
+        edb::Box boardBox;
+        {
+            const auto snapshot=doc->read();
+            boardBox=snapshot.profile_bounds(step);
+            const auto* ids=snapshot.by_type(edb::EntityType::LayerDefinition);
+            ASSERT_NE(ids,nullptr);
+            for (const auto id : *ids) {
+                auto* layer=snapshot.find<edb::LayerDefinition>(id);
+                if (layer && layer->valid && layer->matrix_context==edb::LayerContext::Board &&
+                    (layer->matrix_type==edb::LayerType::Signal || layer->matrix_type==edb::LayerType::PowerGround ||
+                     layer->matrix_type==edb::LayerType::Mixed)) layers[layer->row]=layer->name;
+            }
+        }
+        ASSERT_EQ(layers.size(),4u);
+        for (const auto& [row,layer] : layers) {
+            SCOPED_TRACE(layer);
+            const auto input=easydrc::view::readLayer(doc->read(),step,layer);
+            edb::Box box=boardBox;
+            QPointF focus;
+            double best=0;
+            for (const auto& [ref,obj] : input.objects) {
+                const auto* surface=std::get_if<edb::Surface>(&obj);
+                if (!surface || !surface->outline) continue;
+                if (boardBox.empty()) box+=surface->bbox();
+                for (const auto& island : surface->outline->islands()) {
+                    auto scan=[&](const edb::Contour& ring) {
+                        for (const auto& edge : ring) if (const auto* arc=std::get_if<edb::Arc>(&edge)) {
+                            auto [a,t]=arc->angles();
+                            double r=arc->radius()*edb::kQ_MM;
+                            if (std::abs(t)<=.60 || r<=best) continue;
+                            best=r;
+                            focus={edb::coord_to_mm(arc->center.x())+r*std::cos(a+.47*t),
+                                   edb::coord_to_mm(arc->center.y())+r*std::sin(a+.47*t)};
+                        }
+                    };
+                    // On the negative plane the exterior arc is clipped away by the
+                    // board profile. The inner contour is the visible copper edge.
+                    if (!input.negative) scan(island.outer);
+                    for (const auto& hole : island.holes) scan(hole);
+                }
+            }
+            ASSERT_GT(best,0);
+            const QPointF center(edb::coord_to_mm(box.center().x()),edb::coord_to_mm(box.center().y()));
+            const double fit=std::min(1200./edb::coord_to_mm(box.width()),680./edb::coord_to_mm(box.height()));
+            std::array<QImage,3> baseline;
+            for (bool reference : {true,false}) {
+                std::unique_ptr<QObject> object(component.create());
+                auto* canvas=qobject_cast<Canvas*>(object.get());
+                ASSERT_TRUE(canvas);
+                canvas->setParentItem(target.window.contentItem());
+                canvas->setSize(target.size);
+                canvas->setReferenceRenderingForTests(reference);
+                QElapsedTimer bindClock;
+                bindClock.start();
+                canvas->bind(doc,step,layer);
+                const double bindMs=bindClock.nsecsElapsed()/1e6;
+                const auto& metrics=canvas->renderMetrics();
+                for (int view=0; view<3; ++view) {
+                    const auto pos=view ? focus : center;
+                    const double scale=view==0 ? fit : view==1 ? 1500. : 200.;
+                    const char* label=view==0 ? "full" : view==1 ? "arc" : "mirror";
+                    const char* mode=reference ? "adaptive" : "stream";
+                    QElapsedTimer clock;
+                    clock.start();
+                    canvas->setMirrored(view==2);
+                    canvas->camera(pos,scale);
+                    target.drawAndWait();
+                    const double first=clock.nsecsElapsed()/1e6;
+                    double stall=first;
+                    while (metrics.busy() && clock.elapsed()<30000) {
+                        QThread::msleep(1);
+                        const auto start=clock.nsecsElapsed();
+                        target.drawAndWait();
+                        stall=std::max(stall,(clock.nsecsElapsed()-start)/1e6);
+                    }
+                    const double ready=clock.nsecsElapsed()/1e6;
+                    ASSERT_FALSE(metrics.compiling.load());
+                    ASSERT_EQ(metrics.pending.load(),0u);
+                    EXPECT_EQ(metrics.initialJobs.load(),1u);
+                    ASSERT_FALSE(metrics.busy());
+                    if (!reference) EXPECT_LE(metrics.peakBytes.load(),2097152u);
+                    auto image=target.frame();
+                    auto name=QString("%1-%2-%3-%4").arg(board,QString::fromStdString(layer),label,mode);
+                    ASSERT_TRUE(image.save(output+"/"+name+".png"));
+                    if (reference) baseline[view]=image;
+                    int diff=0, mask=0, filled=0;
+                    for (int y=0; y<image.height(); ++y) {
+                        const auto* a=baseline[view].constScanLine(y);
+                        const auto* b=image.constScanLine(y);
+                        for (int x=0; x<image.width(); ++x) {
+                            diff+=std::memcmp(a+4*x,b+4*x,4)!=0;
+                            mask+=(a[4*x]>115)!=(b[4*x]>115);
+                            filled+=b[4*x]>115;
+                        }
+                    }
+                    EXPECT_GT(filled,0) << name.toStdString();
+                    EXPECT_LT(filled,image.width()*image.height()) << name.toStdString();
+                    EXPECT_EQ(diff,0) << name.toStdString();
+                    EXPECT_EQ(mask,0) << name.toStdString();
+                    const auto bytes=canvas->uploadedBytes();
+                    uint64_t triangles=0,calls=0;
+                    std::vector<double> times;
+                    for (int i=-12; i<120; ++i) {
+                        clock.restart();
+                        canvas->camera(pos+QPointF(90*std::sin(.22*i),55*std::cos(.19*i))/scale,
+                                       scale*(1+.12*std::sin(.15*i)));
+                        target.drawAndWait();
+                        if (i<0) continue;
+                        times.push_back(clock.nsecsElapsed()/1e6);
+                        triangles+=metrics.triangles.load();
+                        calls+=metrics.calls.load();
+                    }
+                    std::sort(times.begin(),times.end());
+                    csv<<board<<','<<QString::fromStdString(layer)<<','<<label<<','<<mode<<','<<scale<<','<<pos.x()<<','<<pos.y()
+                       <<','<<first<<','<<times[59]<<','<<times[113]<<','<<triangles/120.<<','<<calls/120.<<','
+                       <<canvas->uploadedBytes()-bytes<<','<<metrics.refinements.load()<<','<<diff<<','<<mask<<','<<filled
+                       <<','<<ready<<','<<stall<<','<<bindMs<<','<<metrics.initialJobs.load()<<Qt::endl;
+                }
+            }
+        }
+    }
+}
+
+struct MemorySample {
+    uint64_t working=0, committed=0, peakWorking=0, peakCommit=0;
+    void sample() {
+#ifdef Q_OS_WIN
+        PROCESS_MEMORY_COUNTERS_EX info{};
+        info.cb=sizeof(info);
+        if (GetProcessMemoryInfo(GetCurrentProcess(),reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&info),sizeof(info))) {
+            peakWorking=info.PeakWorkingSetSize;
+            peakCommit=info.PeakPagefileUsage;
+            working=std::max<uint64_t>(working,info.WorkingSetSize);
+            committed=std::max<uint64_t>(committed,info.PrivateUsage);
+        }
+#endif
+    }
+};
+
+// Logical allocation sizes complement the process counters. Do not sum these
+// estimates into RSS: the allocator and GPU driver also retain committed pages.
+void writeResidency(const QString& output,const edb::ReadView& view,const MemorySample& before,
+                    const MemorySample& imported,const MemorySample& loaded,const MemorySample& hidden) {
+    QFile file(output+"/residency.csv");
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly|QIODevice::Truncate));
+    QTextStream out(&file);
+    out<<"name,bytes\n";
+    auto sample=[&](QString name,const MemorySample& s) {
+        out<<name<<"_ws,"<<s.working<<"\n"<<name<<"_private,"<<s.committed<<"\n";
+    };
+    sample("before",before); sample("imported",imported); sample("loaded",loaded); sample("hidden",hidden);
+    // Pool rows include inline headers but exclude separately allocated strings.
+    out<<"store,"<<view.store().memory_bytes()<<"\n";
+    for (auto type : edb::kPayloadTypes)
+        out<<"pool_"<<edb::to_string(type)<<','<<view.store().pool(type).memory_bytes()<<"\n";
+    uint64_t source=0,locators=0,netData=0,contours=0,relations=0;
+    std::set<const std::string*> files;
+    for (const auto& entry : view.sources().files())
+        for (auto& bytes : {entry.second.bytes,entry.second.text})
+            if (bytes && files.insert(bytes.get()).second) source+=bytes->capacity();
+    auto countLocator=[&](const edb::SourceLocator& loc) {
+        for (auto* s : {&loc.file,&loc.fingerprint})
+            if (s->capacity()>15) locators+=s->capacity()+1; // MSVC string heap
+    };
+    std::set<const edb::OutlineBlock*> outlines;
+    view.for_each([&](edb::EntityPayloadRef payload) {
+        std::visit([&](auto ref) { countLocator(ref.get().header.source); },payload);
+        if (auto n=std::get_if<std::reference_wrapper<const edb::NetIntent>>(&payload)) {
+            const auto& net=n->get();
+            netData+=net.members.capacity()*sizeof(edb::NetMember)+net.points.capacity()*sizeof(edb::NetPoint);
+            for (const auto& member : net.members) countLocator(member.source);
+        }
+        if (auto s=std::get_if<std::reference_wrapper<const edb::Surface>>(&payload)) {
+            auto* o=s->get().outline.get();
+            if (!o || !outlines.insert(o).second) return;
+            contours+=o->islands().capacity()*sizeof(edb::SurfaceIsland);
+            for (auto& island : o->islands()) {
+                contours+=island.outer.capacity()*sizeof(edb::CurveSegment)+island.holes.capacity()*sizeof(edb::Contour);
+                for (auto& h : island.holes) contours+=h.capacity()*sizeof(edb::CurveSegment);
+            }
+        }
+    });
+    for (auto& entry : view.indexes().net_objects) relations+=entry.second.capacity()*sizeof(edb::EntityRef);
+    for (auto& entry : view.indexes().object_nets) relations+=entry.second.capacity()*sizeof(edb::EntityRef);
+    out<<"source_files,"<<source<<"\nlocator_strings,"<<locators<<"\nnet_arrays,"<<netData
+       <<"\nsurface_contours,"<<contours<<"\nnet_index_arrays,"<<relations<<"\n";
+}
+
+TEST(Render, ExternalCopperLoad) {
+    const auto root=qEnvironmentVariable("EASYDRC_ODB_SAMPLES");
+    const auto output=qEnvironmentVariable("EASYDRC_SPATIAL_REPORT");
+    if (root.isEmpty() || output.isEmpty()) GTEST_SKIP() << "Optional external ODB samples";
+    ASSERT_TRUE(QDir().mkpath(output));
+    QFile report(output+"/external.csv");
+    ASSERT_TRUE(report.open(QIODevice::WriteOnly|QIODevice::Truncate));
+    QTextStream csv(&report);
+    csv<<"board,layer,mode,objects,bind_ms,first_ms,ready_ms,stall_ms,initial_jobs,filled,changed_pixels,mirror_calls,mirror_p95_ms,mirror_diff,refinements,capture_ms,compile_ms,upload_ms,upload_frames,peak_bytes,total_bytes,full_calls,draw_ms,events_ms,sync_ms,render_ms,finish_ms,mirror_triangles,mirror_p50_ms,working_peak,private_peak,working_ready,private_ready,gpu_bytes,cpu_mesh_bytes,row,full_ms,import_ws_peak,import_commit_peak,process_ws_peak,process_commit_peak,pool_bytes,pool_hits,cached_mesh_bytes,cache_hits,import_ws,import_private,pid,poll_ms,frames_to_full\n";
+    const auto only=qEnvironmentVariable("EASYDRC_SINGLE_BOARD");
+    const bool isolated=!only.isEmpty();
+    const bool reuse=qEnvironmentVariableIsSet("EASYDRC_REUSE");
+    const bool fast=reuse && qEnvironmentVariableIsSet("EASYDRC_FAST_LOAD");
+    OffscreenBoard target({1280,720});
+    ASSERT_TRUE(target.initialize());
+    QQmlEngine engine;
+    QQmlComponent component(&engine,QUrl("qrc:/pcb/Canvas.qml"));
+    const bool profile=qEnvironmentVariableIsSet("EASYDRC_FPGA_PROFILE");
+    for (auto board : {"fpga_logic_pi","demo2","hqv6s_gf_vup_gcv02_05141330","odb++_pcb_2026-12-18.tgz","rk3368_v1_0","sailwind_nbiot-1"}) {
+        if (profile && std::string(board)!="fpga_logic_pi") continue;
+        if (isolated && only!=QString::fromLatin1(board)) continue;
+        auto doc=std::make_shared<edb::PcbDocument>();
+        auto path=std::filesystem::path(root.toStdWString())/board;
+        if (std::string(board)=="rk3368_v1_0" || std::string(board)=="sailwind_nbiot-1")
+            path=std::filesystem::path(__FILE__).parent_path().parent_path()/"data"/board;
+        MemorySample before;
+        before.sample();
+        using easydrc::io::ParserLifetime;
+        const auto lifetime=isolated && !reuse ? ParserLifetime::KeepUntilCommit : ParserLifetime::ReleaseConverted;
+        auto result=path.extension()==".tgz" ? easydrc::io::import_odb_archive(*doc,path,"importer",{},{},lifetime)
+                                             : easydrc::io::import_odb_directory(*doc,path,"importer",{},{},lifetime);
+        ASSERT_TRUE(result.ok) << board << result.error;
+        MemorySample imported;
+        imported.sample();
+        auto step=doc->current_root_step();
+        std::map<int,std::string> layers;
+        edb::Box box;
+        {
+            const auto snapshot=doc->read();
+            box=edb::board_feature_bounds(snapshot,step);
+            auto ids=snapshot.by_type(edb::EntityType::LayerDefinition);
+            ASSERT_TRUE(ids);
+            for (auto id : *ids) {
+                auto* l=snapshot.find<edb::LayerDefinition>(id);
+                if (l && l->valid && l->matrix_context==edb::LayerContext::Board &&
+                    (l->matrix_type==edb::LayerType::Signal || l->matrix_type==edb::LayerType::Mixed ||
+                     l->matrix_type==edb::LayerType::PowerGround)) layers.emplace(l->row,l->name);
+            }
+        }
+        ASSERT_FALSE(box.empty());
+        ASSERT_FALSE(layers.empty());
+        printf("external %s features %zu layers %zu\n",board,result.features,layers.size());
+        const QPointF center(edb::coord_to_mm(box.center().x()),edb::coord_to_mm(box.center().y()));
+        const auto fit=std::min(1200./edb::coord_to_mm(box.width()),680./edb::coord_to_mm(box.height()));
+        std::array<std::unique_ptr<QObject>,2> owners;
+        for (int i=0;!isolated && i<2;++i) {
+            owners[i].reset(component.create());
+            auto* item=qobject_cast<Canvas*>(owners[i].get());
+            ASSERT_TRUE(item);
+            item->setSize(target.size);
+            item->setReferenceRenderingForTests(i==0);
+        }
+        if (profile) {
+            layers.clear();
+            for (int i=0;i<8;++i) {
+                if (isolated) layers.emplace(2*i,"inner_layer1");
+                layers.emplace(2*i+1,"top_layer");
+            }
+        }
+        for (const auto& [row,layer] : layers) {
+            SCOPED_TRACE(layer);
+            const auto objects=isolated ? 0 : easydrc::view::readLayer(doc->read(),step,layer).objects.size();
+            QImage full, mirror;
+            QPointF focus=center;
+            for (bool reference : {true,false}) {
+                if (isolated && reference) continue;
+                QElapsedTimer timer;
+                timer.start();
+                if (isolated) {
+                    // Match CanvasView's Loader. Tear down the old item and create a new one.
+                    owners[1].reset();
+                    owners[1].reset(component.create());
+                } else {
+                    qobject_cast<Canvas*>(owners[reference ? 1 : 0].get())->setParentItem(nullptr);
+                }
+                auto* canvas=qobject_cast<Canvas*>(owners[reference ? 0 : 1].get());
+                ASSERT_TRUE(canvas);
+                canvas->setSize(target.size);
+                canvas->setResourceReuseForTests(isolated && reuse);
+                canvas->setFastLoadForTests(fast);
+                canvas->setParentItem(target.window.contentItem());
+                canvas->setMirrored(false);
+                const auto& metrics=canvas->renderMetrics();
+                const auto priorBytes=canvas->uploadedBytes(), priorJobs=metrics.initialJobs.load();
+                MemorySample peakMemory,readyMemory;
+                peakMemory.sample();
+                if (!isolated) timer.restart();
+                canvas->bind(doc,step,layer);
+                const double bind=timer.nsecsElapsed()/1e6;
+                timer.restart();
+                canvas->camera(center,fit);
+                target.drawAndWait();
+                const double first=timer.nsecsElapsed()/1e6;
+                double stall=first+(isolated ? bind : 0);
+                auto worst=target.last;
+                peakMemory.sample();
+                qint64 pollNs=0;
+                unsigned framesToFull=1;
+                while (metrics.busy() && timer.elapsed()<60000) {
+                    const auto prior=timer.nsecsElapsed();
+                    QThread::msleep(1);
+                    const auto start=timer.nsecsElapsed();
+                    pollNs+=start-prior;
+                    ++framesToFull;
+                    target.drawAndWait();
+                    const double frameMs=(timer.nsecsElapsed()-start)/1e6;
+                    if (frameMs>stall) { stall=frameMs; worst=target.last; }
+                    peakMemory.sample();
+                }
+                const double ready=timer.nsecsElapsed()/1e6;
+                readyMemory.sample();
+                const auto gpuBytes=metrics.gpuBytes.load(),cpuBytes=metrics.cpuMeshBytes.load();
+                ASSERT_FALSE(metrics.busy());
+                if (!reference) EXPECT_LE(metrics.peakBytes.load(),2097152u);
+                const auto fullCalls=metrics.calls.load(), drawNs=metrics.drawNs.load();
+                const auto totalBytes=canvas->uploadedBytes()-priorBytes;
+                const auto peak=metrics.peakBytes.load(), frames=metrics.uploadFrames.load(), upload=metrics.uploadNs.load();
+                ASSERT_FALSE(metrics.compiling.load());
+                ASSERT_EQ(metrics.pending.load(),0u);
+                if (isolated) ASSERT_GT(metrics.completedFrames.load(),0u);
+                auto frame=target.frame();
+                if (reference || isolated) full=frame;
+                int filled=0, diff=0, best=INT_MAX;
+                for (int y=0; y<frame.height(); ++y) {
+                    auto a=full.constScanLine(y), b=frame.constScanLine(y);
+                    for (int x=0; x<frame.width(); ++x) {
+                        filled+=b[4*x]>115;
+                        diff+=std::memcmp(a+4*x,b+4*x,4)!=0;
+                        if ((reference || isolated) && x>0 && (a[4*x]>115)!=(a[4*x-4]>115)) {
+                            int distance=std::abs(x-640)+std::abs(y-360);
+                            if (distance<best) { best=distance; focus=canvas->worldAt({double(x),y+.5}); }
+                        }
+                    }
+                }
+                EXPECT_EQ(diff,0);
+                if (!reference && !profile) ASSERT_TRUE(frame.save(output+QString("/%1-%2-full.png").arg(board).arg(row)));
+                canvas->setMirrored(true);
+                canvas->camera(focus,200);
+                ASSERT_TRUE(QTest::qWaitFor([&]{target.drawAndWait();return !metrics.busy();},60000));
+                auto local=target.frame();
+                if (!reference && !profile) ASSERT_TRUE(local.save(output+QString("/%1-%2-mirror.png").arg(board).arg(row)));
+                if (reference || isolated) mirror=local;
+                int changed=0;
+                for (int y=0; y<local.height(); ++y) for (int x=0; x<local.width(); ++x)
+                    changed+=std::memcmp(local.constScanLine(y)+4*x,mirror.constScanLine(y)+4*x,4)!=0;
+                EXPECT_EQ(changed,0);
+                std::vector<double> times;
+                uint64_t calls=0, triangles=0;
+                for (int i=-8; i<60; ++i) {
+                    timer.restart();
+                    canvas->camera(focus+QPointF(.45*std::sin(i*.22),.275*std::cos(i*.19)),200*(1+.12*std::sin(.15*i)));
+                    target.drawAndWait();
+                    if (i>=0) { times.push_back(timer.nsecsElapsed()/1e6); calls+=metrics.calls.load(); triangles+=metrics.triangles.load(); }
+                }
+                std::sort(times.begin(),times.end());
+                MemorySample process;
+                process.sample();
+                csv<<board<<','<<QString::fromStdString(layer)<<','<<(reference ? "adaptive" : fast ? "fast" : isolated && reuse ? "reuse" : "stream")<<',';
+                if (!isolated) csv<<objects;
+                csv
+                   <<','<<bind<<','<<first<<','<<ready<<','<<stall<<','<<metrics.initialJobs.load()-priorJobs<<','<<filled<<','<<diff
+                   <<','<<calls/60.<<','<<times[56]<<','<<changed<<','<<metrics.refinements.load()
+                   <<','<<metrics.captureNs.load()/1e6<<','<<metrics.compileNs.load()/1e6<<','<<upload/1e6<<','<<frames
+                   <<','<<peak<<','<<totalBytes<<','<<fullCalls<<','<<drawNs/1e6<<','<<worst.events<<','<<worst.sync
+                   <<','<<worst.render<<','<<worst.finish<<','<<triangles/60.<<','<<times[29]
+                   <<','<<peakMemory.working<<','<<peakMemory.committed<<','<<readyMemory.working
+                   <<','<<readyMemory.committed<<','<<gpuBytes<<','<<cpuBytes<<','<<row<<','<<bind+ready<<','<<imported.peakWorking<<','<<imported.peakCommit
+                   <<','<<process.peakWorking<<','<<process.peakCommit<<','<<metrics.poolBytes.load()<<','<<metrics.poolHits.load()
+                   <<','<<metrics.cachedMeshBytes.load()<<','<<metrics.cacheHits.load()<<','<<imported.working<<','<<imported.committed
+                   <<','<<QCoreApplication::applicationPid()<<','<<pollNs/1e6<<','<<framesToFull<<Qt::endl;
+            }
+        }
+        if (isolated) {
+            MemorySample loaded,hidden;
+            loaded.sample();
+            owners[1].reset();
+            target.drawAndWait();
+            ASSERT_TRUE(QThreadPool::globalInstance()->waitForDone(30000));
+            QTest::qWait(200);
+            target.drawAndWait();
+            hidden.sample();
+            writeResidency(output,doc->read(),before,imported,loaded,hidden);
+            doc.reset();
+            QTest::qWait(200);
+            MemorySample closed;
+            closed.sample();
+            QFile tail(output+"/residency.csv");
+            ASSERT_TRUE(tail.open(QIODevice::Append));
+            QTextStream(&tail)<<"closed_ws,"<<closed.working<<"\nclosed_private,"<<closed.committed<<"\n";
+        }
+    }
+}
+
+TEST(Render, CopperBoards) {
+    const QString output = qEnvironmentVariable("EASYDRC_CURVE_REPORT");
+    if (output.isEmpty()) GTEST_SKIP() << "Set EASYDRC_CURVE_REPORT to record PCB frames";
+    ASSERT_TRUE(QDir().mkpath(output));
+    const auto data = std::filesystem::path(__FILE__).parent_path().parent_path()/"data";
+    OffscreenBoard target({1280, 720});
+    ASSERT_TRUE(target.initialize());
+    auto* rhi = target.control.rhi();
+    printf("%s %s\n", rhi->backendName(), rhi->driverInfo().deviceName.constData());
+    QQmlEngine engine;
+    QQmlComponent component(&engine, QUrl("qrc:/pcb/Canvas.qml"));
+    for (auto board : {"rk3368_v1_0", "sailwind_nbiot-1"}) {
+        const bool rk = board[0] == 'r';
+        auto doc = std::make_shared<edb::PcbDocument>();
+        const auto result = easydrc::io::import_odb_directory(*doc, data/board);
+        ASSERT_TRUE(result.ok) << result.error;
+        const auto step = doc->current_root_step();
+        const auto layer = rk ? "GND1" : "_ART003.PHO-";
+        auto input = easydrc::view::readLayer(doc->read(), step, layer);
+        ASSERT_FALSE(input.objects.empty());
+        edb::Box bounds;
+        QPointF focus, circleCenter;
+        double best = 0;
+        for (const auto& [ref, obj] : input.objects) {
+            const auto* s = std::get_if<edb::Surface>(&obj);
+            if (!s || !s->outline) continue;
+            bounds += s->bbox();
+            for (const auto& island : s->outline->islands()) {
+                auto scan = [&](const edb::Contour& ring) {
+                    for (const auto& edge : ring) if (auto arc = std::get_if<edb::Arc>(&edge)) {
+                        const auto [a,t] = arc->angles();
+                        const double radius = arc->radius()*edb::kQ_MM;
+                        if (radius > best && std::abs(t) > 0.6) {
+                            best = radius;
+                            circleCenter = {edb::coord_to_mm(arc->center.x()),edb::coord_to_mm(arc->center.y())};
+                            focus = QPointF(edb::coord_to_mm(arc->center.x()) + radius*std::cos(a+0.47*t),
+                                            edb::coord_to_mm(arc->center.y()) + radius*std::sin(a+0.47*t));
+                        }
+                    }
+                };
+                scan(island.outer);
+                for (const auto& hole : island.holes) scan(hole);
+            }
+        }
+        ASSERT_GT(best, 0);
+        const double fit = std::min(1200.0/edb::coord_to_mm(bounds.width()), 680.0/edb::coord_to_mm(bounds.height()));
+        QPointF center(edb::coord_to_mm(bounds.center().x()), edb::coord_to_mm(bounds.center().y()));
+        std::unique_ptr<QObject> object(component.create());
+        auto* canvas = qobject_cast<Canvas*>(object.get());
+        ASSERT_TRUE(canvas);
+        canvas->setParentItem(target.window.contentItem());
+        canvas->setSize(target.size);
+        canvas->bind(doc, step, layer);
+        for (bool zoom : {false, true}) {
+            const auto pos = zoom ? focus : center;
+            const auto scale = zoom ? 1500.0 : fit;
+            QElapsedTimer clock;
+            clock.start();
+            canvas->camera(pos, scale);
+            target.drawAndWait();
+            const double first = clock.nsecsElapsed()/1e6;
+            ASSERT_TRUE(QTest::qWaitFor([&]{
+                target.drawAndWait();
+                return !canvas->renderMetrics().busy();
+            },10000));
+            target.drawAndWait();
+            const auto frame = target.frame();
+            const auto name = QString::fromLatin1(board) + (zoom ? "-arc" : "-full");
+            ASSERT_TRUE(frame.save(output + "/" + name + ".png"));
+            int filled = 0;
+            for (int y=0; y<frame.height(); ++y)
+                for (int x=0; x<frame.width(); ++x) filled += frame.pixelColor(x,y).red()>115;
+            EXPECT_GT(filled, 100);
+            EXPECT_LT(filled, frame.width()*frame.height()-100);
+            if (zoom) {
+                // The selected edge is isolated in the central band on these two fixtures.
+                int wrong = 0, checked = 0;
+                for (int y=91; y<630; ++y) for (int x=291; x<990; ++x) {
+                    const auto delta = canvas->worldAt({x+.5,y+.5})-circleCenter;
+                    const double dist = scale*(std::hypot(delta.x(),delta.y())-best);
+                    if (std::abs(dist)>=12 || std::abs(dist)<=.25) continue;
+                    ++checked;
+                    if ((frame.pixelColor(x,y).red()>115) != (rk ? dist<0 : dist>0)) ++wrong;
+                }
+                EXPECT_GT(checked,10000);
+                EXPECT_EQ(wrong,0);
+                printf("%s sampled %d mismatches %d\n",board,checked,wrong);
+            }
+            const auto bytes = canvas->uploadedBytes();
+            std::vector<double> times;
+            for (int i=-8; i<60; ++i) {
+                clock.restart();
+                canvas->camera(pos+QPointF(35*std::sin(.22*i),25*std::cos(.19*i))/scale,
+                               scale*(1+.12*std::sin(.15*i)));
+                target.drawAndWait();
+                if (i>=0) times.push_back(clock.nsecsElapsed()/1e6);
+            }
+            std::sort(times.begin(),times.end());
+            printf("%s center %.7f %.7f scale %.2f pixels %d first_ms %.3f p50_ms %.3f p95_ms %.3f bytes %llu delta %llu\n",
+                   qPrintable(name), pos.x(), pos.y(), scale, filled, first, times[29], times[56],
+                   bytes, canvas->uploadedBytes()-bytes);
+        }
+        easydrc::view::LayerCache cache;
+        cache.reset(input,true);
+        size_t patches=0, adaptive=0;
+        for (const auto& [ref,mesh] : cache.meshes) {
+            patches += mesh.curves.size()/3;
+            adaptive += mesh.adaptive;
+        }
+        EXPECT_GT(patches,0u);
+        printf("%s patches %zu adaptive_meshes %zu\n", board, patches, adaptive);
+    }
+}
 
 int roleFor(const QAbstractItemModel* model, const QByteArray& name) {
     const auto roles = model->roleNames();

@@ -36,6 +36,7 @@ namespace Odb::Lib::FileModel::Design
 
 		const ComponentsFile& GetComponentsFile() const;
 		const FeaturesFile& GetFeaturesFile() const;
+		void ReleaseFeatureRecords() { m_featuresFile.ReleaseFeatureRecords(); }
 		const AttrListFile& GetAttrListFile() const;
 		const ToolsFile& GetToolsFile() const;
 

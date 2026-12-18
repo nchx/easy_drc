@@ -1,4 +1,6 @@
 #include "layer_cache.hpp"
+#include "surface_compiler.hpp"
+#include "mesh_blocks.hpp"
 #include "db/feature_bounds.hpp"
 
 #include <dbPolygonGenerators.h>
@@ -9,11 +11,7 @@
 #include <limits>
 
 namespace easydrc::view {
-namespace {
-constexpr double pi = 3.14159265358979323846;
-double mm(db::Coord coord) { return db::coord_to_mm(coord); }
-
-void appendMesh(Mesh& mesh, const db::Polygon& polygon, double ox, double oy) {
+void appendMesh(Mesh& mesh, const db::Polygon& polygon, double ox, double oy, double unit) {
     ::db::SimplePolygonContainer parts;
     // Source contours retain their winding. The sweep needs clockwise hulls
     // and counterclockwise holes, even when the source uses the same winding.
@@ -25,11 +23,15 @@ void appendMesh(Mesh& mesh, const db::Polygon& polygon, double ox, double oy) {
     for (const auto& part : parts.polygons()) {
         const auto base = static_cast<uint32_t>(mesh.vertices.size());
         for (auto it = part.begin_hull(); it != part.end_hull(); ++it)
-            mesh.vertices.push_back({float(mm((*it).x()) - ox), float(mm((*it).y()) - oy)});
+            mesh.vertices.push_back({float((*it).x()*unit - ox), float((*it).y()*unit - oy)});
         for (auto i = base + 2; i < mesh.vertices.size(); ++i)
             mesh.indices.insert(mesh.indices.end(), {base, i - 1, i});
     }
 }
+
+namespace {
+constexpr double pi = db::kPi;
+double mm(db::Coord coord) { return db::coord_to_mm(coord); }
 
 std::vector<db::Polygon> artwork(const std::vector<db::SymbolDefinition::Exposure>& exposures) {
     if (exposures.size() == 1 && exposures.front().outline && exposures.front().polarity == db::Polarity::Positive)
@@ -58,7 +60,7 @@ PageKey pageAt(db::Point p, db::EntityRef mesh = {}) {
 }
 
 LayerInput readLayer(const db::ReadView& view, db::EntityId step, const std::string& layer,
-                     const std::set<db::EntityRef>* changes) {
+                     const std::set<db::EntityRef>* changes, bool geometryOnly) {
     LayerInput input;
     input.root = step;
     const auto layerId = view.layer_id(layer);
@@ -66,6 +68,7 @@ LayerInput readLayer(const db::ReadView& view, db::EntityId step, const std::str
         input.negative = definition->polarity == db::Polarity::Negative;
 
     const auto collect = [&](db::EntityRef ref) {
+        if (geometryOnly && input.objects.count(ref)) return;
         db::EntityId symbol;
         const db::FeatureHeader* header = nullptr;
         if (ref.type == db::EntityType::LineStroke) {
@@ -87,10 +90,52 @@ LayerInput readLayer(const db::ReadView& view, db::EntityId step, const std::str
             if (const auto* surface = view.find<db::Surface>(ref.id))
                 header = &surface->header;
         }
-        if (!header || input.objects.count(ref) ||
+        if (!header || (!geometryOnly && input.objects.count(ref)) ||
             (header->layer_id.valid() ? header->layer_id != layerId : header->layer != layer))
             return;
-        if (auto value = view.store().copy_payload(ref.id, ref.type))
+        if (geometryOnly) {
+            // Avoid copying source paths, fingerprints and net metadata into the
+            // 2D snapshot. Preserve placement identity and exposure ordering.
+            auto& value=input.objects.try_emplace(ref).first->second;
+            auto copyHeader=[&](db::FeatureHeader& out) {
+                out.id=ref.id;
+                out.type=ref.type;
+                out.definition_id=header->definition_id;
+                out.layer_id=header->layer_id;
+                out.draw_order=header->draw_order;
+                out.polarity=header->polarity;
+            };
+            if (ref.type==db::EntityType::LineStroke) {
+                auto& out=std::get<db::LineStroke>(value);
+                const auto& src=*view.find<db::LineStroke>(ref.id);
+                copyHeader(out.header);
+                out.seg=src.seg;
+                out.width_mm=src.width_mm;
+                out.symbol_id=symbol;
+            } else if (ref.type==db::EntityType::ArcStroke) {
+                auto& out=value.emplace<db::ArcStroke>();
+                const auto& src=*view.find<db::ArcStroke>(ref.id);
+                copyHeader(out.header);
+                out.arc=src.arc;
+                out.width_mm=src.width_mm;
+                out.symbol_id=symbol;
+            } else if (ref.type==db::EntityType::Flash) {
+                auto& out=value.emplace<db::Flash>();
+                const auto& src=*view.find<db::Flash>(ref.id);
+                copyHeader(out.header);
+                out.location=src.location;
+                out.rotation_deg=src.rotation_deg;
+                out.mirror=src.mirror;
+                out.scale=src.scale;
+                out.symbol_id=symbol;
+            } else {
+                auto& out=value.emplace<db::Surface>();
+                const auto& src=*view.find<db::Surface>(ref.id);
+                copyHeader(out.header);
+                out.role=src.role;
+                out.outline=src.outline;
+            }
+        } else if (auto value = view.store().copy_payload(ref.id, ref.type))
             input.objects.try_emplace(ref, std::move(*value));
         if (symbol.valid() && !input.symbols.count(symbol))
             if (const auto* definition = view.find<db::SymbolDefinition>(symbol))
@@ -115,10 +160,12 @@ LayerInput readLayer(const db::ReadView& view, db::EntityId step, const std::str
             queue.pop_back();
             if (!collected.insert(definition).second)
                 continue;
-            if (auto refs = view.by_layer(definition, layer))
-                for (auto ref : *refs) collect(ref);
-            if (auto refs = view.by_layer(definition, layerId))
-                for (auto ref : *refs) collect(ref);
+            const auto* named=view.by_layer(definition,layer);
+            const auto* indexed=view.by_layer(definition,layerId);
+            if (named) for (auto ref : *named) collect(ref);
+            // Matching names and IDs normally index exactly the same ordered list.
+            if (indexed && (!geometryOnly || !named || *named!=*indexed))
+                for (auto ref : *indexed) collect(ref);
             if (const auto* ids = view.instances_of(definition)) {
                 for (auto id : *ids) {
                     const auto* instance = view.find<db::StepInstance>(id);
@@ -149,8 +196,12 @@ LayerInput readLayer(const db::ReadView& view, db::EntityId step, const std::str
     return input;
 }
 
-void LayerCache::reset(const LayerInput& input) {
+void LayerCache::reset(const LayerInput& input, bool analytic, bool partition, bool compact, bool fast) {
     *this = LayerCache{};
+    initializing_ = compact;
+    compact_ = compact && analytic;
+    analytic_ = analytic;
+    partition_ = partition;
     negativeFilm = input.negative;
     steps_ = input.steps;
     uint64_t occurrence = 0;
@@ -171,8 +222,13 @@ void LayerCache::reset(const LayerInput& input) {
         }
     };
     place(input.root);
-    for (const auto& entry : input.objects)
-        put(input, entry.first);
+    bulk_=fast && input.children.empty();
+    for (const auto& entry : input.objects) {
+        if (!bulk_) put(input,entry.first);
+        else if (db::header_of(entry.second).definition_id==input.root)
+            put(input,{entry.first,0},path,&entry.second);
+    }
+    bulk_=false;
     if (negativeFilm) {
         db::EntityRef ref{db::EntityType::StepDefinition, input.root};
         if (input.profileComplete && !input.profiles.empty()) {
@@ -201,6 +257,20 @@ void LayerCache::reset(const LayerInput& input) {
             diagnostics[ref] = "Negative film requires a complete step profile";
         }
     }
+    initializing_=false;
+    if (compact) {
+        for (auto& [key,page] : pages) {
+            page.instances.shrink_to_fit();
+            page.slotBounds.shrink_to_fit();
+        }
+        for (auto& [key,m] : meshes) {
+            m.vertices.shrink_to_fit();
+            m.indices.shrink_to_fit();
+            m.curves.shrink_to_fit();
+            m.interiorBlocks.shrink_to_fit();
+            m.curveBlocks.shrink_to_fit();
+        }
+    }
 }
 
 void LayerCache::freeSlot(const Span& span) {
@@ -216,6 +286,7 @@ void LayerCache::freeSlot(const Span& span) {
 void LayerCache::erase(db::EntityRef ref) {
     diagnostics.erase(ref);
     surfaceOutlines_.erase(ref);
+    sweeps_.erase(ref);
     auto it = spans_.lower_bound({ref, 0});
     while (it != spans_.end() && it->first.first == ref) {
         const auto current = it++;
@@ -235,7 +306,7 @@ void LayerCache::erase(Feature feature) {
 
 void LayerCache::assign(Feature feature, const PageKey& key, const Instance& data,
                         int64_t ordinal, Exposure exposure, const db::Box& box) {
-    auto it = spans_.find(feature);
+    auto it = bulk_ ? spans_.end() : spans_.find(feature);
     if (it != spans_.end() && !(key < it->second.page) && !(it->second.page < key)) {
         auto& span = it->second;
         auto& page = pages.at(key);
@@ -271,9 +342,12 @@ void LayerCache::assign(Feature feature, const PageKey& key, const Instance& dat
         page.instances[slot] = data;
         page.slotBounds[slot] = box;
     }
-    page.dirty.insert(slot);
+    // New GPU pages always receive a full upload, including after device loss.
+    if (!initializing_) page.dirty.insert(slot);
     page.boundsDirty = true;
-    spans_.emplace(feature, Span{key, slot, ordinal, feature.second, feature.first, exposure});
+    const Span span{key, slot, ordinal, feature.second, feature.first, exposure};
+    if (bulk_) spans_.emplace_hint(spans_.end(),feature,span); // sorted by EntityRef
+    else spans_.emplace(feature,span);
     orderDirty_ = true;
 }
 
@@ -298,11 +372,10 @@ bool LayerCache::put(const LayerInput& input, db::EntityRef ref) {
     return !kept.empty();
 }
 
-bool LayerCache::put(const LayerInput& input, Feature feature, const std::vector<db::PlacementRef>& path) {
+bool LayerCache::put(const LayerInput& input, Feature feature, const std::vector<db::PlacementRef>& path,
+                     const db::EntityPayload* known) {
     const auto ref = feature.first;
-    const auto entry = input.objects.find(ref);
-    if (entry == input.objects.end()) return false;
-    const auto& payload = entry->second;
+    const auto& payload = known ? *known : input.objects.at(ref);
     const auto symbolFor = [&](db::EntityId id) -> const db::SymbolDefinition* {
         const auto it = input.symbols.find(id);
         return it == input.symbols.end() ? nullptr : &it->second;
@@ -458,8 +531,11 @@ bool LayerCache::put(const LayerInput& input, Feature feature, const std::vector
         Mesh mesh;
         if (surface) {
             surfaceOutlines_[ref] = surface->outline;
-            for (const auto& poly : surface->outline->polygons())
-                appendMesh(mesh, poly, mm(localAnchor.x()), mm(localAnchor.y()));
+            if (analytic_)
+                mesh = compileSurface(*surface->outline, db::kOutlineToleranceMm,bulk_);
+            else
+                for (const auto& poly : surface->outline->polygons())
+                    appendMesh(mesh, poly, mm(localAnchor.x()), mm(localAnchor.y()));
         } else if (line || arc) {
             const auto brush = symbol->shape == db::SymbolDefinition::Shape::Rectangle
                 ? std::vector<db::Polygon>{db::Polygon(db::symbol_bounds(*symbol))}
@@ -468,18 +544,14 @@ bool LayerCache::put(const LayerInput& input, Feature feature, const std::vector
                 for (const auto& poly : brush)
                     appendMesh(mesh, ::db::minkowski_sum(poly, line->seg), mm(localAnchor.x()), mm(localAnchor.y()));
             } else {
-                ::db::Region swept;
-                const auto points = db::tessellate_arc(arc->arc, db::kOutlineToleranceMm);
-                for (size_t i = 1; i < points.size(); ++i)
-                    for (const auto& poly : brush)
-                        swept.insert(::db::minkowski_sum(poly, db::Edge(points[i-1], points[i])));
-                for (auto it = swept.begin_merged(); !it.at_end(); ++it)
-                    appendMesh(mesh, *it, mm(localAnchor.x()), mm(localAnchor.y()));
+                if (analytic_) sweeps_[ref] = {arc->arc, brush};
+                mesh = sweepArc(arc->arc, brush, db::kOutlineToleranceMm);
             }
         } else {
             for (const auto& poly : artwork(symbol->exposures))
                 appendMesh(mesh, poly, 0, 0);
         }
+        if (partition_ && (surface || arc)) partitionMesh(mesh);
         meshes[meshRef] = std::move(mesh);
         dirtyMeshes.insert(meshRef);
     }
@@ -489,10 +561,117 @@ bool LayerCache::put(const LayerInput& input, Feature feature, const std::vector
     return true;
 }
 
+uint64_t LayerCache::meshBytes() const {
+    uint64_t bytes=0;
+    for (const auto* map : {&meshes,&unpackedMeshes_}) {
+        for (const auto& entry : *map) {
+            const auto& m=entry.second;
+            bytes+=m.vertices.capacity()*sizeof(Vertex)+m.indices.capacity()*sizeof(uint32_t)
+                   +m.curves.capacity()*sizeof(CurveVertex)
+                   +(m.curveBlocks.capacity()+m.interiorBlocks.capacity())*sizeof(MeshBlock);
+        }
+    }
+    return bytes;
+}
+
+void LayerCache::batchSmallSurfaces() {
+    if (meshes.size()<64 || !unpackedPages_.empty()) return;
+    draws();
+    auto eligible=[&](const Draw& d) {
+        if (d.page.mesh.type!=db::EntityType::Surface || d.count!=1 || d.first!=0) return false;
+        const auto& page=pages.at(d.page);
+        const auto& inst=page.instances.front();
+        const auto& mesh=meshes.at(d.page.mesh);
+        return page.instances.size()==1 && inst.bx==1 && !inst.mirror && inst.angle==0 &&
+               !mesh.adaptive && !mesh.empty() && mesh.indices.size()+mesh.curves.size()<=384;
+    };
+    // Only unique, untransformed placements can bake their page-local offset.
+    // Multiple occurrences may otherwise share the same mesh across pages.
+    if (!steps_.empty()) return;
+    std::vector<Draw> packed;
+    packed.reserve(draws_.size());
+    for (size_t i=0;i<draws_.size();) {
+        const auto first=draws_[i];
+        size_t end=i+1;
+        if (eligible(first)) {
+            while (end<draws_.size() && end-i<256) {
+                const auto& d=draws_[end];
+                if (d.exposure!=first.exposure || d.page.tileX!=first.page.tileX ||
+                    d.page.tileY!=first.page.tileY || !eligible(d)) break;
+                ++end;
+            }
+        }
+        if (end-i<4) {
+            packed.insert(packed.end(),draws_.begin()+i,draws_.begin()+end);
+            i=end;
+            continue;
+        }
+        Mesh combined;
+        db::Box bounds;
+        for (;i<end;++i) {
+            const auto key=draws_[i].page;
+            auto& page=pages.at(key);
+            auto& mesh=meshes.at(key.mesh);
+            const auto& inst=page.instances.front();
+            bounds+=pageBounds(page);
+            auto bake=[&](Vertex v) { return Vertex{v[0]+inst.ax,v[1]+inst.ay}; };
+            const auto offset=uint32_t(combined.vertices.size());
+            for (auto v : mesh.vertices) combined.vertices.push_back(bake(v));
+            for (auto idx : mesh.indices) combined.indices.push_back(idx+offset);
+            for (auto v : mesh.curves) {
+                v.position=bake(v.position);
+                combined.curves.push_back(v);
+            }
+            unpackedPages_.insert(pages.extract(key));
+            if (compact_) meshes.erase(key.mesh);
+            else unpackedMeshes_.insert(meshes.extract(key.mesh));
+            dirtyMeshes.erase(key.mesh);
+        }
+        combined.vertices.shrink_to_fit();
+        combined.indices.shrink_to_fit();
+        combined.curves.shrink_to_fit();
+        partitionMesh(combined);
+        auto& batch=pages[first.page];
+        Instance identity;
+        identity.kind=Kind::Mesh;
+        identity.bx=1;
+        batch.instances.push_back(identity);
+        batch.slotBounds.push_back(bounds);
+        batch.dirty.insert(0);
+        meshes.emplace(first.page.mesh,std::move(combined));
+        dirtyMeshes.insert(first.page.mesh);
+        packed.push_back(first);
+    }
+    draws_.swap(packed);
+}
+
 void LayerCache::update(const LayerInput& input, const std::set<db::EntityRef>& changed) {
+    if (!unpackedPages_.empty()) {
+        for (auto& [key,page] : unpackedPages_) {
+            if (compact_) {
+                // Only static analytic surfaces enter a batch. Recreate original
+                // local coordinates from the outline, never by subtracting floats.
+                auto mesh=compileSurface(*surfaceOutlines_.at(key.mesh),db::kOutlineToleranceMm);
+                if (partition_) partitionMesh(mesh);
+                meshes.insert_or_assign(key.mesh,std::move(mesh));
+                dirtyMeshes.insert(key.mesh);
+            }
+            page.dirty.insert(0);
+            pages.insert_or_assign(key,std::move(page));
+        }
+        for (auto& [ref,mesh] : unpackedMeshes_) {
+            meshes.insert_or_assign(ref,std::move(mesh));
+            dirtyMeshes.insert(ref);
+        }
+        unpackedPages_.clear();
+        unpackedMeshes_.clear();
+        compact_=false; // retain editable originals after the first edit
+        orderDirty_=true;
+    }
     // Local sweep geometry may change while its placed mesh keeps the same identity.
     for (const auto& item : input.objects)
         if (item.first.type == db::EntityType::LineStroke || item.first.type == db::EntityType::ArcStroke) {
+            sweeps_.erase(item.first);
             if (meshes.erase(item.first)) dirtyMeshes.insert(item.first);
         }
     for (auto symbol : input.changedSymbols) {
@@ -512,6 +691,31 @@ void LayerCache::update(const LayerInput& input, const std::set<db::EntityRef>& 
             if (issue) diagnostics.insert(std::move(issue));
         }
     }
+}
+
+std::function<Mesh()> LayerCache::refinement(db::EntityRef ref, double pixelsPerMm) const {
+    auto it = meshes.find(ref);
+    if (it == meshes.end() || !it->second.adaptive || !(pixelsPerMm > 0)) return {};
+    // Keep the finest visited level until geometry changes. No churn at a zoom boundary.
+    const double level = std::exp2(std::ceil(std::log2(pixelsPerMm)));
+    const auto sweep = sweeps_.find(ref);
+    const double floor = sweep != sweeps_.end() ? db::kQ_MM/2 : 1e-7;
+    const double tolerance = std::max(floor, 0.25/level);
+    if (tolerance >= it->second.tolerance) return {};
+    const bool partition = partition_;
+    const auto outline = sweep == sweeps_.end() ? surfaceOutlines_.at(ref) : db::Outline{};
+    return [outline, source = outline ? Sweep{} : sweep->second, tolerance, partition] {
+        auto mesh = outline ? compileSurface(*outline, tolerance) : sweepArc(source.arc, source.brush, tolerance);
+        if (partition) partitionMesh(mesh);
+        return mesh;
+    };
+}
+
+void LayerCache::install(db::EntityRef ref, Mesh result) {
+    auto it = meshes.find(ref);
+    if (it == meshes.end() || !it->second.adaptive || result.tolerance >= it->second.tolerance) return;
+    it->second = std::move(result);
+    dirtyMeshes.insert(ref);
 }
 
 db::Box LayerCache::pageBounds(Page& page) {

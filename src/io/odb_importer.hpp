@@ -24,6 +24,8 @@ namespace easydrc::io {
 // 取消检查：返回 true 时停止解析并丢弃临时构建器，文档不变。
 using CancelCheck = std::function<bool()>;
 
+enum class ParserLifetime { ReleaseConverted, KeepUntilCommit };
+
 // 单文件/单项解析结果（逐项检测是否解析成功）
 struct ParseItem {
     std::string file; // 相对文件路径（如 steps/pcb/layers/top/features）
@@ -64,14 +66,16 @@ ImportResult import_odb_directory(easydrc::db::PcbDocument& doc,
                                   const std::filesystem::path& root,
                                   const std::string& operator_id = "importer",
                                   CancelCheck cancelled = {},
-                                  const std::filesystem::path& temporary_fallback = {});
+                                  const std::filesystem::path& temporary_fallback = {},
+                                  ParserLifetime lifetime = ParserLifetime::ReleaseConverted);
 
 // 从单文件归档导入（.tgz/.tar.gz/.zip/.Z；受控解包到临时目录后导入）。
 ImportResult import_odb_archive(easydrc::db::PcbDocument& doc,
                                 const std::filesystem::path& archive,
                                 const std::string& operator_id = "importer",
                                 CancelCheck cancelled = {},
-                                const std::filesystem::path& temporary_fallback = {});
+                                const std::filesystem::path& temporary_fallback = {},
+                                ParserLifetime lifetime = ParserLifetime::ReleaseConverted);
 
 } // namespace easydrc::io
 
