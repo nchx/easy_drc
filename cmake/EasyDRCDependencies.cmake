@@ -16,6 +16,7 @@ find_package(protobuf CONFIG REQUIRED)
 find_package(ZLIB REQUIRED)
 include("${CMAKE_CURRENT_LIST_DIR}/EasyDRCLibArchive.cmake")
 
+find_package(Taskflow CONFIG REQUIRED)
 find_package(KLayout CONFIG REQUIRED)
 find_package(OpenCASCADE CONFIG REQUIRED)
 

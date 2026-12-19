@@ -326,6 +326,8 @@ Material resolve(const ReadView &v, EntityId step, EntityId layer, const Job &jo
             }
             if (o.shape.empty())
                 continue;
+            if (r.type == EntityType::Surface)
+                o.outline = v.find<Surface>(r.id)->outline;
             o.net = net_of(v, r, h);
             o.smd = smd(h);
             o.box = o.shape.bbox();

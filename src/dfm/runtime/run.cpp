@@ -1,5 +1,14 @@
 #include "dfm/plan/plan.hpp"
+#include "scheduler.hpp"
 #include <chrono>
+#include <mutex>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+#include <iomanip>
 #include <numeric>
 #include <sstream>
 namespace easydrc::dfm {
@@ -40,91 +49,176 @@ struct Missing {
 };
 struct Cache {
     Material material;
-    size_t stat = 0;
-    kl::Region copper;
-    size_t mergeStat = 0;
-    bool merged = false;
+    bool empty = true; // objects are released before parallel results are submitted
+    size_t stat = 0;   // resolve_material follows features, zero means unresolved
+    struct Output {
+        const Entry *entry;
+        Stat stat;
+        std::vector<Finding> findings;
+        std::exception_ptr error;
+    };
+    std::vector<Output> outputs;
+    std::exception_ptr prepareError;
 };
-using Key = std::pair<EntityId, EntityId>;
+// The plan groups tasks by step and source. A single cache is sufficient
+// even when SMD and copper checks are interleaved on the same layer.
+bool sameLayer(const Task &a, const Task &b) {
+    return a.step == b.step && a.source == b.source;
+}
+
+unsigned layerCapacity(unsigned requested, unsigned workers, unsigned bands) {
+    unsigned slots = std::min({requested, workers, maxLayerSlots});
+#ifdef _WIN32
+    MEMORYSTATUSEX memory{sizeof(MEMORYSTATUSEX)};
+    if (!GlobalMemoryStatusEx(&memory))
+        return 1;
+    // Leave half of available physical RAM for the rest of the process and OS.
+    constexpr auto bandBytes = 384ull * 1024 * 1024;
+    slots = std::min(slots, unsigned(memory.ullAvailPhys / 2 / bandBytes / bands));
+#else
+    slots = std::min(slots, 2u / bands);
+#endif
+    return std::max(1u, slots);
+}
+
 struct Runner {
     const ReadView &view;
     const Job &job;
     Record &out;
-    std::map<Key, Cache> cache;
-    std::map<Key, size_t> last;
+    const std::vector<Task> &tasks;
+    std::vector<Stat> &stats;
+    std::shared_ptr<Scheduler> scheduler;
+    bool preparing = false;
+    Cache cache;
     std::map<size_t, uint64_t> consumed;
     std::map<EntityId, size_t> drillSources;
     size_t index = 0, total = 0;
     uint64_t sequence = 0;
     Stat &start(const Entry &e, const LayerResult &l, std::string op, uint64_t n) {
         check(job);
-        if (job.progress)
+        if (!preparing && job.progress)
             job.progress({lookup(e.id)->name + " · " + l.step + (l.layer.empty() ? "" : " / " + l.layer) + " · " + op,
                           index, total});
         check(job);
-        out.stats.push_back({op, l.step, l.layer, n, 0, 0, {e.key}});
-        return out.stats.back();
+        stats.push_back({op, l.step, l.layer, n, 0, 0, {e.key}});
+        return stats.back();
     }
     const Material &get(const Entry &e, const LayerResult &l, const LayerDefinition &layer) {
-        Key key{l.stepId, layer.header.id};
-        auto [it, inserted] = cache.try_emplace(key);
-        auto &c = it->second;
-        if (inserted) {
-            auto refs = view.by_layer(key.first, key.second);
-            auto &src = start(e, l, "features@1", refs ? refs->size() : 0);
-            src.layer = layer.name;
-            src.output = src.input;
-            c.stat = out.stats.size();
-            auto &stat = start(e, l, "resolve_material@1", src.output);
-            stat.layer = layer.name;
+        auto &c = cache;
+        if (!c.stat) {
+            auto refs = view.by_layer(l.stepId, layer.header.id);
+            const auto count = refs ? refs->size() : 0;
+            start(e, l, "features@1", count).output = count;
+            auto &stat = start(e, l, "resolve_material@1", count);
+            c.stat = stats.size() - 1;
             auto begin = Clock::now();
-            auto &missing = view.find<StepDefinition>(key.first)->incomplete_layers;
+            auto &missing = view.find<StepDefinition>(l.stepId)->incomplete_layers;
             try {
                 if (std::find(missing.begin(), missing.end(), layer.name) != missing.end())
                     c.material.issue = "图层导入不完整";
                 else
-                    c.material = resolve(view, key.first, key.second, job);
+                    c.material = resolve(view, l.stepId, layer.header.id, job);
             } catch (const std::exception &x) {
                 c.material.issue = x.what();
             }
+            c.empty = c.material.objects.empty();
             stat.output = c.material.objects.size();
             stat.ms = elapsed(begin);
             stat.error = c.material.issue;
-        } else {
+        } else if (stats[c.stat].consumers.front() != e.key) {
             for (auto i : {c.stat - 1, c.stat})
-                out.stats[i].consumers.push_back(e.key);
+                stats[i].consumers.push_back(e.key);
         }
         if (!c.material.issue.empty())
             throw Missing{layer.name + " " + c.material.issue, c.material.source};
         return c.material;
     }
-    const kl::Region &merged(const Entry &e, const LayerResult &l, const Material &material) {
-        Key key{l.stepId, l.layerId};
-        auto &c = cache.at(key);
-        if (!c.merged) {
-            auto &merge = start(e, l, "merge@1", material.objects.size());
-            auto begin = Clock::now();
-            kl::Region copper;
-            for (auto &o : material.objects) {
-                check(job);
-                for (auto it = o.shape.begin(); !it.at_end(); ++it)
-                    copper.insert(*it);
+    // bind() sorts by step and source layer. Compute the layer once and commit
+    // results later in binding order, including intervening SMD checks.
+    Cache::Output &copperResult(const Task &t, const Entry &e, const LayerResult &l, const Material &m) {
+        auto &c = cache;
+        if (c.prepareError)
+            std::rethrow_exception(c.prepareError);
+        if (c.outputs.empty()) {
+            try {
+                std::vector<std::string> consumers;
+                for (size_t i = index; i < total; ++i) {
+                    auto &next = tasks[i];
+                    if (!sameLayer(next, t))
+                        break;
+                    if (next.definition->coverage != Coverage::Layer)
+                        continue;
+                    auto &entry = out.rules[next.rule].entry;
+                    consumers.push_back(entry.key);
+                    c.outputs.push_back(
+                        {&entry, {next.definition->program.back(), l.step, l.layer, 0, 0, 0, {entry.key}}});
+                }
+                auto &merge = start(e, l, "merge@1", m.objects.size());
+                merge.consumers = consumers;
+                auto begin = Clock::now();
+                kl::Region copper;
+                for (auto &o : m.objects) {
+                    check(job);
+                    for (auto it = o.shape.begin(); !it.at_end(); ++it)
+                        copper.insert(*it);
+                }
+                // Copper meeting at a corner remains a single island.
+                copper.merge(false);
+                merge.output = copper.count();
+                merge.ms = elapsed(begin);
+                auto &edges = start(e, l, "source_edges@1", m.objects.size());
+                edges.consumers = consumers;
+                begin = Clock::now();
+                SourceEdges sources(m, job);
+                edges.output = sources.edges.size();
+                edges.ms = elapsed(begin);
+                if (!scheduler)
+                    scheduler = std::make_shared<Scheduler>(job.gap.workers);
+                // KLayout uses lazy internal caches. Clone before dispatch, never
+                // access the same Region concurrently from two checks.
+                std::vector<kl::Region> copies;
+                if (scheduler->workers() > 1)
+                    copies.assign(c.outputs.size() - 1, copper);
+                if (!preparing && job.progress) {
+                    std::string stage = l.step + " / " + l.layer;
+                    for (auto &o : c.outputs)
+                        stage += " · " + lookup(o.entry->id)->name;
+                    job.progress({stage, index, total});
+                }
+                scheduler->parallel(c.outputs.size(), [&](size_t i) {
+                    auto &o = c.outputs[i];
+                    auto started = Clock::now();
+                    try {
+                        check(job);
+                        CopperInput input{i && !copies.empty() ? copies[i - 1] : copper, m, sources, *scheduler};
+                        auto emitFinding = [&](Finding f) {
+                            check(job);
+                            if (o.findings.size() >= o.entry->budget)
+                                throw Budget{};
+                            o.findings.push_back(std::move(f));
+                        };
+                        if (o.stat.op == "minimum_gap@1")
+                            gaps(input, *o.entry, GapScope::BetweenIslands, job, o.stat, emitFinding);
+                        else if (o.stat.op == "minimum_notch@1")
+                            gaps(input, *o.entry, GapScope::WithinIsland, job, o.stat, emitFinding);
+                        else if (o.stat.op == "minimum_width@1")
+                            widths(input, *o.entry, job, o.stat, emitFinding);
+                        else
+                            throw std::logic_error("Unknown copper operator");
+                    } catch (...) {
+                        o.error = std::current_exception();
+                    }
+                    o.stat.ms = elapsed(started);
+                });
+            } catch (...) {
+                c.prepareError = std::current_exception();
+                throw;
             }
-            check(job);
-            // Joined-at-a-corner copper is one region. Both minimum-gap and
-            // minimum-width consume this same maximum-coherence extraction.
-            copper.merge(false);
-            check(job);
-            for (auto it = copper.begin(); !it.at_end(); ++it)
-                ++merge.output;
-            merge.ms = elapsed(begin);
-            c.copper = std::move(copper);
-            c.mergeStat = out.stats.size() - 1;
-            c.merged = true;
-        } else {
-            out.stats[c.mergeStat].consumers.push_back(e.key);
         }
-        return c.copper;
+        for (auto &o : c.outputs)
+            if (o.entry == &e)
+                return o;
+        throw std::logic_error("Missing copper operator result");
     }
     void run(const Task &t) {
         auto &r = out.rules[t.rule];
@@ -178,7 +272,7 @@ struct Runner {
                          !u.get(Status::Skipped) && !u.get(Status::Unknown);
         };
         auto begin = Clock::now();
-        size_t first = out.stats.size();
+        size_t first = stats.size();
         try {
             check(job);
             if (program.front() == "drills@1") {
@@ -187,11 +281,11 @@ struct Runner {
                     throw Missing{"加工记录不完整"};
                 u.known = true;
                 u.planned = ids ? ids->size() : 0;
-                auto [node, fresh] = drillSources.emplace(l.stepId, out.stats.size());
+                auto [node, fresh] = drillSources.emplace(l.stepId, stats.size());
                 if (fresh)
                     start(e, l, program.front(), u.planned).output = u.planned;
                 else
-                    out.stats[node->second].consumers.push_back(e.key);
+                    stats[node->second].consumers.push_back(e.key);
                 bool round = program[1] == "select_round@1";
                 if (round)
                     start(e, l, program[1], u.planned);
@@ -217,7 +311,7 @@ struct Runner {
                                 f.value = finishedDiameter(d);
                                 f.a = src;
                                 f.line = false;
-                                ++out.stats[out.stats.size() - 2].output;
+                                ++stats[stats.size() - 2].output;
                             } else {
                                 f = distance(hole(d), board, true, job);
                                 f.a.ref = src.ref;
@@ -233,85 +327,59 @@ struct Runner {
                 stat.ms = elapsed(begin);
             } else {
                 auto &m = get(e, l, *t.source);
-                if (program.back() == "minimum_gap@1") {
-                    if (m.objects.empty()) {
+                if (r.coverage == Coverage::Layer) {
+                    if (cache.empty) {
                         finish(Status::Empty);
                         return;
                     }
-                    auto &copper = merged(e, l, m);
-                    auto &stat = start(e, l, program.back(), 0);
-                    begin = Clock::now();
-                    double margin = errorDbu + 2;
-                    l.search = std::ceil(e.bands.green + margin) + 1;
-                    gaps(copper, m, e.bands.green + margin, job, stat, [&](Finding x) {
+                    bool width = program.back() == "minimum_width@1";
+                    l.search = width ? std::ceil(e.bands.green) : gapSearch(e.bands);
+                    auto &output = copperResult(t, e, l, m);
+                    stats.push_back(std::move(output.stat));
+                    for (auto &f : output.findings) {
                         spend();
-                        submit(std::move(x));
-                    });
-                    stat.ms = elapsed(begin);
-                    if (!l.minimum)
+                        submit(std::move(f));
+                    }
+                    if (output.error)
+                        std::rethrow_exception(output.error);
+                    if (!l.minimum && (!width || (e.failurePercent == 0 && e.checkNecks)))
                         l.lower = e.bands.green;
                     finish(l.grades[0] ? Status::Fail : Status::Pass);
                     return;
                 }
-                if (program.back() == "minimum_width@1") {
-                    if (m.objects.empty()) {
-                        finish(Status::Empty);
-                        return;
-                    }
-                    auto &copper = merged(e, l, m);
-                    auto &stat = start(e, l, program.back(), 0);
-                    begin = Clock::now();
-                    l.search = std::ceil(e.bands.green);
-                    widths(copper, m, e, job, stat, [&](Finding x) {
-                        spend();
-                        submit(std::move(x));
-                    });
-                    stat.ms = elapsed(begin);
-                    if (!l.minimum && e.failurePercent == 0 && e.checkNecks)
-                        l.lower = e.bands.green;
-                    finish(l.grades[0] ? Status::Fail : Status::Pass);
-                    return;
-                }
-                bool same = program[2] == "select_smd@1";
-                auto &target = same ? m : get(e, l, *t.target);
-                std::vector<const Object *> a, b;
+                std::vector<const Object *> pads;
                 for (auto &o : m.objects) {
-                    if (same && o.smd < 0)
+                    if (o.smd < 0)
                         throw Missing{"无法解析 .smd 属性", o.evidence};
-                    if (!same || o.smd)
-                        a.push_back(&o);
+                    if (o.smd)
+                        pads.push_back(&o);
                 }
-                if (same) {
-                    b = a;
-                    start(e, l, program[2], m.objects.size()).output = a.size();
-                } else
-                    for (auto &o : target.objects)
-                        if (e.mask || o.evidence.ref.type == EntityType::Flash)
-                            b.push_back(&o);
-                u.planned = same ? a.size() * (a.size() ? a.size() - 1 : 0) / 2 : a.size() * b.size();
+                start(e, l, program[2], m.objects.size()).output = pads.size();
+                u.planned = pads.empty() ? 0 : pads.size() * (pads.size() - 1) / 2;
                 u.known = true;
-                auto &pairs = start(e, l, program[program.size() - 2], a.size() + (same ? 0 : b.size()));
+                auto &pairs = start(e, l, program[program.size() - 2], pads.size());
                 pairs.output = u.planned;
                 begin = Clock::now();
                 std::vector<std::pair<Box, size_t>> boxes;
-                for (size_t j = 0; j < b.size(); ++j)
-                    boxes.emplace_back(b[j]->box, j);
+                boxes.reserve(pads.size());
+                for (size_t j = 0; j < pads.size(); ++j)
+                    boxes.emplace_back(pads[j]->box, j);
                 Index tree(std::move(boxes));
                 pairs.ms = elapsed(begin);
                 auto &stat = start(e, l, program.back(), u.planned);
                 begin = Clock::now();
                 Coord margin = Coord(std::ceil(e.bands.green + errorDbu)) + 1;
                 l.search = margin;
-                for (size_t i = 0; i < a.size(); ++i) {
+                for (size_t i = 0; i < pads.size(); ++i) {
                     check(job);
-                    auto &x = *a[i];
+                    auto &x = *pads[i];
                     uint64_t hits = 0;
                     tree.query(x.box.enlarged(Vector(margin, margin)), [&](size_t j) {
-                        if (same && j <= i)
+                        if (j <= i)
                             return;
                         spend();
                         ++hits;
-                        auto &y = *b[j];
+                        auto &y = *pads[j];
                         auto f = distance(x.shape, y.shape, false, job);
                         f.a.ref = x.evidence.ref;
                         f.b.ref = y.evidence.ref;
@@ -320,7 +388,7 @@ struct Runner {
                         submit(std::move(f));
                         ++stat.output;
                     });
-                    auto skipped = (same ? b.size() - i - 1 : b.size()) - hits;
+                    auto skipped = pads.size() - i - 1 - hits;
                     u.add(Status::Pass, skipped);
                     if (skipped)
                         l.lower = e.bands.green;
@@ -350,9 +418,10 @@ struct Runner {
                 status = Status::Error;
                 msg = "几何计算异常";
             }
-            if (first < out.stats.size() && out.stats.back().error.empty()) {
-                out.stats.back().error = msg;
-                out.stats.back().ms = elapsed(begin);
+            if (first < stats.size() && stats.back().error.empty()) {
+                stats.back().error = msg;
+                if (stats.back().ms == 0)
+                    stats.back().ms = elapsed(begin);
             }
             diag("operator", msg, src);
             if (r.coverage == Coverage::Layer && l.grades[0])
@@ -360,21 +429,118 @@ struct Runner {
             finish(status);
         }
     }
-    void execute(const std::vector<Task> &tasks) {
-        total = tasks.size();
-        for (size_t i = 0; i < total; ++i)
-            for (auto layer : {tasks[i].source, tasks[i].target})
-                if (layer)
-                    last[{tasks[i].step->header.id, layer->header.id}] = i;
-        for (auto &t : tasks) {
-            run(t);
-            for (auto layer : {t.source, t.target})
-                if (layer) {
-                    Key key{t.step->header.id, layer->header.id};
-                    if (last[key] == index)
-                        cache.erase(key);
+    // The workers own all geometry. Only compact outputs survive until serial
+    // submission, which keeps numbering, budgets and diagnostics in plan order.
+    bool prepareLayers() {
+        if (total < 2 || job.maxLayers <= 1 || job.gap.workers == 1)
+            return false;
+        std::vector<size_t> starts;
+        unsigned weight = 0, maxWeight = 1;
+        for (size_t i = 0; i < total; ++i) {
+            auto &t = tasks[i];
+            if (t.definition->coverage != Coverage::Layer)
+                return false; // mixed plans also need the material during submission
+            if (!i || !sameLayer(t, tasks[i - 1])) {
+                starts.push_back(i);
+                weight = 0;
+            }
+            auto &e = out.rules[t.rule].entry;
+            weight += e.id == "R2D-001" ? 1 + (e.bands.red != e.bands.yellow) + (e.bands.yellow != e.bands.green) : 1;
+            maxWeight = std::max(maxWeight, weight);
+        }
+        if (starts.size() < 2)
+            return false;
+        scheduler = std::make_shared<Scheduler>(job.gap.workers);
+        const auto slots =
+            layerCapacity(std::min(job.maxLayers, unsigned(starts.size())), scheduler->workers(), maxWeight);
+        if (slots < 2)
+            return false;
+        out.layerSlots = slots;
+        struct Prepared {
+            std::vector<Stat> stats;
+            Cache cache;
+        };
+        // Give arcs extra weight for tessellation. Start stroke-heavy
+        // layers first, leaving short jobs to fill the tail. Never reorder output.
+        std::vector<size_t> order(starts.size()), cost(starts.size());
+        std::iota(order.begin(), order.end(), size_t{0});
+        for (auto n : order) {
+            auto &t = tasks[starts[n]];
+            check(job);
+            auto refs = view.by_layer(t.step->header.id, t.source->header.id);
+            if (!refs)
+                continue;
+            for (auto ref : *refs) {
+                check(job);
+                if (ref.type == EntityType::ArcStroke)
+                    cost[n] += 4;
+                else if (ref.type == EntityType::LineStroke) {
+                    auto line = view.find<LineStroke>(ref.id);
+                    if (line && !line->seg.is_degenerate())
+                        ++cost[n];
                 }
-            ++index;
+            }
+        }
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return cost[a] > cost[b]; });
+        std::vector<Prepared> layers(starts.size());
+        std::mutex progress;
+        size_t done = 0;
+        scheduler->parallel(
+            order.size(),
+            [&](size_t slot) {
+                check(job);
+                auto n = order[slot];
+                auto &t = tasks[starts[n]];
+                auto &r = out.rules[t.rule];
+                auto &l = r.layers[t.scope];
+                if (job.progress) {
+                    std::lock_guard lock(progress);
+                    job.progress({l.step + " / " + l.layer, done, total});
+                }
+                auto &layer = layers[n];
+                Runner worker{view, job, out, tasks, layer.stats, scheduler, true};
+                worker.index = starts[n];
+                worker.total = total;
+                try {
+                    auto &m = worker.get(r.entry, l, *t.source);
+                    if (!m.objects.empty())
+                        worker.copperResult(t, r.entry, l, m);
+                } catch (const Missing &) {
+                    // get() saved the source and error for ordered submission.
+                } catch (...) {
+                    if (!worker.cache.prepareError)
+                        throw;
+                }
+                auto &c = worker.cache;
+                std::vector<Object>().swap(c.material.objects);
+                layer.cache = std::move(c);
+                std::lock_guard lock(progress);
+                done += (n + 1 < starts.size() ? starts[n + 1] : total) - starts[n];
+            },
+            slots);
+        check(job);
+        for (size_t n = 0; n < layers.size(); ++n) {
+            auto &layer = layers[n];
+            layer.cache.stat += stats.size();
+            stats.insert(stats.end(), std::make_move_iterator(layer.stats.begin()),
+                         std::make_move_iterator(layer.stats.end()));
+            cache = std::move(layer.cache);
+            size_t end = n + 1 < starts.size() ? starts[n + 1] : total;
+            while (index < end) {
+                run(tasks[index]);
+                ++index;
+            }
+        }
+        return true;
+    }
+    void execute() {
+        total = tasks.size();
+        if (prepareLayers())
+            return;
+        for (; index < total; ++index) {
+            if (index && !sameLayer(tasks[index - 1], tasks[index]))
+                cache = {};
+            run(tasks[index]);
         }
     }
 };
@@ -385,8 +551,10 @@ void summarize(Record &out) {
         std::ostringstream key;
         const auto &e = r.entry;
         key.precision(17);
-        key << e.fingerprint << '/' << e.step << '/' << e.layer << '/' << e.target << '/' << e.mask << '/'
-            << e.bands.red << '/' << e.bands.yellow << '/' << e.bands.green;
+        auto definition = lookup(e.id);
+        key << (definition ? definition->program.back() : e.id) << '/' << std::quoted(e.step) << '/'
+            << std::quoted(e.layer) << '/' << std::quoted(e.target) << '/' << e.mask << '/' << e.bands.red << '/'
+            << e.bands.yellow << '/' << e.bands.green;
         if (e.id == "R2D-001")
             key << '/' << e.checkNecks << '/' << e.checkSpikes << '/' << e.failurePercent;
         r.parameterKey = key.str();
@@ -422,11 +590,13 @@ Record execute(const Job &job) {
     result.run = job.run;
     result.session = job.session;
     result.revision = job.revision;
-    result.groupId = job.group->id;
-    result.groupName = job.group->name;
-    result.groupRevision = job.group->revision;
     result.state = "阻塞";
     try {
+        if (!job.group || !job.doc)
+            throw std::invalid_argument("缺少工程或规则组");
+        result.groupId = job.group->id;
+        result.groupName = job.group->name;
+        result.groupRevision = job.group->revision;
         auto view = job.doc->read();
         auto begin = Clock::now();
         if (!view.valid() || view.revision() != job.revision)
@@ -437,7 +607,7 @@ Record execute(const Job &job) {
             if (tasks.empty())
                 result.diagnostics.push_back({{}, "entries", "empty", "没有可执行的规则，请检查绑定"});
             else {
-                Runner{view, job, result}.execute(tasks);
+                Runner{view, job, result, tasks, result.stats}.execute();
                 result.state = "完成";
             }
         }

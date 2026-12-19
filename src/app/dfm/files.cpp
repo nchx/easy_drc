@@ -34,7 +34,6 @@ QJsonObject entry(const Entry &e) {
     return {{"key", qs(e.key)},
             {"id", qs(e.id)},
             {"version", qs(e.version)},
-            {"definition_fingerprint", qs(e.fingerprint)},
             {"step", qs(e.step)},
             {"layer", qs(e.layer)},
             {"target_layer", qs(e.target)},
@@ -236,6 +235,8 @@ QJsonObject counts(const Counts &u) {
 }
 } // namespace
 QString findingKindText(const Entry &e, const Finding &f) {
+    if (e.id == "R2D-003")
+        return QStringLiteral("凹槽");
     if (e.id == "R2D-012")
         return QStringLiteral("孔径");
     if (e.id == "R2D-001" && f.widthKind == WidthKind::Neck)
@@ -285,8 +286,6 @@ Group decode(const QByteArray &bytes, QString &notice) {
             migratedGap = true;
         } else {
             require(ver == qs(d->version), "版本未发布");
-            if (!legacy)
-                require(o["definition_fingerprint"] == qs(d->fingerprint()), "定义指纹不匹配");
         }
         e.step = o["step"].toString().toStdString();
         if (e.step.empty())
@@ -318,10 +317,7 @@ Group decode(const QByteArray &bytes, QString &notice) {
             e.bands = {legacyLength("red_mm", e.bands.red), legacyLength("yellow_mm", e.bands.yellow),
                        legacyLength("green_mm", e.bands.green)};
         }
-        require(std::isfinite(e.bands.red) && std::isfinite(e.bands.yellow) && std::isfinite(e.bands.green) &&
-                    e.bands.red > 0 && e.bands.red <= e.bands.yellow && e.bands.yellow <= e.bands.green &&
-                    e.bands.green < kCoordMax / 4.0,
-                "规则阈值顺序无效或超出 DBU 范围");
+        require(validBands(e.bands), "规则阈值顺序无效或超出 DBU 范围");
         require(!p.contains("target_type") || p["target_type"] == "mask" || p["target_type"] == "pads", "目标类型无效");
         require(!p.contains("report") || p["report"] == "red" || p["report"] == "all" || p["report"] == "red_yellow",
                 "报告方式无效");
@@ -334,7 +330,7 @@ Group decode(const QByteArray &bytes, QString &notice) {
             e.checkNecks = p["check_necks"].toBool(e.checkNecks);
             e.checkSpikes = p["check_spikes"].toBool(e.checkSpikes);
             e.failurePercent = number("failure_percent", e.failurePercent);
-            require(std::isfinite(e.failurePercent) && e.failurePercent >= 0 && e.failurePercent <= 100,
+            require(validFailurePercent(e.failurePercent),
                     "过滤百分比须为 0 到 100 之间的有限数值");
             require(e.checkNecks || e.checkSpikes, "最小铜宽至少选择颈缩或尖刺中的一种");
         }

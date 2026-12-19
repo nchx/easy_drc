@@ -19,6 +19,13 @@ const std::vector<Definition> &library() {
          Coverage::Layer,
          {},
          {"features@1", "resolve_material@1", "merge@1", "minimum_width@1"}},
+        {"R2D-003",
+         "1.0.0",
+         "最小铜凹槽",
+         Role::Copper,
+         Coverage::Layer,
+         {},
+         {"features@1", "resolve_material@1", "merge@1", "minimum_notch@1"}},
         {"R2D-011",
          "1.0.0",
          "SMD 间距",
@@ -42,18 +49,11 @@ const Definition *lookup(const std::string &id) {
             return &d;
     return nullptr;
 }
-std::string Definition::fingerprint() const {
-    std::string s = id + "@" + version;
-    for (auto &op : program)
-        s += "/" + op;
-    return s;
-}
 Entry makeEntry(const Definition &d, std::string key) {
     Entry e;
-    e.key = key;
+    e.key = std::move(key);
     e.id = d.id;
     e.version = d.version;
-    e.fingerprint = d.fingerprint();
     e.bands = d.defaults;
     return e;
 }
@@ -61,9 +61,7 @@ bool matches(const LayerDefinition &l, Role r) {
     if (!l.valid || l.polarity != Polarity::Positive || l.matrix_context == LayerContext::Misc)
         return false;
     auto t = l.matrix_type;
-    if (r == Role::Copper)
-        return t == LayerType::Signal || t == LayerType::PowerGround || t == LayerType::Mixed;
-    return r == Role::Silk ? t == LayerType::SilkScreen : r == Role::Mask && t == LayerType::SolderMask;
+    return r == Role::Copper && (t == LayerType::Signal || t == LayerType::PowerGround || t == LayerType::Mixed);
 }
 namespace {
 template <class T> std::vector<const T *> all(const ReadView &v, EntityType type) {
@@ -102,8 +100,8 @@ bool valid(const Definition &d) {
                                                                     {"resolve_material@1", {P::Features, P::Material}},
                                                                     {"merge@1", {P::Material, P::Merged}},
                                                                     {"minimum_gap@1", {P::Merged, P::LayerValue}},
+                                                                    {"minimum_notch@1", {P::Merged, P::LayerValue}},
                                                                     {"minimum_width@1", {P::Merged, P::LayerValue}},
-                                                                    {"cross_pairs@1", {P::Material, P::Pairs}},
                                                                     {"select_smd@1", {P::Material, P::Selected}},
                                                                     {"unique_pairs@1", {P::Selected, P::Pairs}},
                                                                     {"clearance@1", {P::Pairs, P::PairValue}},
@@ -129,9 +127,8 @@ bool same(const Entry &a, const Entry &b) {
     };
     if (fields(a) != fields(b))
         return false;
-    return a.id != "R2D-001" ||
-           std::tie(a.checkNecks, a.checkSpikes, a.failurePercent) ==
-               std::tie(b.checkNecks, b.checkSpikes, b.failurePercent);
+    return a.id != "R2D-001" || std::tie(a.checkNecks, a.checkSpikes, a.failurePercent) ==
+                                    std::tie(b.checkNecks, b.checkSpikes, b.failurePercent);
 }
 } // namespace
 Group defaults(const ReadView &v) {
@@ -182,8 +179,8 @@ std::vector<Task> bind(const ReadView &v, const Job &job, Record &rec) {
             reject("key", "条目 ID 缺失或重复");
             continue;
         }
-        if (!d || d->version != e.version || d->fingerprint() != e.fingerprint || !valid(*d)) {
-            reject("version", "规则版本、指纹或算子定义无效");
+        if (!d || d->version != e.version || !valid(*d)) {
+            reject("version", "规则版本或算子定义无效");
             continue;
         }
         auto b = e.bands;
@@ -192,7 +189,7 @@ std::vector<Task> bind(const ReadView &v, const Job &job, Record &rec) {
             continue;
         }
         if (e.id == "R2D-001") {
-            if (!std::isfinite(e.failurePercent) || e.failurePercent < 0 || e.failurePercent > 100) {
+            if (!validFailurePercent(e.failurePercent)) {
                 reject("failure_percent", "过滤百分比须为 0 到 100 之间的有限数值");
                 continue;
             }
@@ -209,30 +206,19 @@ std::vector<Task> bind(const ReadView &v, const Job &job, Record &rec) {
         for (auto s : steps)
             if (selected(s)) {
                 check(job);
-                auto pick = [&](Role role, const std::string &name) {
-                    std::vector<const LayerDefinition *> out;
-                    for (auto l : layers)
-                        if (belongs(*s, *l) && (name.empty() || l->name == name) && matches(*l, role))
-                            out.push_back(l);
-                    return out;
-                };
-                auto sources = pick(d->source, e.layer);
-                if (d->source == Role::None)
-                    sources = {nullptr};
-                else if (sources.empty() ||
-                         ((e.layer.empty() || sources.size() != 1) &&
-                          !(e.layer.empty() && d->program.back() == "clearance@1" && d->source == Role::Copper))) {
-                    reject("layer", s->name + " 源层缺失、重名、负片或层类型不符");
-                    continue;
-                }
-                const LayerDefinition *target = nullptr;
-                if (d->source == Role::Silk) {
-                    auto targets = pick(e.mask ? Role::Mask : Role::Copper, e.target);
-                    if (e.target.empty() || e.layer == e.target || targets.size() != 1) {
-                        reject("target_layer", s->name + " 需绑定不同的有效目标层");
+                std::vector<const LayerDefinition *> sources;
+                if (d->source == Role::None) {
+                    sources.push_back(nullptr);
+                } else {
+                    for (auto layer : layers)
+                        if (belongs(*s, *layer) && (e.layer.empty() || layer->name == e.layer) &&
+                            matches(*layer, d->source))
+                            sources.push_back(layer);
+                    const bool allCopper = e.layer.empty() && d->coverage == Coverage::Pair;
+                    if (sources.empty() || (!allCopper && (e.layer.empty() || sources.size() != 1))) {
+                        reject("layer", s->name + " 源层缺失、重名、负片或层类型不符");
                         continue;
                     }
-                    target = targets.front();
                 }
                 for (auto l : sources) {
                     if (d->coverage == Coverage::Layer) {
@@ -251,15 +237,15 @@ std::vector<Task> bind(const ReadView &v, const Job &job, Record &rec) {
                         }
                     }
                     if (e.enabled)
-                        tasks.push_back({ri, 0, d, s, l, target});
+                        tasks.push_back({ri, 0, d, s, l});
                 }
             }
     }
     tasks.erase(std::remove_if(tasks.begin(), tasks.end(),
                                [&](auto &t) {
-                                   bool conflict = t.definition->coverage == Coverage::Layer &&
-                                                   conflicts.count(
-                                                       {t.step->header.id, t.source->header.id, t.definition->id});
+                                   bool conflict =
+                                       t.definition->coverage == Coverage::Layer &&
+                                       conflicts.count({t.step->header.id, t.source->header.id, t.definition->id});
                                    if (conflict)
                                        rec.rules[t.rule].units.known = false;
                                    return conflict;
@@ -293,10 +279,6 @@ std::vector<Task> bind(const ReadView &v, const Job &job, Record &rec) {
         if (t.source) {
             l.layer = t.source->name;
             l.layerId = t.source->header.id;
-        }
-        if (t.target) {
-            l.target = t.target->name;
-            l.targetId = t.target->header.id;
         }
         if (t.definition->coverage == Coverage::Layer)
             l.units.planned = 1;

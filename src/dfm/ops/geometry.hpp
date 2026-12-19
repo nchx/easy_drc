@@ -1,12 +1,10 @@
 #pragma once
 #include "dfm/dfm.hpp"
 #include "dbRegion.h"
+#include <cmath>
 namespace easydrc::dfm {
 namespace kl = ::db;
 constexpr double chordDbu = 10, errorDbu = 2 * (chordDbu + 3) + .01;
-inline bool validBands(Bands b) {
-    return b.red > 0 && b.red <= b.yellow && b.yellow <= b.green && b.green < kCoordMax / 4.0;
-}
 struct Cancelled {};
 inline void check(const Job &job) {
     if (job.cancel)
@@ -18,6 +16,7 @@ struct Object {
     Box box;
     std::string net;
     int smd = 0;
+    Outline outline;
 };
 struct Material {
     std::vector<Object> objects;
@@ -30,9 +29,9 @@ kl::Region hole(const Drill &);
 double finishedDiameter(const Drill &);
 Finding distance(const kl::Region &, const kl::Region &, bool, const Job &);
 using Emit = std::function<void(Finding)>;
-void gaps(const kl::Region &, const Material &, double, const Job &, Stat &, const Emit &);
-void widths(const kl::Region &, const Material &, const Entry &, const Job &, Stat &, const Emit &);
-void mergeGapMarkers(const std::vector<Polygon> &, Coord cellWidth, const Job &, GapMerge, GapStats &, kl::Region &);
+class Scheduler;
+void mergeGapMarkers(const std::vector<Polygon> &, Coord cellWidth, const Job &, GapMerge, GapStats &, kl::Region &,
+                     Scheduler &scheduler);
 class Index {
     struct Node {
         Box box;
@@ -41,13 +40,75 @@ class Index {
     };
     std::vector<Node> nodes;
     int build(std::vector<std::pair<Box, size_t>> &, size_t, size_t);
-    void visit(int, const Box &, const std::function<void(size_t)> &) const;
+    template <class Test, class Visit> void visit(int i, const Test &intersects, const Visit &f) const {
+        auto &n = nodes[i];
+        if (!intersects(n.box))
+            return;
+        if (n.left < 0)
+            f(n.item);
+        else {
+            visit(n.left, intersects, f);
+            visit(n.right, intersects, f);
+        }
+    }
 
   public:
     explicit Index(std::vector<std::pair<Box, size_t>>);
     void query(const Box &b, const std::function<void(size_t)> &f) const {
         if (!nodes.empty())
-            visit(0, b, f);
+            visit(0, [&](const Box &node) { return node.touches(b); }, f);
+    }
+    template <class Test, class Visit> void queryIf(const Test &intersects, const Visit &f) const {
+        if (!nodes.empty())
+            visit(0, intersects, f);
     }
 };
+enum class SourceMatch { Point, SupportingLine };
+constexpr int edgeTolerance = 2;
+double lineDistance(const Edge &, const Edge &);
+// One winner per connected component. Keep the first on equal rank.
+// For width the rank includes the geometry key; gaps use candidate order.
+template <class Rank, class Accept>
+void reduceMinimum(size_t &best, size_t next, size_t end, Rank rank, Accept accept) {
+    if ((best == end || rank(next) < rank(best)) && accept())
+        best = next;
+}
+
+template <class Visit>
+void aggregateRegions(kl::Region &regions, const Job &job, Visit visit, bool splitPointContacts = true) {
+    check(job);
+    regions.merge(splitPointContacts);
+    check(job);
+    for (auto p = regions.begin(); !p.at_end(); ++p) {
+        check(job);
+        visit(*p);
+    }
+}
+
+struct SourceEdges {
+    std::vector<std::pair<Edge, size_t>> edges;
+    Index index;
+    SourceEdges(const Material &, const Job &);
+    size_t owner(const Edge &, kl::DPoint, SourceMatch) const;
+    std::pair<size_t, size_t> bind(Finding &, const Material &, SourceMatch) const;
+};
+struct Measurement {
+    double value = std::numeric_limits<double>::infinity();
+    kl::DPoint a, b;
+    Edge first, second;
+    Finding result() const;
+};
+kl::DPoint project(kl::DPoint, const Edge &);
+enum class IntersectionMode { IntegerGrid, Continuous };
+Measurement measurePair(const Edge &, const Edge &, IntersectionMode);
+struct CopperInput {
+    const kl::Region &copper;
+    const Material &material;
+    const SourceEdges &sources;
+    Scheduler &scheduler;
+};
+enum class GapScope { BetweenIslands, WithinIsland };
+inline double gapSearch(const Bands &b) { return std::ceil(b.green + errorDbu + 2) + 1; }
+void gaps(const CopperInput &, const Entry &, GapScope, const Job &, Stat &, const Emit &);
+void widths(const CopperInput &, const Entry &, const Job &, Stat &, const Emit &);
 } // namespace easydrc::dfm

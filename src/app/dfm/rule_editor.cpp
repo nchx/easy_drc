@@ -47,6 +47,9 @@ RuleInfo info(const Definition& definition) {
     if (definition.id == "R2D-001")
         return {QStringLiteral("铜层与焊盘"), QStringLiteral("独立铜区"), QStringLiteral("最小铜宽"),
                 QStringLiteral("在每个选中层内合并相连铜图形，按过滤区域检查颈缩和尖刺的最小铜宽。")};
+    if (definition.id == "R2D-003")
+        return {QStringLiteral("铜层与焊盘"), QStringLiteral("同一铜区"), QStringLiteral("凹槽净宽"),
+                QStringLiteral("测量同一连通铜区内相对边之间的无铜间隙，包括封闭的窄开口。同网络也检查。")};
     if (definition.coverage == Coverage::Layer)
         return {QStringLiteral("铜层与焊盘"), QStringLiteral("独立铜区"), QStringLiteral("边缘间距"),
                 QStringLiteral("在每个选中层内合并相连的铜图形，检查不同网络的独立铜区之间的间距。")};
@@ -84,13 +87,6 @@ struct Draft {
         red = unit.lengthText(entry.bands.red);
         yellow = unit.lengthText(entry.bands.yellow);
         green = unit.lengthText(entry.bands.green);
-    }
-
-    bool validBands() const {
-        const auto& bands = entry.bands;
-        return std::isfinite(bands.red) && std::isfinite(bands.yellow) && std::isfinite(bands.green) &&
-               bands.red > 0 && bands.red <= bands.yellow && bands.yellow <= bands.green &&
-               bands.green < kCoordMax / 4.;
     }
 
     bool sharesParameters(const Entry& candidate) const {
@@ -399,7 +395,7 @@ QVariantList DfmRuleEditorModel::ranges() const {
     const auto* draft = draftAt(ruleAt(d->catalog, d->current));
     if (!draft)
         return {};
-    if (!draft->validBands())
+    if (!validBands(draft->entry.bands))
         return QVariantList{QStringLiteral("要求 0 < 红 ≤ 黄 ≤ 绿"), QString(), QString()};
     return QVariantList{QStringLiteral("实测 < ") + draft->red,
                         draft->red + QStringLiteral(" ≤ 实测 < ") + draft->yellow,
@@ -1092,7 +1088,7 @@ std::optional<Group> DfmRuleEditorModel::collect() {
             if (!draft.configured)
                 continue;
             auto entry = draft.entry;
-            if (!draft.validBands()) {
+            if (!validBands(draft.entry.bands)) {
                 focusScope(ruleIndex, scopeIndex);
                 setError(QStringLiteral("阈值无效，请输入有效的 %1 数值，满足 0 < 红 ≤ 黄 ≤ 绿。").arg(unitName()),
                          QStringLiteral("red"));
@@ -1107,8 +1103,7 @@ std::optional<Group> DfmRuleEditorModel::collect() {
             }
             entry.budget = uint64_t(limit);
             if (rule.definition->id == "R2D-001") {
-                if (!std::isfinite(entry.failurePercent) || entry.failurePercent < 0 ||
-                    entry.failurePercent > 100) {
+                if (!validFailurePercent(entry.failurePercent)) {
                     focusScope(ruleIndex, scopeIndex);
                     setError(QStringLiteral("过滤百分比须为 0 到 100 之间的有限数值。"),
                              QStringLiteral("failurePercent"));

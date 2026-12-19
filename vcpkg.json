@@ -9,6 +9,7 @@
     "opencascade",
     "protobuf",
     "pthreads",
+    "taskflow",
     "zlib"
   ],
   "overrides": [

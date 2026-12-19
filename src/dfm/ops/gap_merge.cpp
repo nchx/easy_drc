@@ -1,10 +1,8 @@
 #include "geometry.hpp"
 #include <algorithm>
 #include <chrono>
-#include <future>
+#include "dfm/runtime/scheduler.hpp"
 #include <numeric>
-#include <system_error>
-#include <thread>
 #include <unordered_map>
 
 namespace easydrc::dfm {
@@ -16,9 +14,7 @@ double msSince(Clock::time_point start) {
 
 struct Components {
     std::vector<size_t> parent, sizes;
-    explicit Components(size_t n) : parent(n), sizes(n, 1) {
-        std::iota(parent.begin(), parent.end(), size_t{0});
-    }
+    explicit Components(size_t n) : parent(n), sizes(n, 1) { std::iota(parent.begin(), parent.end(), size_t{0}); }
     size_t root(size_t i) {
         while (parent[i] != i) {
             parent[i] = parent[parent[i]];
@@ -99,64 +95,35 @@ std::vector<GroupWork> partition(const std::vector<Polygon> &polys, Coord width,
     return groups;
 }
 
-void mergeGroups(std::vector<GroupWork> &groups, const std::vector<Polygon> &polys, const Job &job, GapStats &stats) {
+void mergeGroups(std::vector<GroupWork> &groups, const std::vector<Polygon> &polys, const Job &job, GapStats &stats,
+                 Scheduler &scheduler) {
     // Schedule expensive groups first, but gather in original candidate order.
     std::vector<size_t> order(groups.size());
     std::iota(order.begin(), order.end(), size_t{0});
-    std::stable_sort(order.begin(), order.end(), [&](size_t i, size_t j) {
-        return groups[i].indices.size() > groups[j].indices.size();
+    std::stable_sort(order.begin(), order.end(),
+                     [&](size_t i, size_t j) { return groups[i].indices.size() > groups[j].indices.size(); });
+    stats.workers = unsigned(std::min<size_t>(groups.size(), scheduler.workers()));
+    scheduler.parallel(order.size(), [&](size_t i) {
+        check(job);
+        auto &g = groups[order[i]];
+        kl::Region local;
+        local.reserve(g.indices.size());
+        for (auto id : g.indices) {
+            check(job);
+            local.insert(polys[id]);
+        }
+        auto start = Clock::now();
+        local.merge(true);
+        g.mergeMs = msSince(start);
+        check(job);
+        for (auto p = local.begin(); !p.at_end(); ++p)
+            g.merged.emplace_back(*p);
     });
-    const unsigned requested = job.gap.workers ? job.gap.workers : std::max(1u, std::thread::hardware_concurrency());
-    stats.workers = unsigned(std::min<size_t>({groups.size(), requested, 4}));
-    std::atomic_size_t next{0};
-    auto worker = [&] {
-        try {
-            for (;;) {
-                check(job);
-                auto i = next.fetch_add(1);
-                if (i >= order.size())
-                    break;
-                auto &g = groups[order[i]];
-                kl::Region local;
-                local.reserve(g.indices.size());
-                for (auto id : g.indices) {
-                    check(job);
-                    local.insert(polys[id]);
-                }
-                auto start = Clock::now();
-                local.merge(true);
-                g.mergeMs = msSince(start);
-                check(job);
-                for (auto p = local.begin(); !p.at_end(); ++p)
-                    g.merged.emplace_back(*p);
-            }
-        } catch (...) {
-            next.store(order.size());
-            throw;
-        }
-    };
-    // Futures join on unwinding too. No subtask acquires a ReadView, writes
-    // stats, or accesses a Region belonging to another thread.
-    std::vector<std::future<void>> jobs;
-    for (unsigned i = 1; i < stats.workers; ++i) {
-        try {
-            jobs.push_back(std::async(std::launch::async, worker));
-        } catch (const std::system_error &ex) {
-            if (ex.code() != std::errc::resource_unavailable_try_again)
-                throw;
-            // The caller and any already launched workers can drain the queue.
-            stats.workers = i;
-            break;
-        }
-    }
-    worker();
-    for (auto &f : jobs)
-        f.get();
 }
 } // namespace
 
-void mergeGapMarkers(const std::vector<Polygon> &polys, Coord cellWidth, const Job &job, GapMerge mode,
-                     GapStats &stats, kl::Region &out) {
+void mergeGapMarkers(const std::vector<Polygon> &polys, Coord cellWidth, const Job &job, GapMerge mode, GapStats &stats,
+                     kl::Region &out, Scheduler &scheduler) {
     check(job);
     auto start = Clock::now();
     std::vector<GroupWork> groups;
@@ -180,7 +147,7 @@ void mergeGapMarkers(const std::vector<Polygon> &polys, Coord cellWidth, const J
         out.merge(true);
         stats.longestMergeMs = msSince(before);
     } else {
-        mergeGroups(groups, polys, job, stats);
+        mergeGroups(groups, polys, job, stats, scheduler);
         out.set_min_coherence(true);
         for (auto &g : groups) {
             check(job);

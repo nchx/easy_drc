@@ -179,6 +179,22 @@ TEST(AppUnits, UneditedDisplayTextPreservesOriginalDbuAcrossUnits) {
     EXPECT_EQ(*edited, 1524);
 }
 
+TEST(AppUnits, CopperNotchRoundTrip) {
+    auto notch = makeEntry(*lookup("R2D-003"), "notch");
+    notch.layer = "top";
+    notch.bands = {900, 1200, 1600};
+    Group group{"g", "notch", 1, {notch}};
+    QString notice;
+    auto loaded = decode(QJsonDocument(encode(group)).toJson(), notice);
+    ASSERT_EQ(loaded.entries.size(), 1u);
+    const auto &e = loaded.entries.front();
+    EXPECT_EQ(e.id, "R2D-003");
+    EXPECT_EQ(e.layer, "top");
+    EXPECT_EQ(e.bands.red, 900);
+    EXPECT_EQ(e.bands.green, 1600);
+    EXPECT_EQ(findingKindText(e, Finding{}), QStringLiteral("凹槽"));
+    EXPECT_FALSE(filteredWidth(e));
+}
 TEST(AppUnits, RuleGroupsPersistAndLoadDbu) {
     auto entry = makeEntry(*lookup("R2D-001"), "width");
     entry.layer = "top";
@@ -197,6 +213,12 @@ TEST(AppUnits, RuleGroupsPersistAndLoadDbu) {
     EXPECT_FALSE(parameters.contains("red_mm"));
 
     QString notice;
+    EXPECT_FALSE(root.contains("definition_fingerprint"));
+    auto oldEntry = root;
+    oldEntry["definition_fingerprint"] = "obsolete";
+    auto oldFile = json;
+    oldFile["entries"] = QJsonArray{oldEntry};
+    EXPECT_EQ(decode(QJsonDocument(oldFile).toJson(), notice).entries.size(), 1u);
     const auto loaded = decode(QJsonDocument(json).toJson(), notice);
     ASSERT_EQ(loaded.entries.size(), 1u);
     EXPECT_DOUBLE_EQ(loaded.entries.front().bands.red, 1500);

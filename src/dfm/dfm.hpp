@@ -1,31 +1,36 @@
 #pragma once
 #include "db/document.hpp"
-#include <functional>
 #include <array>
+#include <atomic>
+#include <functional>
 namespace easydrc::dfm {
 using namespace easydrc::db;
 enum class Grade { Red, Yellow, Green, Clear };
 enum class Status { Pass, Fail, Unknown, Empty, Error, Cancelled, Skipped };
 enum class Coverage { Layer, Pair, Hole };
-enum class Role { None, Copper, Silk, Mask };
+enum class Role { None, Copper };
 enum class WidthKind { None, Neck, Spike };
 // DFM uses DBU throughout, including evidence, search radii and lower bounds.
 // Distances/projections can be fractional. Polygon areas are in DBU².
 struct Bands {
     double red = 1500, yellow = 2000, green = 2500;
 };
+inline bool validBands(Bands b) {
+    return b.red > 0 && b.red <= b.yellow && b.yellow <= b.green && b.green < kCoordMax / 4.0;
+}
+inline bool validFailurePercent(double value) { return value >= 0 && value <= 100; }
 struct Definition {
     std::string id, version, name;
     Role source;
     Coverage coverage;
     Bands defaults;
     std::vector<std::string> program;
-    std::string fingerprint() const;
 };
 const std::vector<Definition> &library();
 const Definition *lookup(const std::string &id);
 struct Entry {
-    std::string key, id, version, fingerprint, step = "*", layer, target;
+    // Retain target and mask for existing rule files and parameter keys.
+    std::string key, id, version, step = "*", layer, target;
     Bands bands;
     bool enabled = true, required = true, allowEmpty = false, redOnly = false, mask = false, redYellow = false;
     bool checkNecks = true, checkSpikes = true;
@@ -94,7 +99,7 @@ struct RuleResult {
 enum class GapMerge { Auto, Global, Grouped };
 struct GapOptions {
     GapMerge merge = GapMerge::Auto;
-    unsigned workers = 0; // 0 = bounded hardware default
+    unsigned workers = 0; // shared by copper checks and marker groups, 0 = bounded hardware default
     bool verify = false;  // replay the same candidates through the global reference
 };
 struct GapStats {
@@ -118,6 +123,7 @@ struct Record {
     std::string groupId, groupName, state;
     int64_t started = 0, ended = 0;
     double lockMs = 0;
+    unsigned layerSlots = 1;
     bool complete = false, passed = false;
     std::vector<std::string> unmet;
     std::vector<Diagnostic> diagnostics;
@@ -128,6 +134,7 @@ struct Progress {
     std::string stage;
     size_t done = 0, total = 0;
 };
+inline constexpr unsigned defaultLayerSlots = 6, maxLayerSlots = 8;
 struct Job {
     std::shared_ptr<PcbDocument> doc;
     std::shared_ptr<const Group> group;
@@ -135,6 +142,7 @@ struct Job {
     std::atomic_bool cancel{false};
     std::function<void(Progress)> progress;
     GapOptions gap;
+    unsigned maxLayers = defaultLayerSlots; // concurrency ceiling, further limited by CPU and memory
 };
 Record execute(const Job &);
 } // namespace easydrc::dfm

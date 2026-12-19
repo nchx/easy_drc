@@ -533,12 +533,11 @@ void DfmResultsModel::rebuildRecord() {
     uint64_t red = 0;
     uint64_t yellow = 0;
     uint64_t green = 0;
-    double gapMin = std::numeric_limits<double>::infinity();
-    double gapLower = std::numeric_limits<double>::infinity();
-    double widthMin = std::numeric_limits<double>::infinity();
-    double widthLower = std::numeric_limits<double>::infinity();
-    bool gapApplicable = false;
-    bool widthApplicable = false;
+    struct Minimum {
+        double measured = std::numeric_limits<double>::infinity();
+        double lower = std::numeric_limits<double>::infinity();
+        bool applicable = false;
+    } gap, notch, widthInfo;
     bool widthFiltered = false;
 
     d->scopes = QVariantList{
@@ -548,20 +547,15 @@ void DfmResultsModel::rebuildRecord() {
         for (const auto& layer : rule.layers) {
             d->rows.emplace_back(&rule, &layer);
             if (rule.coverage == Coverage::Layer) {
-                auto& minimum = rule.entry.id == "R2D-001" ? widthMin : gapMin;
-                auto& lower = rule.entry.id == "R2D-001" ? widthLower : gapLower;
+                auto& summary = rule.entry.id == "R2D-001" ? widthInfo : rule.entry.id == "R2D-003" ? notch : gap;
                 if (layer.status != Status::Empty) {
-                    if (rule.entry.id == "R2D-001") {
-                        widthApplicable = true;
-                        widthFiltered = widthFiltered || filteredWidth(rule.entry);
-                    } else {
-                        gapApplicable = true;
-                    }
+                    summary.applicable = true;
+                    widthFiltered = widthFiltered || filteredWidth(rule.entry);
                 }
                 if (layer.minimum)
-                    minimum = std::min(minimum, layer.minimum->value);
+                    summary.measured = std::min(summary.measured, layer.minimum->value);
                 if (layer.lower)
-                    lower = std::min(lower, *layer.lower);
+                    summary.lower = std::min(summary.lower, *layer.lower);
             }
             red += layer.grades[0];
             yellow += layer.grades[1];
@@ -587,7 +581,7 @@ void DfmResultsModel::rebuildRecord() {
     }
 
     const bool filteredWithoutResult =
-        record.complete && widthFiltered && widthApplicable && !std::isfinite(widthMin);
+        record.complete && widthFiltered && widthInfo.applicable && !std::isfinite(widthInfo.measured);
     QString state;
     if (filteredWithoutResult)
         state = QStringLiteral("面积过滤后无保留结果（不据此宣称无更窄铜）");
@@ -600,21 +594,25 @@ void DfmResultsModel::rebuildRecord() {
     else if (red)
         state = QStringLiteral("检查完成");
     else
-        state = widthApplicable || gapApplicable ? QStringLiteral("检查完成") : QStringLiteral("无适用对象");
+        state = widthInfo.applicable || gap.applicable || notch.applicable ? QStringLiteral("检查完成") : QStringLiteral("无适用对象");
 
     d->overview = (d->controller && d->controller->current(record) ? QString()
                                                                    : QStringLiteral("过期只读 · ")) +
                   state;
     d->overview += QStringLiteral("  ·  违规 %1  ·  警告 %2  ·  提示 %3").arg(red).arg(yellow).arg(green);
-    if (record.complete && gapApplicable && std::isfinite(std::min(gapLower, gapMin))) {
-        const auto comparator = gapLower < gapMin ? QStringLiteral("≥ ") : QString();
-        d->overview += QStringLiteral("  ·  铜间距 ") + comparator +
-                       number(unit.length(std::min(gapLower, gapMin))) + QStringLiteral(" ") + unit.name;
-    }
-    const double width = widthFiltered ? widthMin : std::min(widthLower, widthMin);
-    if (record.complete && widthApplicable && std::isfinite(width)) {
+    auto appendGap = [&](const Minimum& result, const QString& label) {
+        const auto value = std::min(result.lower, result.measured);
+        if (record.complete && result.applicable && std::isfinite(value)) {
+            const auto comparator = result.lower < result.measured ? QStringLiteral("≥ ") : QString();
+            d->overview += label + comparator + number(unit.length(value)) + QStringLiteral(" ") + unit.name;
+        }
+    };
+    appendGap(gap, QStringLiteral("  ·  铜间距 "));
+    appendGap(notch, QStringLiteral("  ·  铜凹槽 "));
+    const double width = widthFiltered ? widthInfo.measured : std::min(widthInfo.lower, widthInfo.measured);
+    if (record.complete && widthInfo.applicable && std::isfinite(width)) {
         const auto prefix = widthFiltered ? QStringLiteral("过滤后测得 ")
-                            : widthLower < widthMin ? QStringLiteral("≥ ")
+                            : widthInfo.lower < widthInfo.measured ? QStringLiteral("≥ ")
                                                     : QString();
         d->overview += QStringLiteral("  ·  铜宽 ") + prefix + number(unit.length(width)) +
                        QStringLiteral(" ") + unit.name;

@@ -8,10 +8,22 @@ add_library(easydrc_db STATIC
     io/odb_importer.cpp
 )
 target_include_directories(easydrc_db PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-add_library(easydrc_dfm STATIC dfm/ops/material.cpp dfm/ops/distance.cpp dfm/ops/gap_merge.cpp dfm/ops/width.cpp
-    dfm/plan/plan.cpp dfm/runtime/run.cpp)
+# Keep Taskflow's C++20 requirement private to the scheduler.
+add_library(easydrc_scheduler STATIC dfm/runtime/scheduler.cpp)
+target_compile_features(easydrc_scheduler PRIVATE cxx_std_20)
+target_link_libraries(easydrc_scheduler PRIVATE Taskflow::Taskflow)
+add_library(easydrc_dfm STATIC
+    dfm/ops/measurement.cpp
+    dfm/ops/material.cpp
+    dfm/ops/distance.cpp
+    dfm/ops/gap_merge.cpp
+    dfm/ops/width.cpp
+    dfm/ops/width_surface.cpp
+    dfm/plan/plan.cpp
+    dfm/runtime/run.cpp
+)
 target_compile_features(easydrc_dfm PUBLIC cxx_std_17)
-target_link_libraries(easydrc_dfm PUBLIC easydrc_db)
+target_link_libraries(easydrc_dfm PUBLIC easydrc_db PRIVATE easydrc_scheduler)
 # KLayout 提供 db::Point/Box/Edge/Polygon/Region 等几何类型；
 # EasyDRC::OdbCore 提供 ODB++ FileModel 解析。
 target_link_libraries(easydrc_db

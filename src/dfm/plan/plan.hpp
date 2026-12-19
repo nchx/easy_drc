@@ -6,7 +6,6 @@ struct Task {
     const Definition *definition;
     const StepDefinition *step;
     const LayerDefinition *source;
-    const LayerDefinition *target;
 };
 bool matches(const LayerDefinition &, Role);
 std::vector<Task> bind(const ReadView &, const Job &, Record &);
