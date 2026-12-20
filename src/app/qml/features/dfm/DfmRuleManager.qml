@@ -258,11 +258,31 @@ Dialog {
                             model: root.ruleEditor ? root.ruleEditor.catalog : null
                             currentIndex: root.ruleEditor ? root.ruleEditor.currentRule : -1
                             boundsBehavior: Flickable.StopAtBounds
+
+                            // The catalog resets when a rule or scope changes. Wait
+                            // for the new delegates and section headers to be laid out.
+                            function revealCurrentRule() {
+                                if (currentIndex < 0 || currentIndex >= count)
+                                    return;
+                                forceLayout();
+                                if (currentIndex === count - 1)
+                                    positionViewAtEnd();
+                                else
+                                    positionViewAtIndex(currentIndex, ListView.Contain);
+                            }
+
+                            Connections {
+                                target: ruleList.model
+                                function onModelReset() {
+                                    Qt.callLater(ruleList.revealCurrentRule);
+                                }
+                            }
+
                             section.property: "category"
                             section.criteria: ViewSection.FullString
                             section.delegate: Rectangle {
                                 width: ListView.view.width
-                                height: 28
+                                height: 24
                                 color: Theme.panelBandBg
 
                                 Text {
@@ -287,7 +307,7 @@ Dialog {
 
                             delegate: Rectangle {
                                 width: ListView.view.width
-                                height: 36
+                                height: 30
                                 color: ruleList.currentIndex === index
                                            ? Theme.selectedBg
                                            : (rulePointer.containsMouse ? Theme.hoverBg : "transparent")
@@ -328,7 +348,7 @@ Dialog {
                                     anchors.right: parent.right
                                     anchors.rightMargin: 8
                                     anchors.verticalCenter: parent.verticalCenter
-                                    width: 76
+                                    width: root.compact ? (model.enabled ? 52 : 16) : 76
                                     text: model.summary
                                     color: model.enabled ? Theme.success : Theme.textMuted
                                     font.family: Theme.fontFamily
@@ -744,6 +764,59 @@ Dialog {
 
                         RowLayout {
                             Layout.fillWidth: true
+                            visible: root.ruleEditor && root.ruleEditor.maskOptionsVisible
+                            Text {
+                                text: "目标阻焊层"
+                                color: Theme.textSecondary
+                                font.family: Theme.fontFamily
+                                font.pixelSize: Theme.fontBody
+                            }
+                            AppComboBox {
+                                objectName: "targetMask"
+                                Layout.fillWidth: true
+                                model: root.ruleEditor ? root.ruleEditor.maskLayers : []
+                                currentIndex: root.ruleEditor ? root.ruleEditor.maskIndex : -1
+                                onActivated: root.ruleEditor.selectMask(currentIndex)
+                            }
+                        }
+
+                        CheckBox {
+                            objectName: "includeNonSmd"
+                            visible: root.ruleEditor && root.ruleEditor.padOptionsVisible
+                            text: "同时检查非 SMD 的 Flash（含过孔焊盘）"
+                            checked: root.ruleEditor && root.ruleEditor.includeNonSmd
+                            onToggled: root.ruleEditor.setIncludeNonSmd(checked)
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            visible: root.ruleEditor && root.ruleEditor.angleVisible
+                            Text {
+                                text: "凹角上限（°）"
+                                color: Theme.textSecondary
+                                font.family: Theme.fontFamily
+                                font.pixelSize: Theme.fontBody
+                            }
+                            TextField {
+                                objectName: "maxAngle"
+                                Layout.preferredWidth: 94
+                                implicitHeight: 28
+                                text: root.ruleEditor ? root.ruleEditor.maxAngle : ""
+                                color: Theme.textPrimary
+                                horizontalAlignment: TextInput.AlignRight
+                                background: Rectangle {
+                                    color: Theme.fieldBg
+                                    border.color: Theme.controlBorder
+                                    radius: Theme.radius
+                                }
+                                onTextEdited: root.ruleEditor.setMaxAngle(text)
+                            }
+                            Item { Layout.fillWidth: true }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            visible: root.ruleEditor && !root.ruleEditor.presenceOnly
                             Text {
                                 text: "分级阈值"
                                 color: Theme.textSecondary
@@ -769,6 +842,7 @@ Dialog {
 
                         RowLayout {
                             Layout.fillWidth: true
+                            visible: root.ruleEditor && !root.ruleEditor.presenceOnly
                             spacing: 8
 
                             ColumnLayout {
@@ -1026,7 +1100,9 @@ Dialog {
 
                         Text {
                             Layout.fillWidth: true
-                            text: "红、黄、绿阈值按当前显示单位输入；保存时统一转换为 DBU。"
+                            text: root.ruleEditor && root.ruleEditor.presenceOnly
+                                  ? "命中即为红色违规，无需设置距离阈值。"
+                                  : "红、黄、绿阈值按当前显示单位输入，保存时统一转换为 DBU。"
                             color: Theme.textMuted
                             font.family: Theme.fontFamily
                             font.pixelSize: Theme.fontSmall

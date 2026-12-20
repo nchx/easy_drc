@@ -12,38 +12,43 @@ using P = kl::DPoint;
 bool inside(Point p, const Polygon &poly) {
     return poly.box().contains(p) && kl::inside_poly_test<Polygon>(poly)(p) >= 0;
 }
-// Build the point-in-polygon accelerator once per void. Large voids can
-// span most of a board and receive hundreds of thousands of witnesses.
-struct VoidTest {
-    std::vector<Edge> edges;
-    Index tree;
-    explicit VoidTest(const Polygon &poly) : tree(collect(poly)) {}
-    Items collect(const Polygon &poly) {
-        Items boxes;
-        for (auto i = poly.begin_edge(); !i.at_end(); ++i) {
-            auto e = *i;
-            boxes.emplace_back(e.bbox(), edges.size());
-            edges.push_back(e);
+} // namespace
+BoundaryIndex::BoundaryIndex(const Polygon &poly) : tree([&] {
+    Items boxes;
+    for (auto i = poly.begin_edge(); !i.at_end(); ++i) {
+        boxes.emplace_back((*i).bbox(), edges.size());
+        edges.push_back(*i);
+    }
+    return boxes;
+}()) {}
+BoundaryIndex::BoundaryIndex(const kl::Region &region, const Job &job) : tree([&] {
+    Items boxes;
+    for (auto p = region.begin(); !p.at_end(); ++p) {
+        check(job);
+        for (auto i = p->begin_edge(); !i.at_end(); ++i) {
+            boxes.emplace_back((*i).bbox(), edges.size());
+            edges.push_back(*i);
         }
-        return boxes;
     }
-    bool contains(Point p, Coord left) const {
-        int winding = 0;
-        bool boundary = false;
-        tree.query(Box(left, p.y(), p.x(), p.y()), [&](size_t i) {
-            auto &edge = edges[i];
-            auto a = edge.p1().y(), b = edge.p2().y();
-            int side = edge.side_of(p);
-            if (!side && edge.bbox().contains(p))
-                boundary = true;
-            if (a <= p.y() && b > p.y() && side < 0)
-                ++winding;
-            if (b <= p.y() && a > p.y() && side > 0)
-                --winding;
-        });
-        return boundary || winding != 0;
-    }
-};
+    return boxes;
+}()) {}
+bool BoundaryIndex::contains(Point p, Coord left) const {
+    int winding = 0;
+    bool boundary = false;
+    tree.query(Box(left, p.y(), p.x(), p.y()), [&](size_t i) {
+        auto &edge = edges[i];
+        auto a = edge.p1().y(), b = edge.p2().y();
+        int side = edge.side_of(p);
+        if (!side && edge.bbox().contains(p))
+            boundary = true;
+        if (a <= p.y() && b > p.y() && side < 0)
+            ++winding;
+        if (b <= p.y() && a > p.y() && side > 0)
+            --winding;
+    });
+    return boundary || winding != 0;
+}
+namespace {
 bool sameKnownNet(const CopperInput &input, const Measurement &m) {
     const auto &objects = input.material.objects;
     auto a = input.sources.owner(m.first, m.a, SourceMatch::Point);
@@ -96,7 +101,8 @@ static void scan(const kl::Region &copper, Coord limit, GapScope scope, const Jo
         return;
     kl::RegionCheckOptions options;
     options.zd_mode = kl::NeverIncludeZeroDistance;
-    auto pairs = scope == GapScope::WithinIsland ? copper.notch_check(limit, options)
+    auto pairs = scope == GapScope::MaskWeb ? copper.space_check(limit, options)
+                 : scope == GapScope::WithinIsland ? copper.notch_check(limit, options)
                                                 : copper.isolated_check(limit, options);
     check(job);
     for (auto i = pairs.begin(); !i.at_end(); ++i) {
@@ -128,7 +134,7 @@ std::vector<size_t> selectGaps(const kl::Region &copper, const std::vector<Polyg
     auto voids = markers - copper;
     stats.subtractMs = tick();
     check(job);
-    std::vector<VoidTest> clusters;
+    std::vector<BoundaryIndex> clusters;
     Items boxes;
     std::vector<Coord> left;
     aggregateRegions(voids, job, [&](const Polygon &p) {

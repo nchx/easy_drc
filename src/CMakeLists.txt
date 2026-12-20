@@ -16,6 +16,8 @@ add_library(easydrc_dfm STATIC
     dfm/ops/measurement.cpp
     dfm/ops/material.cpp
     dfm/ops/distance.cpp
+    dfm/ops/drill.cpp
+    dfm/ops/manufacturing.cpp
     dfm/ops/gap_merge.cpp
     dfm/ops/width.cpp
     dfm/ops/width_surface.cpp

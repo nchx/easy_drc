@@ -1,4 +1,5 @@
 #include "dfm/plan/plan.hpp"
+#include "dfm/ops/geometry.hpp"
 #include "scheduler.hpp"
 #include <chrono>
 #include <mutex>
@@ -49,6 +50,8 @@ struct Missing {
 };
 struct Cache {
     Material material;
+    std::optional<kl::Region> merged;
+    std::optional<BoundaryIndex> boundary;
     bool empty = true; // objects are released before parallel results are submitted
     size_t stat = 0;   // resolve_material follows features, zero means unresolved
     struct Output {
@@ -64,6 +67,33 @@ struct Cache {
 // even when SMD and copper checks are interleaved on the same layer.
 bool sameLayer(const Task &a, const Task &b) {
     return a.step == b.step && a.source == b.source;
+}
+kl::Region mergedMaterial(const Material &m, const Job &job) {
+    kl::Region result;
+    for (auto &o : m.objects) {
+        check(job);
+        for (auto it = o.shape.begin(); !it.at_end(); ++it)
+            result.insert(*it);
+    }
+    result.merge(false);
+    return result;
+}
+bool knownSpan(const Drill &d) {
+    return d.span_confirmed && d.z_min_mm < d.z_max_mm;
+}
+// Count disjoint depth intervals independently of the XY search. Even distant
+// blind holes on opposite faces are inapplicable, not passing measurements.
+uint64_t disjointPairs(const std::vector<const Drill *> &drills) {
+    std::vector<double> ends;
+    for (auto d : drills)
+        if (knownSpan(*d))
+            ends.push_back(d->z_max_mm);
+    std::sort(ends.begin(), ends.end());
+    uint64_t count = 0;
+    for (auto d : drills)
+        if (knownSpan(*d))
+            count += std::lower_bound(ends.begin(), ends.end(), d->z_min_mm) - ends.begin();
+    return count;
 }
 
 unsigned layerCapacity(unsigned requested, unsigned workers, unsigned bands) {
@@ -156,14 +186,10 @@ struct Runner {
                 auto &merge = start(e, l, "merge@1", m.objects.size());
                 merge.consumers = consumers;
                 auto begin = Clock::now();
-                kl::Region copper;
-                for (auto &o : m.objects) {
-                    check(job);
-                    for (auto it = o.shape.begin(); !it.at_end(); ++it)
-                        copper.insert(*it);
-                }
                 // Copper meeting at a corner remains a single island.
-                copper.merge(false);
+                if (!c.merged)
+                    c.merged.emplace(mergedMaterial(m, job));
+                const auto &copper = *c.merged;
                 merge.output = copper.count();
                 merge.ms = elapsed(begin);
                 auto &edges = start(e, l, "source_edges@1", m.objects.size());
@@ -201,7 +227,25 @@ struct Runner {
                             gaps(input, *o.entry, GapScope::BetweenIslands, job, o.stat, emitFinding);
                         else if (o.stat.op == "minimum_notch@1")
                             gaps(input, *o.entry, GapScope::WithinIsland, job, o.stat, emitFinding);
-                        else if (o.stat.op == "minimum_width@1")
+                        else if (o.stat.op == "mask_web@1")
+                            gaps(input, *o.entry, GapScope::MaskWeb, job, o.stat, emitFinding);
+                        else if (o.stat.op == "acid_trap@1" || o.stat.op == "copper_sliver@1")
+                            copperDefects(input, *o.entry, job, o.stat, emitFinding);
+                        else if (o.stat.op == "copper_profile@1") {
+                            auto board = profile(view, l.stepId, job);
+                            for (auto p = input.copper.begin(); !p.at_end(); ++p) {
+                                check(job);
+                                ++o.stat.input;
+                                auto f = distance(kl::Region(*p), board, true, job);
+                                auto owner = sources.owner(f.a.edge, f.a.point, SourceMatch::Point);
+                                if (owner < m.objects.size()) {
+                                    f.a.ref = m.objects[owner].evidence.ref;
+                                    f.a.source = m.objects[owner].evidence.source;
+                                }
+                                emitFinding(std::move(f));
+                                ++o.stat.output;
+                            }
+                        } else if (o.stat.op == "minimum_width@1")
                             widths(input, *o.entry, job, o.stat, emitFinding);
                         else
                             throw std::logic_error("Unknown copper operator");
@@ -220,6 +264,165 @@ struct Runner {
                 return o;
         throw std::logic_error("Missing copper operator result");
     }
+    static uint64_t pairCount(size_t n) { return n ? n * (n - 1) / 2 : 0; }
+    template <class Measure>
+    void pairs(const std::vector<Box> &boxes, const Entry &e, LayerResult &l, Stat &stat, Measure measure) {
+        auto &u = l.units;
+        // Pairs involving unreadable objects have already been counted as unknown.
+        u.planned = pairCount(boxes.size()) + u.get(Status::Unknown);
+        u.known = true;
+        std::vector<std::pair<Box, size_t>> items;
+        items.reserve(boxes.size());
+        for (size_t i = 0; i < boxes.size(); ++i)
+            items.emplace_back(boxes[i], i);
+        Index tree(std::move(items));
+        Coord margin = Coord(std::ceil(e.bands.green + errorDbu)) + 1;
+        l.search = margin;
+        for (size_t i = 0; i < boxes.size(); ++i) {
+            check(job);
+            tree.query(boxes[i].enlarged(Vector(margin, margin)), [&](size_t j) {
+                if (j <= i)
+                    return;
+                if (measure(i, j))
+                    ++stat.output;
+            });
+        }
+        if (u.done() < u.planned) {
+            u.add(Status::Pass, u.planned - u.done());
+            l.lower = e.bands.green;
+        }
+    }
+    void drillPairs(const std::vector<EntityId> *ids, const Entry &e, LayerResult &layer, Stat &stat,
+                    const ReportIssue &issue, const std::function<void()> &spend, const Emit &submit) {
+        std::vector<DrillShape> shapes;
+        std::vector<const Drill *> drills;
+        std::vector<Box> boxes;
+        auto &units = layer.units;
+        units.known = false;
+        if (ids) {
+            shapes.reserve(ids->size());
+            drills.reserve(ids->size());
+            boxes.reserve(ids->size());
+            for (auto id : *ids) {
+                check(job);
+                auto &d = *view.find<Drill>(id);
+                try {
+                    shapes.push_back(drillShape(d));
+                } catch (const std::runtime_error &x) {
+                    issue(x.what(), drillEvidence(d));
+                    continue;
+                }
+                drills.push_back(&d);
+                boxes.push_back(shapes.back().bounds());
+            }
+            units.add(Status::Unknown, pairCount(ids->size()) - pairCount(drills.size()));
+        }
+        units.add(Status::Empty, disjointPairs(drills));
+        pairs(boxes, e, layer, stat, [&](size_t i, size_t j) {
+            auto &a = *drills[i], &b = *drills[j];
+            if (knownSpan(a) && knownSpan(b) && (a.z_min_mm > b.z_max_mm || b.z_min_mm > a.z_max_mm))
+                return false;
+            spend();
+            auto f = drillSpacing(shapes[i], shapes[j]);
+            f.a.ref = {EntityType::Drill, a.header.id};
+            f.a.source = a.header.source;
+            f.b.ref = {EntityType::Drill, b.header.id};
+            f.b.source = b.header.source;
+            submit(std::move(f));
+            return true;
+        });
+    }
+    void runDrills(const Task &t, const Entry &e, LayerResult &l, const ReportIssue &issue,
+                   const std::function<void()> &spend, const Emit &submit) {
+        const auto &program = t.definition->program;
+        auto &u = l.units;
+        auto ids = view.drills_of(l.stepId);
+        if (!t.step->machining_complete)
+            throw Missing{"加工记录不完整"};
+        u.known = true;
+        u.planned = ids ? ids->size() : 0;
+        auto [node, fresh] = drillSources.emplace(l.stepId, stats.size());
+        if (fresh)
+            start(e, l, "drills@1", u.planned).output = u.planned;
+        else
+            stats[node->second].consumers.push_back(e.key);
+        const auto &op = program.back();
+        const bool round = op == "finished_diameter@1";
+        const bool slot = op == "slot_width@1";
+        const bool ring = op == "terminal_ring@1";
+        if (t.source && ids && !ids->empty()) {
+            auto &m = get(e, l, *t.source);
+            if (!cache.merged)
+                cache.merged.emplace(mergedMaterial(m, job));
+            if (!cache.boundary)
+                cache.boundary.emplace(*cache.merged, job);
+            l.search = e.bands.green;
+        }
+        const size_t selection = stats.size();
+        if (round)
+            start(e, l, program[1], u.planned);
+        auto &stat = start(e, l, op, u.planned);
+        auto begin = Clock::now();
+        if (op == "drill_spacing@1") {
+            drillPairs(ids, e, l, stat, issue, spend, submit);
+        } else if (op == "duplicate_drill@1") {
+            duplicateDrills(view, l.stepId, job, u, stat, issue, [&](Finding f) {
+                spend();
+                submit(std::move(f));
+            });
+        } else if (ids && !ids->empty()) {
+            kl::Region board;
+            if (op == "profile_clearance@1")
+                board = profile(view, l.stepId, job);
+            for (auto id : *ids) {
+                check(job);
+                auto &d = *view.find<Drill>(id);
+                if ((round && d.kind == DrillKind::Slot) ||
+                    (slot && d.kind != DrillKind::Slot && d.kind != DrillKind::Unknown)) {
+                    u.add(Status::Empty);
+                    --stat.input;
+                    continue;
+                }
+                auto src = drillEvidence(d);
+                try {
+                    if (t.source && !drillApplies(d, *t.step, *t.source, ring)) {
+                        u.add(Status::Empty);
+                        --stat.input;
+                        continue;
+                    }
+                    spend();
+                    Finding f;
+                    if (round || slot) {
+                        f.value = round ? finishedDiameter(d) : drillShape(d).radius * 2;
+                        f.a = src;
+                        f.line = false;
+                        if (round)
+                            ++stats[selection].output;
+                    } else {
+                        if (t.source) {
+                            auto result = cache.boundary->drillClearance(drillShape(d), ring, e.bands.green, job);
+                            if (!result) {
+                                l.lower = e.bands.green;
+                                u.add(Status::Pass);
+                                continue;
+                            }
+                            f = std::move(*result);
+                        } else {
+                            f = distance(hole(d), board, true, job);
+                        }
+                        f.a.ref = src.ref;
+                        f.a.source = src.source;
+                    }
+                    submit(std::move(f));
+                    ++stat.output;
+                } catch (const std::runtime_error &x) {
+                    u.add(Status::Unknown);
+                    issue(x.what(), src);
+                }
+            }
+        }
+        stat.ms = elapsed(begin);
+    }
     void run(const Task &t) {
         auto &r = out.rules[t.rule];
         auto &l = r.layers[t.scope];
@@ -236,7 +439,7 @@ struct Runner {
             ++consumed[t.rule];
         };
         auto submit = [&](Finding f) {
-            f.limitDbu = assignedLimit(f.value, e.bands);
+            f.limitDbu = presenceCheck(e) ? 0 : assignedLimit(f.value, e.bands);
             f.grade = classify(f.value, e.bands);
             f.number = ++sequence;
             std::ostringstream key;
@@ -256,6 +459,10 @@ struct Runner {
                 l.findings.push_back(std::move(f));
         };
         bool incomplete = false;
+        auto issue = [&](const std::string &message, const Evidence &src) {
+            incomplete = true;
+            diag(r.coverage == Coverage::Hole ? "drill" : "attribute", message, src);
+        };
         auto finish = [&](Status fallback) {
             if (u.known && u.done() < u.planned)
                 u.add(fallback, u.planned - u.done());
@@ -268,6 +475,8 @@ struct Runner {
                 }
             if (!u.known)
                 l.status = fallback;
+            else if (incomplete && l.status == Status::Empty)
+                l.status = Status::Unknown;
             l.complete = u.known && !incomplete && !u.get(Status::Error) && !u.get(Status::Cancelled) &&
                          !u.get(Status::Skipped) && !u.get(Status::Unknown);
         };
@@ -275,65 +484,35 @@ struct Runner {
         size_t first = stats.size();
         try {
             check(job);
-            if (program.front() == "drills@1") {
-                auto ids = view.drills_of(l.stepId);
-                if (!t.step->machining_complete)
-                    throw Missing{"加工记录不完整"};
-                u.known = true;
-                u.planned = ids ? ids->size() : 0;
-                auto [node, fresh] = drillSources.emplace(l.stepId, stats.size());
-                if (fresh)
-                    start(e, l, program.front(), u.planned).output = u.planned;
-                else
-                    stats[node->second].consumers.push_back(e.key);
-                bool round = program[1] == "select_round@1";
-                if (round)
-                    start(e, l, program[1], u.planned);
-                auto &stat = start(e, l, program.back(), u.planned);
-                begin = Clock::now();
-                kl::Region board;
-                if (!round && ids && !ids->empty())
-                    board = profile(view, l.stepId, job);
-                if (ids)
-                    for (auto id : *ids) {
-                        check(job);
-                        auto &d = *view.find<Drill>(id);
-                        if (round && d.kind == DrillKind::Slot) {
-                            u.add(Status::Empty);
-                            --stat.input;
-                            continue;
-                        }
-                        spend();
-                        Evidence src{{EntityType::Drill, id}, d.header.source, {}, kl::DPoint(d.location)};
-                        try {
-                            Finding f;
-                            if (round) {
-                                f.value = finishedDiameter(d);
-                                f.a = src;
-                                f.line = false;
-                                ++stats[stats.size() - 2].output;
-                            } else {
-                                f = distance(hole(d), board, true, job);
-                                f.a.ref = src.ref;
-                                f.a.source = src.source;
-                            }
-                            submit(std::move(f));
-                            ++stat.output;
-                        } catch (const std::exception &x) {
-                            u.add(Status::Unknown);
-                            diag("drill", x.what(), src);
-                        }
-                    }
-                stat.ms = elapsed(begin);
+            if (r.coverage == Coverage::Hole) {
+                runDrills(t, e, l, issue, spend, submit);
             } else {
                 auto &m = get(e, l, *t.source);
+                if (t.target) {
+                    auto &missing = t.step->incomplete_layers;
+                    if (std::find(missing.begin(), missing.end(), l.target) != missing.end())
+                        throw Missing{l.target + " 阻焊层导入不完整"};
+                    auto &stat = start(e, l, program.back(), m.objects.size());
+                    begin = Clock::now();
+                    auto mask = resolve(view, l.stepId, l.targetId, job);
+                    if (!mask.issue.empty())
+                        throw Missing{l.target + " " + mask.issue, mask.source};
+                    if (m.unresolvedText)
+                        diag("text", "丝印含未展开的文字，已检查可还原的图形，文字需转为笔画后复核", m.source);
+                    maskChecks(m, mask, e, job, l, stat, issue, spend, submit);
+                    stat.ms = elapsed(begin);
+                    finish(Status::Empty);
+                    return;
+                }
                 if (r.coverage == Coverage::Layer) {
                     if (cache.empty) {
                         finish(Status::Empty);
                         return;
                     }
                     bool width = program.back() == "minimum_width@1";
-                    l.search = width ? std::ceil(e.bands.green) : gapSearch(e.bands);
+                    bool gap = program.back() == "minimum_gap@1" || program.back() == "minimum_notch@1" ||
+                               program.back() == "mask_web@1";
+                    l.search = gap ? gapSearch(e.bands) : width ? std::ceil(e.bands.green) : 0;
                     auto &output = copperResult(t, e, l, m);
                     stats.push_back(std::move(output.stat));
                     for (auto &f : output.findings) {
@@ -342,57 +521,43 @@ struct Runner {
                     }
                     if (output.error)
                         std::rethrow_exception(output.error);
-                    if (!l.minimum && (!width || (e.failurePercent == 0 && e.checkNecks)))
+                    if (!l.minimum && e.id != "R2D-007" && (!width || (e.failurePercent == 0 && e.checkNecks)))
                         l.lower = e.bands.green;
                     finish(l.grades[0] ? Status::Fail : Status::Pass);
                     return;
                 }
                 std::vector<const Object *> pads;
-                for (auto &o : m.objects) {
-                    if (o.smd < 0)
-                        throw Missing{"无法解析 .smd 属性", o.evidence};
-                    if (o.smd)
-                        pads.push_back(&o);
-                }
-                start(e, l, program[2], m.objects.size()).output = pads.size();
-                u.planned = pads.empty() ? 0 : pads.size() * (pads.size() - 1) / 2;
-                u.known = true;
-                auto &pairs = start(e, l, program[program.size() - 2], pads.size());
-                pairs.output = u.planned;
-                begin = Clock::now();
-                std::vector<std::pair<Box, size_t>> boxes;
-                boxes.reserve(pads.size());
-                for (size_t j = 0; j < pads.size(); ++j)
-                    boxes.emplace_back(pads[j]->box, j);
-                Index tree(std::move(boxes));
-                pairs.ms = elapsed(begin);
-                auto &stat = start(e, l, program.back(), u.planned);
-                begin = Clock::now();
-                Coord margin = Coord(std::ceil(e.bands.green + errorDbu)) + 1;
-                l.search = margin;
-                for (size_t i = 0; i < pads.size(); ++i) {
+                size_t unresolved = 0;
+                for (const auto &o : m.objects) {
                     check(job);
-                    auto &x = *pads[i];
-                    uint64_t hits = 0;
-                    tree.query(x.box.enlarged(Vector(margin, margin)), [&](size_t j) {
-                        if (j <= i)
-                            return;
-                        spend();
-                        ++hits;
-                        auto &y = *pads[j];
-                        auto f = distance(x.shape, y.shape, false, job);
-                        f.a.ref = x.evidence.ref;
-                        f.b.ref = y.evidence.ref;
-                        f.a.source = x.evidence.source;
-                        f.b.source = y.evidence.source;
-                        submit(std::move(f));
-                        ++stat.output;
-                    });
-                    auto skipped = pads.size() - i - 1 - hits;
-                    u.add(Status::Pass, skipped);
-                    if (skipped)
-                        l.lower = e.bands.green;
+                    if (o.smd < 0) {
+                        issue("无法解析 .smd 属性", o.evidence);
+                        ++unresolved;
+                    } else if (o.smd) {
+                        pads.push_back(&o);
+                    }
                 }
+                u.add(Status::Unknown, pairCount(pads.size() + unresolved) - pairCount(pads.size()));
+                start(e, l, program[2], m.objects.size()).output = pads.size();
+                std::vector<Box> boxes;
+                boxes.reserve(pads.size());
+                for (auto pad : pads)
+                    boxes.push_back(pad->box);
+                auto &pairStat = start(e, l, program[program.size() - 2], pads.size());
+                pairStat.output = pairCount(pads.size());
+                auto &stat = start(e, l, program.back(), pairStat.output);
+                begin = Clock::now();
+                pairs(boxes, e, l, stat, [&](size_t i, size_t j) {
+                    spend();
+                    auto &x = *pads[i], &y = *pads[j];
+                    auto f = distance(x.shape, y.shape, false, job);
+                    f.a.ref = x.evidence.ref;
+                    f.b.ref = y.evidence.ref;
+                    f.a.source = x.evidence.source;
+                    f.b.source = y.evidence.source;
+                    submit(std::move(f));
+                    return true;
+                });
                 stat.ms = elapsed(begin);
             }
             finish(Status::Empty);
@@ -512,6 +677,7 @@ struct Runner {
                         throw;
                 }
                 auto &c = worker.cache;
+                c.merged.reset();
                 std::vector<Object>().swap(c.material.objects);
                 layer.cache = std::move(c);
                 std::lock_guard lock(progress);
@@ -557,6 +723,10 @@ void summarize(Record &out) {
             << e.bands.yellow << '/' << e.bands.green;
         if (e.id == "R2D-001")
             key << '/' << e.checkNecks << '/' << e.checkSpikes << '/' << e.failurePercent;
+        if (e.id == "R2D-007")
+            key << '/' << e.maxAngleDeg;
+        if (e.id == "R2D-021")
+            key << '/' << e.includeNonSmd;
         r.parameterKey = key.str();
         r.complete = r.units.known;
         bool empty = r.layers.empty();

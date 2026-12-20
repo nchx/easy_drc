@@ -17,7 +17,6 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
-#include <tuple>
 #include <vector>
 
 namespace easydrc::app {
@@ -44,12 +43,39 @@ struct RuleInfo {
 };
 
 RuleInfo info(const Definition& definition) {
+    if (definition.id == "R2D-007")
+        return {QStringLiteral("铜层与焊盘"), QStringLiteral("铜边凹角"), QStringLiteral("凹角开口"),
+                QStringLiteral("检查外轮廓和内孔的无铜锐角。按较短邻边等长截取两侧，测量开口宽度，忽略超过角度上限的凹角。")};
+    if (definition.id == "R2D-008")
+        return {QStringLiteral("铜层与焊盘"), QStringLiteral("独立铜区"), QStringLiteral("最小卡尺宽度"),
+                QStringLiteral("检查合并后的独立细条和小铜岛。旋转两条平行线，取能夹住整个铜区的最小宽度。局部颈缩请用最小铜宽。")};
+    if (definition.id == "R2D-016")
+        return {QStringLiteral("钻孔加工"), QStringLiteral("圆孔与直槽"), QStringLiteral("重复记录"),
+                QStringLiteral("同一加工文件中，孔位、孔型、尺寸、跨度和已知刀径及镀层一致时，保留首孔并标出每条重复记录。")};
+    if (definition.id == "R2D-021")
+        return {QStringLiteral("阻焊"), QStringLiteral("外层焊盘"), QStringLiteral("缺少开窗"),
+                QStringLiteral("检查焊盘与同面阻焊开窗是否有面积重叠。默认仅检查 .smd，扩展到全部 Flash 时也会检查盖油过孔。")};
+    if (definition.id == "R2D-022")
+        return {QStringLiteral("丝印"), QStringLiteral("丝印与阻焊开窗"), QStringLiteral("丝印净距"),
+                QStringLiteral("测量丝印图形到同面开窗的最小净距。接触或相交记零。未展开为笔画的文字会标为不确定。")};
     if (definition.id == "R2D-001")
         return {QStringLiteral("铜层与焊盘"), QStringLiteral("独立铜区"), QStringLiteral("最小铜宽"),
                 QStringLiteral("在每个选中层内合并相连铜图形，按过滤区域检查颈缩和尖刺的最小铜宽。")};
     if (definition.id == "R2D-003")
         return {QStringLiteral("铜层与焊盘"), QStringLiteral("同一铜区"), QStringLiteral("凹槽净宽"),
                 QStringLiteral("测量同一连通铜区内相对边之间的无铜间隙，包括封闭的窄开口。同网络也检查。")};
+    if (definition.id == "R2D-004")
+        return {QStringLiteral("板边与孔铜"), QStringLiteral("独立铜区"), QStringLiteral("铜边净距"),
+                QStringLiteral("每个连通铜区取到板框或内开窗的最小净距。铜接触板边或超出板材时记为零。")};
+    if (definition.id == "R2D-005")
+        return {QStringLiteral("板边与孔铜"), QStringLiteral("非金属化孔槽"), QStringLiteral("孔铜净距"),
+                QStringLiteral("在孔槽穿过的选中铜层上，测量非金属化孔槽成品外缘到铜的净距。相交或落在铜内记为零。")};
+    if (definition.id == "R2D-006")
+        return {QStringLiteral("板边与孔铜"), QStringLiteral("金属化孔槽"), QStringLiteral("端层铜环宽度"),
+                QStringLiteral("仅在孔槽起止层测量成品孔边到合并铜区边界的最小余铜。破环或缺铜记为零，铺铜也计入。")};
+    if (definition.id == "R2D-020")
+        return {QStringLiteral("阻焊"), QStringLiteral("正片阻焊开窗"), QStringLiteral("阻焊桥宽度"),
+                QStringLiteral("以正片图形为开窗，合并相连开窗后测量窗间和窗内凹槽的最窄阻焊桥，不按网络过滤。")};
     if (definition.coverage == Coverage::Layer)
         return {QStringLiteral("铜层与焊盘"), QStringLiteral("独立铜区"), QStringLiteral("边缘间距"),
                 QStringLiteral("在每个选中层内合并相连的铜图形，检查不同网络的独立铜区之间的间距。")};
@@ -59,6 +85,12 @@ RuleInfo info(const Definition& definition) {
     if (!definition.program.empty() && definition.program.back() == "finished_diameter@1")
         return {QStringLiteral("钻孔加工"), QStringLiteral("成品圆孔"), QStringLiteral("成品直径"),
                 QStringLiteral("检查所选 Step 中圆孔的成品直径，槽孔不参与此项检查。")};
+    if (definition.id == "R2D-014")
+        return {QStringLiteral("钻孔加工"), QStringLiteral("圆孔与槽孔"), QStringLiteral("孔间净距"),
+                QStringLiteral("测量同一 Step 内成品孔槽外缘之间的净距。相交记为零，已确认深度互不相交的孔对除外。")};
+    if (definition.id == "R2D-015")
+        return {QStringLiteral("钻孔加工"), QStringLiteral("成品槽孔"), QStringLiteral("成品槽宽"),
+                QStringLiteral("检查直槽的成品宽度，圆孔不参与此项检查。")};
     return {QStringLiteral("钻孔加工"), QStringLiteral("圆孔与槽孔"), QStringLiteral("孔边净距"),
             QStringLiteral("检查圆孔、槽孔的外缘与板框之间的最小净距。")};
 }
@@ -72,6 +104,7 @@ struct Draft {
     QString green;
     QString budget;
     QString failurePercentText;
+    QString angleText;
     QStringList layers;
     QMap<QString, std::string> keys;
     bool allCopper = false;
@@ -79,7 +112,7 @@ struct Draft {
 
     Draft(const Entry& source, const DisplayUnit& unit)
         : entry(source), budget(QString::number(source.budget)),
-          failurePercentText(decimal(source.failurePercent)) {
+          failurePercentText(decimal(source.failurePercent)), angleText(decimal(source.maxAngleDeg)) {
         displayBands(unit);
     }
 
@@ -90,14 +123,8 @@ struct Draft {
     }
 
     bool sharesParameters(const Entry& candidate) const {
-        auto settings = [](const Entry& value) {
-            return std::tie(value.step, value.target, value.mask, value.enabled, value.required,
-                            value.allowEmpty, value.redOnly, value.redYellow, value.checkNecks,
-                            value.checkSpikes, value.failurePercent, value.budget, value.bands.red,
-                            value.bands.yellow, value.bands.green);
-        };
-        return !candidate.layer.empty() && !layers.isEmpty() &&
-               !layers.contains(qs(candidate.layer)) && settings(candidate) == settings(entry);
+        return !candidate.layer.empty() && !layers.isEmpty() && entry.step == candidate.step &&
+               !layers.contains(qs(candidate.layer)) && sameParameters(entry, candidate);
     }
 
     QString layerSummary() const {
@@ -341,10 +368,14 @@ QString DfmRuleEditorModel::objectLabel() const {
 
 QString DfmRuleEditorModel::measurementLabel() const {
     const auto* rule = ruleAt(d->catalog, d->current);
+    if (rule && presenceOnly())
+        return info(*rule->definition).measurement;
     return rule ? info(*rule->definition).measurement + QStringLiteral("  ·  ") + unitName() : QString();
 }
 
 QString DfmRuleEditorModel::methodLabel() const {
+    if (maskOptionsVisible())
+        return QStringLiteral("同面跨层检查");
     const auto* rule = ruleAt(d->catalog, d->current);
     return rule && rule->definition->source == Role::None ? QStringLiteral("按 Step 读取加工孔")
                                                           : QStringLiteral("逐层独立检查");
@@ -388,7 +419,10 @@ QString DfmRuleEditorModel::layerCountText() const {
         return QStringLiteral("按 Step 读取加工孔，无需选层");
     const auto total = d->layerModel->rowCount();
     const auto selected = draft->allCopper ? total : draft->layers.size();
-    return QStringLiteral("铜层  %1 / %2").arg(selected).arg(total);
+    const auto label = rule->definition->source == Role::SolderMask ? QStringLiteral("阻焊层")
+                       : rule->definition->source == Role::SilkScreen ? QStringLiteral("丝印层")
+                                                                     : QStringLiteral("铜层");
+    return QStringLiteral("%1  %2 / %3").arg(label).arg(selected).arg(total);
 }
 
 QVariantList DfmRuleEditorModel::ranges() const {
@@ -452,6 +486,85 @@ bool DfmRuleEditorModel::checkSpikes() const {
 QString DfmRuleEditorModel::failurePercent() const {
     const auto* draft = draftAt(ruleAt(d->catalog, d->current));
     return draft ? draft->failurePercentText : QString();
+}
+
+bool DfmRuleEditorModel::presenceOnly() const {
+    auto draft = draftAt(ruleAt(d->catalog, d->current));
+    return draft && presenceCheck(draft->entry);
+}
+
+bool DfmRuleEditorModel::angleVisible() const {
+    auto rule = ruleAt(d->catalog, d->current);
+    return rule && rule->definition->id == "R2D-007";
+}
+
+QString DfmRuleEditorModel::maxAngle() const {
+    auto draft = draftAt(ruleAt(d->catalog, d->current));
+    return draft ? draft->angleText : QString();
+}
+
+void DfmRuleEditorModel::setMaxAngle(const QString& value) {
+    auto draft = draftAt(ruleAt(d->catalog, d->current));
+    if (!draft || !angleVisible())
+        return;
+    draft->angleText = value;
+    draft->entry.maxAngleDeg = value.toDouble();
+    draft->configured = true;
+    clearError();
+    Q_EMIT changed();
+}
+
+bool DfmRuleEditorModel::maskOptionsVisible() const {
+    auto rule = ruleAt(d->catalog, d->current);
+    return rule && rule->definition->coverage == Coverage::Feature;
+}
+
+bool DfmRuleEditorModel::padOptionsVisible() const {
+    auto rule = ruleAt(d->catalog, d->current);
+    return rule && rule->definition->id == "R2D-021";
+}
+
+bool DfmRuleEditorModel::includeNonSmd() const {
+    auto draft = draftAt(ruleAt(d->catalog, d->current));
+    return draft && draft->entry.includeNonSmd;
+}
+
+void DfmRuleEditorModel::setIncludeNonSmd(bool value) {
+    auto draft = draftAt(ruleAt(d->catalog, d->current));
+    if (!draft || !padOptionsVisible())
+        return;
+    draft->entry.includeNonSmd = value;
+    draft->configured = true;
+    clearError();
+    Q_EMIT changed();
+}
+
+QStringList DfmRuleEditorModel::maskLayers() const {
+    auto draft = draftAt(ruleAt(d->catalog, d->current));
+    if (!draft || !maskOptionsVisible())
+        return {};
+    QStringList names = availableLayers(draft->entry, true);
+    auto target = qs(draft->entry.target);
+    if (!target.isEmpty() && !names.contains(target))
+        names << target;
+    names.prepend(QStringLiteral("自动匹配同面阻焊层"));
+    return names;
+}
+
+int DfmRuleEditorModel::maskIndex() const {
+    auto draft = draftAt(ruleAt(d->catalog, d->current));
+    return !draft || draft->entry.target.empty() ? 0 : int(maskLayers().indexOf(qs(draft->entry.target)));
+}
+
+void DfmRuleEditorModel::selectMask(int index) {
+    auto draft = draftAt(ruleAt(d->catalog, d->current));
+    auto names = maskLayers();
+    if (!draft || index < 0 || index >= names.size())
+        return;
+    draft->entry.target = index ? names[index].toStdString() : std::string{};
+    draft->configured = true;
+    clearError();
+    refreshAll();
 }
 
 bool DfmRuleEditorModel::widthOptionsVisible() const {
@@ -632,6 +745,8 @@ void DfmRuleEditorModel::selectStep(int index) {
     if (step.isEmpty())
         return;
     draft->entry.step = step.toStdString();
+    if (maskOptionsVisible())
+        draft->entry.target.clear();
     const auto available = availableLayers(draft->entry);
     draft->layers.removeIf([&](const QString& layer) { return !available.contains(layer); });
     clearError();
@@ -825,6 +940,10 @@ void DfmRuleEditorModel::resetBands() {
     if (!rule || !draft)
         return;
     draft->entry.bands = rule->definition->defaults;
+    if (angleVisible()) {
+        draft->entry.maxAngleDeg = Entry{}.maxAngleDeg;
+        draft->angleText = decimal(draft->entry.maxAngleDeg);
+    }
     draft->displayBands(d->session ? d->session->displayUnit() : DisplayUnit{});
     draft->configured = true;
     clearError();
@@ -1102,6 +1221,11 @@ std::optional<Group> DfmRuleEditorModel::collect() {
                 return {};
             }
             entry.budget = uint64_t(limit);
+            if (rule.definition->id == "R2D-007" && !validTrapAngle(entry.maxAngleDeg)) {
+                focusScope(ruleIndex, scopeIndex);
+                setError(QStringLiteral("酸陷阱角度须大于 0° 且不超过 90°。"), QStringLiteral("maxAngle"));
+                return {};
+            }
             if (rule.definition->id == "R2D-001") {
                 if (!validFailurePercent(entry.failurePercent)) {
                     focusScope(ruleIndex, scopeIndex);
@@ -1120,7 +1244,7 @@ std::optional<Group> DfmRuleEditorModel::collect() {
                 if (!entry.enabled)
                     continue;
                 focusScope(ruleIndex, scopeIndex);
-                setError(QStringLiteral("请至少选择一个有效铜层，或取消加载此规则。"),
+                setError(QStringLiteral("请至少选择一个适用图层，或取消加载此规则。"),
                          QStringLiteral("layers"));
                 return {};
             }
@@ -1197,13 +1321,19 @@ bool DfmRuleEditorModel::commit(bool confirmed) {
     return true;
 }
 
-QStringList DfmRuleEditorModel::availableLayers(const Entry& entry) const {
+QStringList DfmRuleEditorModel::availableLayers(const Entry& entry, bool masks) const {
     if (!d->session)
         return {};
     const auto* definition = lookup(entry.id);
     if (!definition || definition->source == Role::None)
         return {};
     const auto view = d->session->dfmController().read();
+    std::vector<BoardSides> boards;
+    if (!masks && entry.id == "R2D-021")
+        if (auto steps = view.by_type(db::EntityType::StepDefinition))
+            for (auto id : *steps)
+                if (auto step = view.find<db::StepDefinition>(id); step && (entry.step == "*" || entry.step == step->name))
+                    boards.emplace_back(view, *step);
     QStringList names;
     if (auto ids = view.by_type(db::EntityType::LayerDefinition)) {
         for (auto id : *ids) {
@@ -1215,7 +1345,8 @@ QStringList DfmRuleEditorModel::availableLayers(const Entry& entry) const {
                 if (!owner || owner->name != entry.step)
                     continue;
             }
-            if (matches(*layer, definition->source))
+            if (matches(*layer, masks ? Role::SolderMask : definition->source) &&
+                std::all_of(boards.begin(), boards.end(), [&](const BoardSides& sides) { return sides.outer(*layer); }))
                 names.append(qs(layer->name));
         }
     }
@@ -1231,6 +1362,8 @@ QString DfmRuleEditorModel::scopeText(int index) const {
     auto text = draft.entry.step == "*" ? QStringLiteral("全部 Step") : qs(draft.entry.step);
     if (rule->definition->source != Role::None)
         text += QStringLiteral(" / ") + draft.layerSummary();
+    if (rule->definition->coverage == Coverage::Feature)
+        text += QStringLiteral(" → ") + (draft.entry.target.empty() ? QStringLiteral("同面阻焊") : qs(draft.entry.target));
     if (rule->definition->id == "R2D-001") {
         QStringList types;
         if (draft.entry.checkNecks)

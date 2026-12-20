@@ -349,11 +349,12 @@ Item {
                 id: caption
                 anchors.centerIn: parent
                 color: Theme.markerText
-                text: issue.visible ? (issue.dataPoint.kind !== undefined
+                text: !issue.visible ? "" : issue.dataPoint.limit_dbu === 0 && issue.dataPoint.kind
+                    ? issue.dataPoint.kind : (issue.dataPoint.kind !== undefined
                     ? issue.dataPoint.kind + " · " : "")
                     + issue.dataPoint.value.toFixed(4)
                     + " " + view.session.unit + "  Δ "
-                    + (issue.dataPoint.value-issue.dataPoint.limit).toFixed(4) : ""
+                    + (issue.dataPoint.value-issue.dataPoint.limit).toFixed(4)
             }
         }
     }

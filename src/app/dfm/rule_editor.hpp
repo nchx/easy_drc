@@ -48,6 +48,14 @@ class DfmRuleEditorModel : public QObject {
     Q_PROPERTY(bool checkNecks READ checkNecks WRITE setCheckNecks NOTIFY changed)
     Q_PROPERTY(bool checkSpikes READ checkSpikes WRITE setCheckSpikes NOTIFY changed)
     Q_PROPERTY(QString failurePercent READ failurePercent WRITE setFailurePercent NOTIFY changed)
+    Q_PROPERTY(bool presenceOnly READ presenceOnly NOTIFY changed)
+    Q_PROPERTY(bool angleVisible READ angleVisible NOTIFY changed)
+    Q_PROPERTY(QString maxAngle READ maxAngle WRITE setMaxAngle NOTIFY changed)
+    Q_PROPERTY(bool maskOptionsVisible READ maskOptionsVisible NOTIFY changed)
+    Q_PROPERTY(bool padOptionsVisible READ padOptionsVisible NOTIFY changed)
+    Q_PROPERTY(bool includeNonSmd READ includeNonSmd WRITE setIncludeNonSmd NOTIFY changed)
+    Q_PROPERTY(QStringList maskLayers READ maskLayers NOTIFY changed)
+    Q_PROPERTY(int maskIndex READ maskIndex NOTIFY changed)
     Q_PROPERTY(bool widthOptionsVisible READ widthOptionsVisible NOTIFY changed)
     Q_PROPERTY(QString totalLoaded READ totalLoaded NOTIFY changed)
     Q_PROPERTY(QAbstractListModel* catalog READ catalog CONSTANT)
@@ -90,6 +98,17 @@ public:
     bool checkNecks() const;
     bool checkSpikes() const;
     QString failurePercent() const;
+    bool presenceOnly() const;
+    bool angleVisible() const;
+    QString maxAngle() const;
+    bool maskOptionsVisible() const;
+    bool padOptionsVisible() const;
+    bool includeNonSmd() const;
+    QStringList maskLayers() const;
+    int maskIndex() const;
+    Q_INVOKABLE void setMaxAngle(const QString& value);
+    Q_INVOKABLE void setIncludeNonSmd(bool value);
+    Q_INVOKABLE void selectMask(int index);
     bool widthOptionsVisible() const;
     QString totalLoaded() const;
     bool importNeedsConfirmation() const;
@@ -154,7 +173,7 @@ private:
     void focusScope(int ruleIndex, int scopeIndex);
     std::optional<dfm::Group> collect();
     bool commit(bool confirmed);
-    QStringList availableLayers(const dfm::Entry& entry) const;
+    QStringList availableLayers(const dfm::Entry& entry, bool masks = false) const;
     QString scopeText(int index) const;
 };
 

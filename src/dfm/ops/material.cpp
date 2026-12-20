@@ -298,6 +298,8 @@ Material resolve(const ReadView &v, EntityId step, EntityId layer, const Job &jo
         std::stable_sort(ordered.begin(), ordered.end(), [&](auto a, auto b) { return order(a) > order(b); });
     // Walk backwards so the mask contains only later erasures.
     Region mask;
+    auto definition = v.find<LayerDefinition>(layer);
+    bool silk = definition && definition->matrix_type == LayerType::SilkScreen;
     DrawOrder previous = -1;
     for (auto r : ordered) {
         check(job);
@@ -309,6 +311,11 @@ Material resolve(const ReadView &v, EntityId step, EntityId layer, const Job &jo
             if (negatives && (h.draw_order < 0 || h.draw_order == previous))
                 throw std::runtime_error("负曝光顺序不明确");
             previous = h.draw_order;
+            if (silk && r.type == EntityType::TextGraphic && h.polarity == Polarity::Positive) {
+                if (!m.unresolvedText++)
+                    m.source = o.evidence;
+                continue;
+            }
             o.shape = shape(v, r, job);
             check(job);
             if (o.shape.empty())
@@ -367,13 +374,19 @@ double finishedDiameter(const Drill &d) {
         throw std::runtime_error("未确认成品孔径或类型，或孔径超限");
     return diameter;
 }
-kl::Region hole(const Drill &d) {
-    if (d.kind != DrillKind::Slot)
-        return capsule(d.location, d.location, finishedDiameter(d));
-    double width = d.slot_width_mm * kUnitsPerMm;
-    double length = (d.slot_height_mm * kUnitsPerMm - width) / 2, angle = d.rotation_deg * kPi / 180;
-    require(length >= 0 && std::isfinite(angle));
+DrillShape drillShape(const Drill &d) {
+    bool slot = d.kind == DrillKind::Slot;
+    double width = slot ? d.slot_width_mm * kUnitsPerMm : finishedDiameter(d);
+    double length = slot ? (d.slot_height_mm * kUnitsPerMm - width) / 2 : 0;
+    double angle = slot ? d.rotation_deg * kPi / 180 : 0;
+    require(width >= 1 && length >= 0 && std::isfinite(angle) &&
+            std::max(std::abs(double(d.location.x())), std::abs(double(d.location.y()))) +
+                    length + std::ceil(width / 2) < kCoordMax / 2);
     auto end = [&](double t) { return point(d.location.x() - t * sin(angle), d.location.y() + t * cos(angle)); };
-    return capsule(end(-length), end(length), width);
+    return {Edge(end(-length), end(length)), width / 2};
+}
+kl::Region hole(const Drill &d) {
+    auto s = drillShape(d);
+    return capsule(s.axis.p1(), s.axis.p2(), s.radius * 2);
 }
 } // namespace easydrc::dfm

@@ -9,14 +9,17 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <stdexcept>
 namespace easydrc::app {
 using namespace dfm;
 QString statusText(Status s) {
-    return QStringList{"通过", "违规", "不确定", "不适用", "错误", "取消", "未运行"}.at(int(s));
+    static const QStringList labels{"通过", "违规", "不确定", "不适用", "错误", "取消", "未运行"};
+    return labels.value(int(s));
 }
 QString gradeText(Grade g) {
-    return QStringList{"红 · 违规", "黄 · 警告", "绿 · 提示", "通过"}.at(int(g));
+    static const QStringList labels{"红 · 违规", "黄 · 警告", "绿 · 提示", "通过"};
+    return labels.value(int(g));
 }
 namespace {
 QJsonObject entry(const Entry &e) {
@@ -26,6 +29,10 @@ QJsonObject entry(const Entry &e) {
                            {"green_dbu", e.bands.green},
                            {"report", e.redOnly ? "red" : e.redYellow ? "red_yellow" : "all"},
                            {"target_type", e.mask ? "mask" : "pads"}};
+    if (e.id == "R2D-007")
+        parameters["max_angle_deg"] = e.maxAngleDeg;
+    if (e.id == "R2D-021")
+        parameters["include_non_smd"] = e.includeNonSmd;
     if (e.id == "R2D-001") {
         parameters["check_necks"] = e.checkNecks;
         parameters["check_spikes"] = e.checkSpikes;
@@ -175,18 +182,49 @@ QJsonObject evidence(const Evidence &e) {
             {"point_mm", pointMm},           {"edge_mm", edgeMm},
             {"point_dbu", pointDbu},         {"edge_dbu", edgeDbu}};
 }
-QString widthKindCode(WidthKind kind) {
-    return kind == WidthKind::Neck ? QStringLiteral("neck")
-           : kind == WidthKind::Spike ? QStringLiteral("spike")
-                                      : QStringLiteral("gap");
+QString coverageCode(Coverage coverage) {
+    switch (coverage) {
+    case Coverage::Layer: return QStringLiteral("step_layer");
+    case Coverage::Pair: return QStringLiteral("pair");
+    case Coverage::Hole: return QStringLiteral("hole");
+    case Coverage::Feature: return QStringLiteral("feature");
+    }
+    throw std::logic_error("未知的规则覆盖类型");
 }
-QString findingKindCode(const Entry &e, const Finding &f) {
-    if (e.id == "R2D-012")
-        return QStringLiteral("hole");
-    return widthKindCode(f.widthKind);
+
+// Keep the stable report codes and the UI labels together. Several distance
+// checks share the legacy "gap" code but have a more specific display label.
+struct FindingKind {
+    QString code;
+    QString label;
+};
+FindingKind findingKind(const Entry &entry, const Finding &finding) {
+    if (entry.id == "R2D-001") {
+        if (finding.widthKind == WidthKind::Neck)
+            return {QStringLiteral("neck"), QStringLiteral("颈缩")};
+        if (finding.widthKind == WidthKind::Spike)
+            return {QStringLiteral("spike"), QStringLiteral("尖刺")};
+    }
+    static const std::map<std::string, FindingKind> kinds{
+        {"R2D-003", {"gap", "凹槽"}},
+        {"R2D-004", {"gap", "铜到板边"}},
+        {"R2D-005", {"gap", "孔铜间距"}},
+        {"R2D-006", {"annular_ring", "端层铜环"}},
+        {"R2D-007", {"acid_trap", "酸陷阱"}},
+        {"R2D-008", {"copper_sliver", "铜碎片"}},
+        {"R2D-012", {"hole", "孔径"}},
+        {"R2D-014", {"gap", "孔间距"}},
+        {"R2D-015", {"slot_width", "槽宽"}},
+        {"R2D-016", {"duplicate_drill", "重复钻孔"}},
+        {"R2D-020", {"mask_web", "阻焊桥"}},
+        {"R2D-021", {"missing_mask", "阻焊漏开窗"}},
+        {"R2D-022", {"silk_mask", "丝印压窗"}},
+    };
+    auto it = kinds.find(entry.id);
+    return it != kinds.end() ? it->second : FindingKind{QStringLiteral("gap"), QStringLiteral("间距")};
 }
 QJsonObject finding(const Entry &e, const Finding &f) {
-    const auto kind = findingKindCode(e, f);
+    const auto kind = findingKind(e, f);
     QJsonObject out{{"id", qint64(f.number)},
                     {"key", qs(f.key)},
                     {"value", f.value * kQ_MM},
@@ -194,12 +232,15 @@ QJsonObject finding(const Entry &e, const Finding &f) {
                     {"value_dbu", f.value},
                     {"grade", gradeText(f.grade)},
                     {"line", f.line},
-                    {"type", kind},
-                    {"type_label", findingKindText(e, f)},
+                    {"type", kind.code},
+                    {"type_label", kind.label},
                     {"a", evidence(f.a)},
                     {"b", f.line ? evidence(f.b) : QJsonObject{}}};
-    if (f.widthKind != WidthKind::None) {
-        const auto widthKind = widthKindCode(f.widthKind);
+    if (presenceCheck(e))
+        out["presence_violation"] = true;
+    if (f.angleDeg > 0)
+        out["angle_deg"] = f.angleDeg;
+    if (f.widthKind != WidthKind::None || !f.region.empty()) {
         auto region = regions(f, [](double value) { return value; }, [](double value) { return value; },
                               QStringLiteral("dbu"), QStringLiteral("dbu2"));
         auto regionMm = regions(f, [](double value) { return value * kQ_MM; },
@@ -212,7 +253,8 @@ QJsonObject finding(const Entry &e, const Finding &f) {
         unsigned holeCount = 0;
         for (auto &polygon : f.region)
             holeCount += polygon.holes();
-        out["width_kind"] = widthKind;
+        if (f.widthKind != WidthKind::None)
+            out["width_kind"] = kind.code;
         out["area_dbu2"] = areaDbu2;
         out["area_mm2"] = areaDbu2 * kQ_MM * kQ_MM;
         out["limit_dbu"] = limitDbu;
@@ -235,17 +277,11 @@ QJsonObject counts(const Counts &u) {
 }
 } // namespace
 QString findingKindText(const Entry &e, const Finding &f) {
-    if (e.id == "R2D-003")
-        return QStringLiteral("凹槽");
-    if (e.id == "R2D-012")
-        return QStringLiteral("孔径");
-    if (e.id == "R2D-001" && f.widthKind == WidthKind::Neck)
-        return QStringLiteral("颈缩");
-    if (e.id == "R2D-001" && f.widthKind == WidthKind::Spike)
-        return QStringLiteral("尖刺");
-    return QStringLiteral("间距");
+    return findingKind(e, f).label;
 }
 double findingLimit(const Entry &entry, const Finding &finding) {
+    if (presenceCheck(entry))
+        return 0;
     if (std::isfinite(finding.limitDbu) && finding.limitDbu > 0)
         return finding.limitDbu;
     return entry.bands.red;
@@ -321,9 +357,17 @@ Group decode(const QByteArray &bytes, QString &notice) {
         require(!p.contains("target_type") || p["target_type"] == "mask" || p["target_type"] == "pads", "目标类型无效");
         require(!p.contains("report") || p["report"] == "red" || p["report"] == "all" || p["report"] == "red_yellow",
                 "报告方式无效");
-        e.mask = p["target_type"] == "mask";
+        e.mask = d->coverage == Coverage::Feature || p["target_type"] == "mask";
         e.redOnly = p["report"] == "red";
         e.redYellow = p["report"] == "red_yellow";
+        if (e.id == "R2D-007") {
+            e.maxAngleDeg = number("max_angle_deg", e.maxAngleDeg);
+            require(validTrapAngle(e.maxAngleDeg), "酸陷阱角度须大于 0° 且不超过 90°");
+        }
+        if (e.id == "R2D-021" && p.contains("include_non_smd")) {
+            require(p["include_non_smd"].isBool(), "焊盘范围必须为布尔值");
+            e.includeNonSmd = p["include_non_smd"].toBool();
+        }
         if (e.id == "R2D-001") {
             require(!p.contains("check_necks") || p["check_necks"].isBool(), "颈缩开关应为布尔值");
             require(!p.contains("check_spikes") || p["check_spikes"].isBool(), "尖刺开关应为布尔值");
@@ -373,7 +417,7 @@ QJsonObject report(const Record &r) {
         o["units"] = counts(rule.units);
         o["complete"] = rule.complete;
         o["parameter_key"] = qs(rule.parameterKey);
-        o["coverage"] = QStringList{"step_layer", "pair", "hole"}[int(rule.coverage)];
+        o["coverage"] = coverageCode(rule.coverage);
         QJsonArray layers;
         for (auto &l : rule.layers) {
             QJsonArray details, grades;
@@ -401,10 +445,8 @@ QJsonObject report(const Record &r) {
                 row["lower_dbu"] = *l.lower;
             }
             if (l.minimum) {
-                const bool filtered = filteredWidth(rule.entry);
-                row[l.complete && !filtered && (!l.lower || l.minimum->value <= *l.lower) ? "minimum"
-                                                                                            : "measured_minimum"] =
-                    finding(rule.entry, *l.minimum);
+                const bool exact = l.complete && !filteredWidth(rule.entry) && hasMinimumPoint(l);
+                row[exact ? "minimum" : "measured_minimum"] = finding(rule.entry, *l.minimum);
             } else if (filteredWidth(rule.entry) && l.status != Status::Empty) {
                 row["area_filtered_without_retained_result"] = true;
                 row["does_not_imply_no_narrower_copper"] = true;
@@ -463,9 +505,9 @@ void exportReport(const Record &r, QString path, const DisplayUnit &unit) {
                     hasFilteredWidthLayer = true;
             }
     const bool onlyFilteredWidth = r.complete && hasFilteredWidthLayer && !hasWidthResult;
-    QString resultState = onlyFilteredWidth ? QStringLiteral("面积过滤后无保留结果（不据此宣称无更窄铜）")
-                           : r.passed      ? QStringLiteral("全部通过")
-                                           : QStringLiteral("未通过");
+    QString resultState = r.passed ? QStringLiteral("全部通过") : QStringLiteral("未通过");
+    if (onlyFilteredWidth)
+        resultState += QStringLiteral(" · 铜宽面积过滤后无保留结果（不据此宣称无更窄铜）");
     QString html = QStringLiteral("<meta charset=utf-8><style>body{font:15px sans-serif;margin:3em}"
                                   "td{padding:6px;border-bottom:1px solid #ccc}</style><h1>DFM #") +
                    QString::number(r.run) + QStringLiteral(" ") + qs(r.groupName).toHtmlEscaped() +
@@ -476,14 +518,18 @@ void exportReport(const Record &r, QString path, const DisplayUnit &unit) {
     QString csv[2], table[2] = {QStringLiteral("<h2>分层汇总</h2><table>"),
                                 QStringLiteral("<h2>位置明细</h2><table>")};
     auto row = [&](int i, QStringList cells) {
-        table[i] += QStringLiteral("<tr>");
-        for (auto &c : cells) {
-            table[i] += QStringLiteral("<td>") + c.toHtmlEscaped() + QStringLiteral("</td>");
-            c.replace(QStringLiteral("\""), QStringLiteral("\"\""));
-            c = QStringLiteral("\"") + c + QStringLiteral("\"");
+        if (ext == "html") {
+            table[i] += QStringLiteral("<tr>");
+            for (const auto &cell : cells)
+                table[i] += QStringLiteral("<td>") + cell.toHtmlEscaped() + QStringLiteral("</td>");
+            table[i] += QStringLiteral("</tr>");
+        } else {
+            for (auto &cell : cells) {
+                cell.replace(QStringLiteral("\""), QStringLiteral("\"\""));
+                cell = QStringLiteral("\"") + cell + QStringLiteral("\"");
+            }
+            csv[i] += cells.join(',') + QStringLiteral("\r\n");
         }
-        table[i] += QStringLiteral("</tr>");
-        csv[i] += cells.join(',') + QStringLiteral("\r\n");
     };
     QStringList head = {QStringLiteral("运行"),
                         QStringLiteral("条目"),
@@ -502,19 +548,21 @@ void exportReport(const Record &r, QString path, const DisplayUnit &unit) {
                               QStringLiteral("面积 ") + unit.areaName(), QStringLiteral("阈值 ") + unit.name,
                               QStringLiteral("区域与孔 ") + unit.name + QStringLiteral(" JSON"),
                               QStringLiteral("Ax ") + unit.name, QStringLiteral("Ay ") + unit.name,
-                              QStringLiteral("Bx ") + unit.name, QStringLiteral("By ") + unit.name});
+                              QStringLiteral("Bx ") + unit.name, QStringLiteral("By ") + unit.name,
+                              QStringLiteral("凹角 °")});
     auto num = [](double x) { return QString::number(x, 'g', 16); };
     for (auto &rule : r.rules)
         for (auto &l : rule.layers) {
-            QStringList prefix = {
-                QString::number(r.run), qs(rule.entry.key),       qs(rule.entry.id), qs(l.step), qs(l.layer),
-                qs(l.target),           num(unit.length(rule.entry.bands.red)),
-                num(unit.length(rule.entry.bands.yellow)), num(unit.length(rule.entry.bands.green)),
-                num(unit.length(l.search))};
+            const bool binary = presenceCheck(rule.entry);
+            auto length = [&](double value) { return binary ? QString() : num(unit.length(value)); };
+            const auto &bands = rule.entry.bands;
+            QStringList prefix{QString::number(r.run), qs(rule.entry.key), qs(rule.entry.id), qs(l.step),
+                               qs(l.layer), qs(l.target), length(bands.red), length(bands.yellow),
+                               length(bands.green), length(l.search)};
             QString minimumText;
-            if (!l.complete)
+            if (binary || !l.complete)
                 minimumText = QStringLiteral("—");
-            else if (l.minimum)
+            else if (hasMinimumPoint(l) || (filteredWidth(rule.entry) && l.minimum))
                 minimumText = (filteredWidth(rule.entry) ? QStringLiteral("过滤后 ")
                                                           : QStringLiteral("")) +
                               num(unit.length(l.minimum->value));
@@ -529,7 +577,7 @@ void exportReport(const Record &r, QString path, const DisplayUnit &unit) {
                                         num(l.grades[1]), num(l.grades[2]),
                                         l.complete ? QStringLiteral("是") : QStringLiteral("否")});
             for (auto &f : l.findings) {
-                auto geometry = f.widthKind == WidthKind::None
+                auto geometry = f.widthKind == WidthKind::None && f.region.empty()
                                     ? QString()
                                     : QString::fromUtf8(
                                           QJsonDocument(regions(f,
@@ -538,12 +586,13 @@ void exportReport(const Record &r, QString path, const DisplayUnit &unit) {
                                                                 unit.name, unit.areaName()))
                                               .toJson(QJsonDocument::Compact));
                 row(1, prefix + QStringList{findingKindText(rule.entry, f), gradeText(f.grade),
-                                            num(unit.length(f.value)),
-                                            f.widthKind == WidthKind::None ? QString() : num(unit.area(f.areaDbu2)),
-                                            num(unit.length(findingLimit(rule.entry, f))), geometry,
+                                            length(f.value),
+                                            f.widthKind == WidthKind::None && f.region.empty() ? QString() : num(unit.area(f.areaDbu2)),
+                                            length(findingLimit(rule.entry, f)), geometry,
                                             num(unit.length(f.a.point.x())), num(unit.length(f.a.point.y())),
                                             f.line ? num(unit.length(f.b.point.x())) : QString(),
-                                            f.line ? num(unit.length(f.b.point.y())) : QString()});
+                                            f.line ? num(unit.length(f.b.point.y())) : QString(),
+                                            f.angleDeg > 0 ? num(f.angleDeg) : QString()});
             }
         }
     for (auto &d : r.diagnostics)

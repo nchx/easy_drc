@@ -64,6 +64,8 @@ QString layerText(const LayerResult& layer) {
 }
 
 QString minimumLayerText(const LayerResult& layer, const Entry& entry, const DisplayUnit& unit) {
+    if (presenceCheck(entry))
+        return QStringLiteral("违规 %1 处").arg(layer.grades[0]);
     auto length = [&](double value) { return number(unit.length(value)) + " " + unit.name; };
     const bool filtered = filteredWidth(entry);
     if (!layer.minimum) {
@@ -75,7 +77,7 @@ QString minimumLayerText(const LayerResult& layer, const Entry& entry, const Dis
     }
     if (filtered)
         return QStringLiteral("过滤后测得 ") + length(layer.minimum->value);
-    if (layer.complete && !filtered && layer.lower && layer.lower < layer.minimum->value)
+    if (layer.complete && !hasMinimumPoint(layer))
         return QStringLiteral("最小 ≥ ") + length(*layer.lower);
     return (layer.complete ? QStringLiteral("最小 ") : QStringLiteral("已测 ")) +
            length(layer.minimum->value);
@@ -158,7 +160,7 @@ public:
             case GradeColumn:
                 return x.grade < y.grade;
             case Kind:
-                return x.widthKind < y.widthKind;
+                return findingKindText(entry, x) < findingKindText(otherEntry, y);
             case Rule:
                 return left.rule != right.rule && ruleName(entry) < ruleName(otherEntry);
             case Step:
@@ -218,15 +220,16 @@ public:
                 ruleName(entry) + QStringLiteral(" · ") + qs(entry.id + "@" + entry.version),
                 qs(row.layer->step) + QStringLiteral(" / ") + layerText(*row.layer) + QStringLiteral(" · ") +
                     statusText(row.layer->status),
-                QStringLiteral("红 %1 · 黄 %2 · 绿 %3 %4")
+                presenceCheck(entry) ? QStringLiteral("命中即违规") : QStringLiteral("红 %1 · 黄 %2 · 绿 %3 %4")
                     .arg(unit.length(entry.bands.red))
                     .arg(unit.length(entry.bands.yellow))
                     .arg(unit.length(entry.bands.green))
                     .arg(unit.name),
-                QStringLiteral("搜索范围 %1 %2")
+                finding.angleDeg > 0 ? QStringLiteral("凹角 %1° · 上限 %2°").arg(finding.angleDeg).arg(entry.maxAngleDeg) : QString(),
+                presenceCheck(entry) ? QString() : QStringLiteral("搜索范围 %1 %2")
                     .arg(unit.length(row.layer->search))
                     .arg(unit.name),
-                finding.widthKind == WidthKind::None
+                finding.widthKind == WidthKind::None && finding.region.empty()
                     ? QString()
                     : QStringLiteral("%1 · 面积 %2 %3 · 阈值 %4 %5 · 区域 %6 · 孔 %7")
                           .arg(findingKindText(entry, finding))
@@ -277,14 +280,14 @@ public:
         case Layer:
             return layerText(*row.layer);
         case Measured:
-            return number(unit.length(finding.value));
+            return presenceCheck(entry) ? QStringLiteral("—") : number(unit.length(finding.value));
         case Area:
-            return finding.widthKind == WidthKind::None ? QString()
+            return finding.widthKind == WidthKind::None && finding.region.empty() ? QString()
                                                         : QString::number(unit.area(finding.areaDbu2), 'g', 8);
         case Limit:
-            return number(unit.length(findingLimit(entry, finding)));
+            return presenceCheck(entry) ? QStringLiteral("—") : number(unit.length(findingLimit(entry, finding)));
         case Delta:
-            return number(unit.length(finding.value - findingLimit(entry, finding)));
+            return presenceCheck(entry) ? QStringLiteral("—") : number(unit.length(finding.value - findingLimit(entry, finding)));
         default:
             return coord(finding.a, unit) + (finding.line ? QStringLiteral(" → ") + coord(finding.b, unit)
                                                           : QString());
@@ -546,7 +549,7 @@ void DfmResultsModel::rebuildRecord() {
     for (const auto& rule : record.rules) {
         for (const auto& layer : rule.layers) {
             d->rows.emplace_back(&rule, &layer);
-            if (rule.coverage == Coverage::Layer) {
+            if (rule.entry.id == "R2D-001" || rule.entry.id == "R2D-002" || rule.entry.id == "R2D-003") {
                 auto& summary = rule.entry.id == "R2D-001" ? widthInfo : rule.entry.id == "R2D-003" ? notch : gap;
                 if (layer.status != Status::Empty) {
                     summary.applicable = true;
@@ -572,10 +575,10 @@ void DfmResultsModel::rebuildRecord() {
                 {QStringLiteral("label"), name + QStringLiteral(" · ") + statusText(layer.status)},
                 {QStringLiteral("tooltip"),
                  name + QStringLiteral(" · 覆盖 ") + coverage + QStringLiteral(" · ") +
-                      minimumLayerText(layer, rule.entry, unit) + QStringLiteral(" · 红线 ") +
+                      minimumLayerText(layer, rule.entry, unit) + (presenceCheck(rule.entry) ? QString() : QStringLiteral(" · 红线 ") +
                      number(unit.length(rule.entry.bands.red)) + QStringLiteral(" ") + unit.name +
                      QStringLiteral(" · 搜索 ") + number(unit.length(layer.search)) +
-                     QStringLiteral(" ") + unit.name},
+                     QStringLiteral(" ") + unit.name)},
             });
         }
     }
@@ -583,9 +586,7 @@ void DfmResultsModel::rebuildRecord() {
     const bool filteredWithoutResult =
         record.complete && widthFiltered && widthInfo.applicable && !std::isfinite(widthInfo.measured);
     QString state;
-    if (filteredWithoutResult)
-        state = QStringLiteral("面积过滤后无保留结果（不据此宣称无更窄铜）");
-    else if (record.passed)
+    if (record.passed)
         state = QStringLiteral("全部通过");
     else if (!record.complete)
         state = qs(record.state) + QStringLiteral(" · 部分结果");
@@ -643,7 +644,8 @@ void DfmResultsModel::rebuildView() {
     d->minimumVisible = scope != nullptr;
     d->minimumEnabled = scope && d->controller && d->controller->current(*d->record);
     if (scope) {
-        d->minimumText = scope->minimum && (!scope->lower || *scope->lower >= scope->minimum->value)
+        d->minimumText = entry && presenceCheck(*entry) && scope->minimum ? QStringLiteral("定位违规")
+                         : hasMinimumPoint(*scope)
                              ? QStringLiteral("定位最小值")
                              : QStringLiteral("查看范围");
     } else {
@@ -737,7 +739,7 @@ void DfmResultsModel::locateMinimum() {
     const auto& pair = d->rows[d->scopeIndex - 1];
     const auto* layer = pair.second;
     const auto& minimum = layer->minimum;
-    const bool exact = minimum && (!layer->lower || *layer->lower >= minimum->value);
+    const bool exact = hasMinimumPoint(*layer);
     d->session->locate(*d->record, *layer, exact ? &*minimum : nullptr,
                        exact ? findingLimit(pair.first->entry, *minimum) : pair.first->entry.bands.red,
                        exact ? findingKindText(pair.first->entry, *minimum) : QString());

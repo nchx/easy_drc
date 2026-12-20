@@ -7,8 +7,8 @@ namespace easydrc::dfm {
 using namespace easydrc::db;
 enum class Grade { Red, Yellow, Green, Clear };
 enum class Status { Pass, Fail, Unknown, Empty, Error, Cancelled, Skipped };
-enum class Coverage { Layer, Pair, Hole };
-enum class Role { None, Copper };
+enum class Coverage { Layer, Pair, Hole, Feature };
+enum class Role { None, Copper, SolderMask, SilkScreen };
 enum class WidthKind { None, Neck, Spike };
 // DFM uses DBU throughout, including evidence, search radii and lower bounds.
 // Distances/projections can be fractional. Polygon areas are in DBU².
@@ -29,14 +29,18 @@ struct Definition {
 const std::vector<Definition> &library();
 const Definition *lookup(const std::string &id);
 struct Entry {
-    // Retain target and mask for existing rule files and parameter keys.
+    // An empty target selects the matching solder mask automatically.
     std::string key, id, version, step = "*", layer, target;
     Bands bands;
     bool enabled = true, required = true, allowEmpty = false, redOnly = false, mask = false, redYellow = false;
     bool checkNecks = true, checkSpikes = true;
     double failurePercent = 50;
     uint64_t budget = 1000000;
+    double maxAngleDeg = 60;
+    bool includeNonSmd = false;
 };
+inline bool validTrapAngle(double angle) { return angle > 0 && angle <= 90; }
+inline bool presenceCheck(const Entry &e) { return e.id == "R2D-016" || e.id == "R2D-021"; }
 Entry makeEntry(const Definition &, std::string key);
 struct Group {
     std::string id, name;
@@ -60,6 +64,7 @@ struct Finding {
     std::vector<Polygon> region;
     Evidence a, b;
     bool line = true;
+    double angleDeg = 0;
 };
 Grade classify(double value, Bands);
 double assignedLimit(double value, Bands);

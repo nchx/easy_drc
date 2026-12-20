@@ -22,13 +22,26 @@ struct Material {
     std::vector<Object> objects;
     std::string issue;
     Evidence source;
+    size_t unresolvedText = 0;
 };
 Material resolve(const ReadView &, EntityId, EntityId, const Job &);
 kl::Region profile(const ReadView &, EntityId, const Job &);
 kl::Region hole(const Drill &);
+struct DrillShape {
+    Edge axis;
+    double radius;
+    Box bounds() const {
+        Coord r = Coord(std::ceil(radius));
+        return axis.bbox().enlarged(Vector(r, r));
+    }
+};
+DrillShape drillShape(const Drill &);
+Finding drillSpacing(const DrillShape &, const DrillShape &);
+bool drillApplies(const Drill &, const StepDefinition &, const LayerDefinition &, bool ring);
 double finishedDiameter(const Drill &);
 Finding distance(const kl::Region &, const kl::Region &, bool, const Job &);
 using Emit = std::function<void(Finding)>;
+using ReportIssue = std::function<void(const std::string &, const Evidence &)>;
 class Scheduler;
 void mergeGapMarkers(const std::vector<Polygon> &, Coord cellWidth, const Job &, GapMerge, GapStats &, kl::Region &,
                      Scheduler &scheduler);
@@ -98,6 +111,15 @@ struct Measurement {
     Edge first, second;
     Finding result() const;
 };
+// Index the exposed edges of a merged region for repeated drill queries.
+struct BoundaryIndex {
+    std::vector<Edge> edges;
+    Index tree;
+    explicit BoundaryIndex(const Polygon &);
+    BoundaryIndex(const kl::Region &, const Job &);
+    bool contains(Point, Coord left) const;
+    std::optional<Finding> drillClearance(const DrillShape &, bool ring, double limit, const Job &) const;
+};
 kl::DPoint project(kl::DPoint, const Edge &);
 enum class IntersectionMode { IntegerGrid, Continuous };
 Measurement measurePair(const Edge &, const Edge &, IntersectionMode);
@@ -107,8 +129,13 @@ struct CopperInput {
     const SourceEdges &sources;
     Scheduler &scheduler;
 };
-enum class GapScope { BetweenIslands, WithinIsland };
+enum class GapScope { BetweenIslands, WithinIsland, MaskWeb };
 inline double gapSearch(const Bands &b) { return std::ceil(b.green + errorDbu + 2) + 1; }
 void gaps(const CopperInput &, const Entry &, GapScope, const Job &, Stat &, const Emit &);
 void widths(const CopperInput &, const Entry &, const Job &, Stat &, const Emit &);
+void copperDefects(const CopperInput &, const Entry &, const Job &, Stat &, const Emit &);
+Evidence drillEvidence(const Drill &);
+void duplicateDrills(const ReadView &, EntityId, const Job &, Counts &, Stat &, const ReportIssue &, const Emit &);
+void maskChecks(const Material &, const Material &, const Entry &, const Job &, LayerResult &, Stat &,
+                const ReportIssue &, const std::function<void()> &spend, const Emit &);
 } // namespace easydrc::dfm
