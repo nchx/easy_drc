@@ -107,8 +107,14 @@ class BBoxSpatialIndex {
     std::vector<EntityRef> query(const Box& bbox) const {
         if (bbox.empty())
             return {};
-        std::set<EntityRef> candidates = large_;
         const auto cells = cells_of(bbox);
+        // Most point picks touch one cell. Its entries are already sorted and unique.
+        if (cells.size() == 1 && large_.empty()) {
+            const auto it = grid_.find(cells.front());
+            if (it == grid_.end()) return {};
+            return {it->second.begin(), it->second.end()};
+        }
+        std::set<EntityRef> candidates = large_;
         if (cells.empty()) {
             for (const auto& cell : grid_)
                 candidates.insert(cell.second.begin(), cell.second.end());

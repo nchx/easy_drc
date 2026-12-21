@@ -119,6 +119,8 @@ namespace Odb::Lib::FileModel::Design
 			std::string name;			
 			unsigned int index;
 
+			// Keep the source order and repeated assignments for the DB importer.
+			std::string attributeText;
 			SubnetRecord::Vector m_subnetRecords;
 			PropertyRecord::Vector m_propertyRecords;
 

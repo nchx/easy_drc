@@ -226,8 +226,12 @@ void LayerCache::initialize(const LayerInput& input, bool analytic) {
                 }
         }
     };
-    place(input.root);
-    bulk_=analytic && input.children.empty();
+    if (input.selectedPath.empty())
+        place(input.root);
+    else
+        placements_[steps_.at(input.selectedPath.back().instance).step_definition_id]
+            .push_back({0, input.selectedPath});
+    bulk_=analytic && input.children.empty() && input.selectedPath.empty();
     for (const auto& entry : input.objects) {
         if (!bulk_) put(input,entry.first);
         else if (db::header_of(entry.second).definition_id==input.root)

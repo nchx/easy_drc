@@ -62,7 +62,7 @@ Item {
         if (viewActive)
             forceActiveFocus();
     }
-    Keys.onEscapePressed: { cancelMeasurement(); session.clearMarker() }
+    Keys.onEscapePressed: { cancelMeasurement(); session.clearMarker(); session.clearPicked() }
     Connections {
         target: view.session
         function onStepChanged() { view.cancelMeasurement(); }
@@ -138,6 +138,27 @@ Item {
                     filmColor: layerLoader.layerColor
                     Component.onCompleted: view.session.bindLayer(renderLayer, layerLoader.layerKey)
                 }
+            }
+        }
+    }
+
+    Loader {
+        id: highlight
+        anchors.fill: parent
+        active: view.session.hasPickedObject
+        sourceComponent: Pcb.FilmLayer {
+            id: overlay
+            objectName: "selectionHighlight"
+            center: boardItem.center
+            zoom: boardItem.zoom
+            mirrored: boardItem.mirrored
+            filmColor: "white"
+            readonly property ProjectSession ownerSession: view.session
+            onOwnerSessionChanged: if (ownerSession) ownerSession.updateHighlight(overlay)
+            Component.onCompleted: view.session.updateHighlight(overlay)
+            Connections {
+                target: view.session
+                function onPickedChanged() { view.session.updateHighlight(overlay); }
             }
         }
     }
@@ -242,14 +263,21 @@ Item {
         acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
         hoverEnabled: view.measureMode
         cursorShape: view.measureMode ? Qt.CrossCursor : Qt.ArrowCursor
+        property point pressPoint
+        property bool dragging: false
         property point last
         onPressed: function(mouse) {
             view.activated();
             view.forceActiveFocus();
-            last = Qt.point(mouse.x, mouse.y);
+            pressPoint = last = Qt.point(mouse.x, mouse.y);
+            dragging = false;
         }
         onPositionChanged: function(mouse) {
             if ((pressedButtons & Qt.MiddleButton) || (!view.measureMode && (pressedButtons & Qt.LeftButton))) {
+                if (!dragging && !(pressedButtons & Qt.MiddleButton)
+                        && Math.hypot(mouse.x - pressPoint.x, mouse.y - pressPoint.y) < 4)
+                    return;
+                dragging = true;
                 view.followingFit = false;
                 boardItem.pan(mouse.x - last.x, mouse.y - last.y);
             } else if (view.measureMode && view.measurePoints === 1) {
@@ -258,7 +286,13 @@ Item {
             last = Qt.point(mouse.x, mouse.y);
         }
         onClicked: function(mouse) {
-            if (!view.measureMode) return;
+            if (dragging) return;
+            if (!view.measureMode) {
+                if (mouse.button === Qt.LeftButton)
+                    view.session.pickObject(boardItem.worldAt(Qt.point(mouse.x, mouse.y)),
+                                            boardItem.zoom, boardItem.mirrored);
+                return;
+            }
             if (mouse.button === Qt.LeftButton)
                 view.measureAt(Qt.point(mouse.x, mouse.y));
             else if (mouse.button === Qt.RightButton)

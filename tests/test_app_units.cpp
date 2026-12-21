@@ -195,6 +195,58 @@ TEST(AppUnits, CopperNotchRoundTrip) {
     EXPECT_EQ(findingKindText(e, Finding{}), QStringLiteral("凹槽"));
     EXPECT_FALSE(filteredWidth(e));
 }
+TEST(AppUnits, ManufacturingRulesKeepLayerThresholdAndReportLabel) {
+    for (auto [id, label] : std::vector<std::pair<std::string, QString>>{
+             {"R2D-004", "铜到板边"}, {"R2D-005", "孔铜间距"}, {"R2D-006", "端层铜环"},
+             {"R2D-014", "孔间距"}, {"R2D-015", "槽宽"}, {"R2D-020", "阻焊桥"},
+             {"R2D-007", "酸陷阱"}, {"R2D-008", "铜碎片"}, {"R2D-016", "重复钻孔"},
+             {"R2D-021", "阻焊漏开窗"}, {"R2D-022", "丝印压窗"}}) {
+        SCOPED_TRACE(id);
+        auto def = lookup(id);
+        ASSERT_NE(def, nullptr);
+        auto entry = makeEntry(*def, id);
+        if (def->source != Role::None)
+            entry.layer = def->source == Role::SolderMask ? "smt" : "top";
+        if (def->coverage == Coverage::Feature)
+            entry.target = "smt";
+        if (id == "R2D-007")
+            entry.maxAngleDeg = 43.5;
+        if (id == "R2D-021")
+            entry.includeNonSmd = true;
+        entry.bands = {500, 800, 1300};
+        QString notice;
+        auto group = decode(QJsonDocument(encode({"g", "rules", 1, {entry}})).toJson(), notice);
+        ASSERT_EQ(group.entries.size(), 1u);
+        EXPECT_EQ(group.entries[0].id, id);
+        EXPECT_EQ(group.entries[0].layer, entry.layer);
+        EXPECT_EQ(group.entries[0].target, entry.target);
+        EXPECT_EQ(group.entries[0].maxAngleDeg, entry.maxAngleDeg);
+        EXPECT_EQ(group.entries[0].includeNonSmd, entry.includeNonSmd);
+        EXPECT_EQ(group.entries[0].bands.green, 1300);
+        auto record = holeRecord();
+        record.rules.front().entry = group.entries[0];
+        record.rules.front().coverage = def->coverage;
+        if (id == "R2D-007")
+            record.rules.front().layers.front().minimum->angleDeg = 31.25;
+        auto rule = report(record)["rules"].toArray().first().toObject();
+        if (def->coverage == Coverage::Feature)
+            EXPECT_EQ(rule["coverage"].toString(), QStringLiteral("feature"));
+        auto layer = rule["layers"].toArray().first().toObject();
+        EXPECT_EQ(layer["minimum"].toObject()["type_label"].toString(), label);
+        if (id == "R2D-007")
+            EXPECT_DOUBLE_EQ(layer["minimum"].toObject()["angle_deg"].toDouble(), 31.25);
+        EXPECT_EQ(layer["minimum"].toObject()["presence_violation"].toBool(), presenceCheck(entry));
+    }
+}
+TEST(AppUnits, TrapAngleBoundsAreCheckedOnImport) {
+    auto e = makeEntry(*lookup("R2D-007"), "angle");
+    QString notice;
+    for (double value : {-5., 0., 90.1}) {
+        e.maxAngleDeg = value;
+        const auto bytes = QJsonDocument(encode({"g", "traps", 1, {e}})).toJson();
+        EXPECT_THROW(decode(bytes, notice), std::runtime_error);
+    }
+}
 TEST(AppUnits, RuleGroupsPersistAndLoadDbu) {
     auto entry = makeEntry(*lookup("R2D-001"), "width");
     entry.layer = "top";
@@ -400,6 +452,26 @@ TEST(AppUnits, FindingKindsFollowRuleSemanticsInReportAndCsv) {
     EXPECT_FALSE(findings.contains(QString::fromUtf8("间距").toUtf8()));
 }
 
+TEST(AppUnits, PartialSearchDoesNotExportAnExactMinimum) {
+    auto record = holeRecord();
+    auto &rule = record.rules.front();
+    rule.entry = makeEntry(*lookup("R2D-014"), "spacing");
+    auto &layer = rule.layers.front();
+    layer.lower = 2500;
+    layer.minimum->value = 3000;
+    layer.minimum->grade = Grade::Clear;
+    layer.findings.clear();
+    auto summary = report(record)["rules"].toArray().first().toObject()["layers"].toArray().first().toObject();
+    EXPECT_FALSE(summary.contains("minimum"));
+    EXPECT_TRUE(summary.contains("measured_minimum"));
+    QTemporaryDir temp;
+    ASSERT_TRUE(temp.isValid());
+    for (auto name : {"report.csv", "report.html"}) {
+        auto path = temp.filePath(name);
+        exportReport(record, path, DisplayUnit::fromName("mm"));
+        EXPECT_TRUE(read(path).contains(QStringLiteral("≥0.25").toUtf8()));
+    }
+}
 TEST(AppUnits, DisplayExportPreservesHolesAndUsesSelectedUnit) {
     QTemporaryDir temp;
     ASSERT_TRUE(temp.isValid());

@@ -1406,6 +1406,7 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                 if (current) {
                     auto merged = *current;
                     merged.members.insert(merged.members.end(), net.members.begin(), net.members.end());
+                    if (net.eda_source) merged.eda_source = net.eda_source;
                     if (!net.attribute_text.empty()) {
                         merged.attribute_text = net.attribute_text;
                         merged.attributes = net.attributes;
@@ -1484,6 +1485,18 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
             net.header.source = {fingerprint, source_file(const_cast<odb::EdaDataFile&>(eda).GetPath()), db::RecordCategory::EdaData,
                                  static_cast<int64_t>(record->index), -1, -1};
             net.net_name = record->name;
+            net.eda_source = net.header.source;
+            net.attribute_text = record->attributeText;
+            // Preserve assignment order, including boolean attributes and the final ID.
+            for (size_t pos = 1; pos < net.attribute_text.size();) {
+                const auto end = net.attribute_text.find_first_of(",;", pos);
+                const auto item = net.attribute_text.substr(pos, end - pos);
+                const auto eq = item.find('=');
+                if (!item.empty())
+                    net.attributes.push_back({item.substr(0, eq), eq == std::string::npos ? "" : item.substr(eq + 1)});
+                if (end == std::string::npos) break;
+                pos = end + 1;
+            }
             net.serial_number = record->index;
             net.complete = true;
             for (const auto& subnet : record->m_subnetRecords) {
@@ -1493,12 +1506,11 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                     const auto bottom = subnet->side == Odb::Lib::BoardSide::Bottom;
                     const auto toe = toeprint_pins.find(std::make_tuple(
                         bottom, subnet->componentNumber, subnet->toeprintNumber));
-                    if (toe == toeprint_pins.end())
-                        continue;
-                    net.members.push_back({toe->second, db::EntityType::Pin, db::NetMemberRole::Pin,
-                                           static_cast<int64_t>(subnet->index), false,
-                                           net.header.source, false});
-                    continue;
+                    if (toe != toeprint_pins.end())
+                        net.members.push_back({toe->second, db::EntityType::Pin, db::NetMemberRole::Pin,
+                                               static_cast<int64_t>(subnet->index), false,
+                                               net.header.source, false});
+                    // A toeprint can also carry FIDs for its pad artwork, even without a component.
                 }
                 for (const auto& feature_id : subnet->m_featureIdRecords) {
                     if (!feature_id || feature_id->layerNumber >= eda_layers.size())
@@ -1597,6 +1609,7 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
     manifest.source_fingerprint = fingerprint;
     builder.sources.set_fingerprint(fingerprint);
     builder.sources.set_files(std::move(source_files));
+    builder.sources.set_directories(std::move(input.directories));
     builder.sources.set_origin(fs::absolute(root).lexically_normal().string());
     auto sources = std::make_shared<const db::SourceRecordStore>(std::move(builder.sources));
     const auto commit = doc.adopt(builder.finish(), std::move(sources), manifest);

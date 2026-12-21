@@ -1393,6 +1393,99 @@ TEST(Render, PanelRepeatsFlashWithTypedOccurrenceOverride) {
 }
 
 
+TEST(Render, ObjectPickingFiltersGeometryAndIsolatesPanelOccurrences) {
+    auto doc = std::make_shared<edb::PcbDocument>();
+    ASSERT_TRUE(easydrc::io::import_odb_directory(*doc, fixture::make_f2("pick_panel")).ok);
+    easydrc::app::ProjectSession session(doc, doc->current_root_step(), "test", "", "top");
+    const auto revision = doc->current_revision();
+    auto pick = [&](int mask, QPointF point) {
+        session.setPickMask(mask);
+        session.pickObject(point, 100, false);
+        return !session.objectProperties().isEmpty();
+    };
+    EXPECT_TRUE(pick(1, {5, 5}));
+    EXPECT_FALSE(pick(2, {5, 5}));
+    EXPECT_TRUE(pick(2, {0, 0}));
+    EXPECT_TRUE(pick(8, {13.5, 5}));
+    EXPECT_FALSE(pick(8, {14.25, 5})); // hole
+    EXPECT_TRUE(pick(8, {15, 5})); // island
+    EXPECT_FALSE(pick(4, {33.45, 2.45})); // bbox corner outside round flash
+    ASSERT_TRUE(pick(4, {33, 2}));
+    const auto mm = session.objectProperties();
+    session.setUnit("mil");
+    EXPECT_NE(mm, session.objectProperties());
+    session.setPickMask(3);
+    EXPECT_TRUE(session.objectProperties().isEmpty());
+    ASSERT_TRUE(pick(15, {33, 2}));
+    session.setLayerVisible(session.layers()->rowOf("top"), false);
+    EXPECT_TRUE(session.objectProperties().isEmpty());
+    EXPECT_FALSE(pick(15, {33, 2}));
+    EXPECT_EQ(revision, doc->current_revision());
+}
+
+TEST(Render, NetPickingUsesExplicitMembersAndTracksVisibleLayers) {
+    const auto root = fixture::make_f1("pick_net");
+    fixture::write_file(root / "steps/pcb/layers/bot/features",
+        "UNITS=MM\n$1 r1000\nP 5 5 1 P 0 0;\n");
+    fixture::write_file(root / "steps/pcb/eda/data",
+        "HDR pick\nUNITS=MM\nLYR top bot drill\n"
+        "NET GND ;0=3,1;ID=42\nSNT TRC\nFID C 0 0\nFID C 1 0\n"
+        "SNT TOP T 0 0\nFID C 0 2\n"
+        "NET $NONE$ ;;ID=43\nSNT TRC\nFID C 0 1\n");
+    auto doc = std::make_shared<edb::PcbDocument>();
+    const auto result = easydrc::io::import_odb_directory(*doc, root);
+    ASSERT_TRUE(result.ok) << result.error;
+    easydrc::app::ProjectSession session(doc, doc->current_root_step(), "test", "", "top");
+    auto property = [&](QString name) -> QString {
+        for (const auto& item : session.objectProperties()) {
+            const auto row = item.toMap();
+            if (row.value("key").toString() == name) return row.value("value").toString();
+        }
+        return {};
+    };
+    session.pickObject({3, 2}, 100, false);
+    EXPECT_EQ(property("类型"), QStringLiteral("焊盘"));
+    EXPECT_EQ(property("网络"), QStringLiteral("GND"));
+    session.setPickMask(16);
+    session.pickObject({3, 2}, 100, false);
+    ASSERT_EQ(property("类型"), QStringLiteral("网络"));
+    EXPECT_EQ(property("网络"), QStringLiteral("GND"));
+    EXPECT_EQ(property("ID"), QStringLiteral("42"));
+    EXPECT_EQ(property("0"), QStringLiteral("3"));
+    EXPECT_EQ(property("高亮图元"), QStringLiteral("2"));
+    session.setLayerVisible(session.layers()->rowOf("bot"), true);
+    EXPECT_EQ(property("高亮图元"), QStringLiteral("3"));
+    session.setLayerVisible(session.layers()->rowOf("top"), false);
+    EXPECT_EQ(property("高亮图元"), QStringLiteral("1"));
+    session.setLayerVisible(session.layers()->rowOf("bot"), false);
+    EXPECT_FALSE(session.hasPickedObject());
+    session.setLayerVisible(session.layers()->rowOf("top"), true);
+    session.pickObject({0, 0}, 100, false);
+    EXPECT_FALSE(session.hasPickedObject());
+    session.setPickMask(31);
+    session.pickObject({0, 0}, 100, false);
+    EXPECT_EQ(property("类型"), QStringLiteral("圆弧"));
+    session.pickObject({5, 5}, 100, false);
+    EXPECT_EQ(property("类型"), QStringLiteral("直线"));
+    EXPECT_EQ(property("网络"), QStringLiteral("GND"));
+    // The smaller bottom pad beats the top trace in either orientation.
+    session.setLayerVisible(session.layers()->rowOf("bot"), true);
+    for (bool mirrored : {false, true}) {
+        session.pickObject({5, 5}, 100, mirrored);
+        EXPECT_EQ(property("类型"), QStringLiteral("焊盘"));
+        EXPECT_EQ(property("图层"), QStringLiteral("bot"));
+        EXPECT_EQ(property("网络"), QStringLiteral("GND"));
+    }
+    session.pickObject({5.52, 5}, 100, false);
+    EXPECT_EQ(property("类型"), QStringLiteral("直线"));
+    session.setPickMask(16);
+    session.pickObject({5, 5}, 100, false);
+    EXPECT_EQ(property("类型"), QStringLiteral("网络"));
+    EXPECT_EQ(property("高亮图元"), QStringLiteral("3"));
+    session.setPickMask(15);
+    EXPECT_FALSE(session.hasPickedObject());
+}
+
 TEST(Render, LayerPanelVisibilityComposesIndependentFilms) {
     const auto root = fixture::make_f1("render_multilayer");
     // Keep a mixed-case matrix name so the renderer must use the model's source key.
@@ -1445,6 +1538,12 @@ TEST(Render, LayerPanelVisibilityComposesIndependentFilms) {
     EXPECT_EQ(pixel(image, 240), topColor);
     EXPECT_EQ(pixel(image, 320), QColor(Qt::black));
 
+    session.pickObject({12, 5}, camera->zoom(), false);
+    surface.frame();
+    EXPECT_EQ(pixel(surface.frame(), 240), QColor(Qt::white));
+    session.pickObject({10, 5}, camera->zoom(), false);
+    EXPECT_EQ(pixel(surface.frame(), 240), topColor);
+
     session.setLayerVisible(bottom, true);
     image = surface.frame();
     EXPECT_EQ(pixel(image, 240), topColor);
@@ -1496,6 +1595,48 @@ TEST(Render, MiscDocumentLayerRemainsInPanel) {
     EXPECT_EQ(model->data(model->index(document), easydrc::app::LayerListModel::CountRole).toInt(), 1);
 }
 
+
+TEST(Dfm, RuleEditorManufacturingOptions) {
+    using namespace easydrc::app;
+    const auto path = fixture::make_f1("dfm-editor-manufacturing");
+    fixture::write_file(path / "matrix/matrix", fixture::f1_matrix() +
+                        "LAYER {\nNAME=mask\nROW=4\nCONTEXT=BOARD\nTYPE=SOLDER_MASK\nPOLARITY=POSITIVE\n}\n");
+    fixture::write_file(path / "steps/pcb/layers/mask/features", "UNITS=MM\n");
+    ProjectWorkspace workspace;
+    ASSERT_TRUE(workspace.openProject(pathString(path)).isEmpty());
+    auto* session = workspace.currentSession();
+    ASSERT_NE(session, nullptr);
+    auto* editor = session->ruleEditor();
+    editor->newGroup();
+    editor->setGroupName(QStringLiteral("制造检查"));
+    ASSERT_TRUE(editor->selectRuleByName(QStringLiteral("酸陷阱")));
+    editor->setRuleEnabled(editor->currentRule(), true);
+    EXPECT_TRUE(editor->angleVisible());
+    editor->setMaxAngle(QStringLiteral("95"));
+    EXPECT_FALSE(editor->save());
+    EXPECT_EQ(editor->focusField(), QStringLiteral("maxAngle"));
+    editor->setMaxAngle(QStringLiteral("45"));
+    ASSERT_TRUE(editor->selectRuleByName(QStringLiteral("阻焊漏开窗")));
+    editor->setRuleEnabled(editor->currentRule(), true);
+    ASSERT_TRUE(editor->maskOptionsVisible());
+    EXPECT_TRUE(editor->presenceOnly());
+    EXPECT_TRUE(editor->padOptionsVisible());
+    editor->clearLayers();
+    editor->setLayerChecked(layerIndexFor(editor, QStringLiteral("bot")), true);
+    ASSERT_EQ(editor->maskLayers().size(), 2);
+    editor->selectMask(1);
+    editor->setIncludeNonSmd(true);
+    ASSERT_TRUE(editor->save()) << editor->message().toStdString();
+    const auto& entries = session->dfmController().group().entries;
+    ASSERT_EQ(entries.size(), 2u);
+    EXPECT_EQ(entries[0].maxAngleDeg, 45);
+    EXPECT_TRUE(entries[1].includeNonSmd);
+    EXPECT_EQ(entries[1].target, "mask");
+    editor->beginEdit();
+    ASSERT_TRUE(editor->selectRuleByName(QStringLiteral("R2D-021")));
+    EXPECT_EQ(editor->maskIndex(), 1);
+    EXPECT_TRUE(editor->includeNonSmd());
+}
 
 TEST(Dfm, RuleEditorModelEditsAndSavesRules) {
     using namespace easydrc::app;
@@ -3011,7 +3152,7 @@ TEST(Shell, QmlShellLoadsPureQmlStructure) {
     EXPECT_TRUE(window->property("workspace").isValid());
     const char* const objectNames[] = {
         "projectDock",      "outputDock",       "documentArea",     "documentTabs",
-        "documentTabsBar",
+        "documentTabsBar",  "inspectorDock",    "inspectorDockAction", "objectProperties",
         "dfmManager",       "dfmResults",       "displayUnit",      "closeProject",
         "fileMenu",         "viewMenu",         "helpMenu",         "openDirectory",
         "projectDockAction", "outputDockAction", "outputTabs",       "dfmFindings",

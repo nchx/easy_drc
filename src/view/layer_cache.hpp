@@ -77,6 +77,8 @@ struct Draw {
 
 struct LayerInput {
     db::EntityId root;
+    // Selection overlays draw only the picked occurrence.
+    std::vector<db::PlacementRef> selectedPath;
     std::map<db::EntityId, db::StepInstance> steps;
     std::map<db::EntityId, std::vector<db::EntityId>> children;
     std::map<db::EntityRef, db::EntityPayload> objects;

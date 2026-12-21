@@ -24,10 +24,11 @@ struct Board {
         s.profile_complete = true;
         step = b.add(EntityPayload{s});
     }
-    EntityId layer(std::string name, LayerType type = LayerType::Signal) {
+    EntityId layer(std::string name, LayerType type = LayerType::Signal, int row = -1) {
         LayerDefinition l;
         l.name = name;
         l.matrix_type = type;
+        l.row = row;
         l.matrix_context = LayerContext::Board;
         return b.add(EntityPayload{l});
     }
@@ -431,6 +432,435 @@ TEST(Dfm, HolesAndIsolation) {
         EXPECT_DOUBLE_EQ(l.minimum->limitDbu, 1500);
     }
 }
+Entry rule(const std::string &id, const std::string &layer = {}) {
+    auto e = makeEntry(*lookup(id), id + layer);
+    e.layer = layer;
+    return e;
+}
+Drill roundHole(const Board &board, Point center, Plating plating) {
+    Drill d;
+    d.header.definition_id = board.step;
+    d.kind = DrillKind::Through;
+    d.location = center;
+    d.plating = plating;
+    d.start_layer = "TOP";
+    d.end_layer = "BOT";
+    d.diameter_mm = .1;
+    d.drill_diameter_mm = .2;
+    return d;
+}
+TEST(Dfm, DrillSpacingSlotWidthAndBudget) {
+    Board b;
+    auto d = roundHole(b, {0, 0}, Plating::Plated);
+    auto id = b.b.add(EntityPayload{d});
+    d.kind = DrillKind::Slot;
+    d.location = {4500, 0};
+    d.slot_width_mm = .1;
+    d.slot_height_mm = .5;
+    d.rotation_deg = 90;
+    auto slot = b.b.add(EntityPayload{d});
+    d.location = {50000, 0};
+    b.b.add(EntityPayload{d});
+    auto doc = b.document();
+    Group g{"g", "drills", 1, {rule("R2D-014"), rule("R2D-015"), rule("R2D-012")}};
+    auto out = run(doc, g);
+    ASSERT_TRUE(out.complete);
+    auto &pairs = out.rules.at(0).layers.at(0);
+    EXPECT_EQ(pairs.units.planned, 3);
+    EXPECT_EQ(pairs.units.done(), 3);
+    ASSERT_EQ(pairs.findings.size(), 1u);
+    auto &f = pairs.findings.front();
+    EXPECT_DOUBLE_EQ(f.value, 1500);
+    EXPECT_EQ(f.grade, Grade::Yellow);
+    EXPECT_EQ(f.a.ref.id, id);
+    EXPECT_EQ(f.b.ref.id, slot);
+    EXPECT_DOUBLE_EQ(f.a.point.x(), 500);
+    EXPECT_DOUBLE_EQ(f.b.point.x(), 2000);
+    EXPECT_EQ(out.rules.at(1).units.get(Status::Fail), 2);
+    EXPECT_EQ(out.rules.at(1).units.get(Status::Empty), 1);
+    EXPECT_EQ(out.rules.at(2).units.get(Status::Fail), 1);
+    g.entries[0].budget = 0;
+    auto limited = run(doc, g);
+    EXPECT_FALSE(limited.complete);
+    EXPECT_GT(limited.rules[0].units.get(Status::Skipped), 0);
+}
+TEST(Dfm, InvalidHolesDoNotHideLaterDrillPairsOrDuplicates) {
+    Board b;
+    auto bad = roundHole(b, {20000, 0}, Plating::Plated);
+    bad.diameter_mm = 0;
+    auto badId = b.b.add(EntityPayload{bad});
+    b.b.add(EntityPayload{bad});
+    auto valid = roundHole(b, {0, 0}, Plating::Plated);
+    auto first = b.b.add(EntityPayload{valid});
+    b.b.add(EntityPayload{valid});
+    auto result = run(b.document(), {"g", "drills", 1, {rule("R2D-014"), rule("R2D-016")}});
+    EXPECT_FALSE(result.complete);
+    ASSERT_EQ(result.diagnostics.size(), 4u);
+    EXPECT_EQ(result.diagnostics.front().source.ref.id, badId);
+    for (auto &rule : result.rules) {
+        auto &layer = rule.layers.at(0);
+        EXPECT_FALSE(layer.complete);
+        EXPECT_EQ(layer.units.done(), layer.units.planned);
+        EXPECT_EQ(layer.units.get(Status::Fail), 1);
+        ASSERT_EQ(layer.findings.size(), 1u);
+        EXPECT_EQ(layer.findings.front().a.ref.id, first);
+    }
+    EXPECT_EQ(result.rules.at(0).units.get(Status::Unknown), 5);
+    EXPECT_EQ(result.rules.at(1).units.get(Status::Unknown), 2);
+    EXPECT_EQ(result.rules.at(1).units.get(Status::Pass), 1);
+}
+TEST(Dfm, CrossingSlotsAndSeparatedSpans) {
+    Board b;
+    auto d = roundHole(b, {0, 0}, Plating::Plated);
+    d.kind = DrillKind::Slot;
+    d.slot_width_mm = .1;
+    d.slot_height_mm = .9;
+    d.rotation_deg = 45;
+    d.span_confirmed = true;
+    d.z_min_mm = -0.3;
+    b.b.add(EntityPayload{d});
+    d.rotation_deg = -45;
+    b.b.add(EntityPayload{d});
+    d.z_min_mm = -1.6;
+    d.z_max_mm = -1.3;
+    b.b.add(EntityPayload{d});
+    d.location = {50000, 0};
+    b.b.add(EntityPayload{d});
+    auto out = run(b.document(), {"g", "drills", 1, {rule("R2D-014")}});
+    ASSERT_TRUE(out.complete);
+    auto &pairs = out.rules.at(0).layers.at(0);
+    EXPECT_EQ(pairs.units.get(Status::Empty), 4);
+    EXPECT_EQ(pairs.units.get(Status::Pass), 1);
+    ASSERT_EQ(pairs.findings.size(), 1u);
+    EXPECT_DOUBLE_EQ(pairs.findings.front().value, 0);
+}
+TEST(Dfm, CopperProfileUsesCutoutsAndMergedIslands) {
+    Board b;
+    b.add({}, box(0, 0, 40000, 40000));
+    b.add({}, box(10000, 10000, 20000, 20000), true);
+    auto top = b.layer("top");
+    b.add(top, box(4000, 11000, 7000, 13000));
+    auto owner = b.add(top, box(6500, 11000, 9000, 13000));
+    b.add(top, box(30000, -1000, 31000, 1200));
+    auto out = run(b.document(), {"g", "board", 1, {rule("R2D-004", "top")}});
+    ASSERT_TRUE(out.complete);
+    auto &findings = out.rules[0].layers.at(0).findings;
+    ASSERT_EQ(findings.size(), 2u);
+    EXPECT_DOUBLE_EQ(findings[0].value, 0);
+    EXPECT_DOUBLE_EQ(findings[1].value, 1000);
+    EXPECT_EQ(findings[1].a.ref.id, owner);
+}
+TEST(Dfm, MissingProfileDoesNotBlockOtherOperators) {
+    Board b;
+    auto top = b.layer("top");
+    b.add(top, box(0, 0, 10000, 10000));
+    auto out = run(b.document(), {"g", "board", 1, {rule("R2D-004", "top"), rule("R2D-002", "top")}});
+    EXPECT_FALSE(out.complete);
+    EXPECT_EQ(out.rules.at(0).units.get(Status::Unknown), 1);
+    EXPECT_EQ(out.rules.at(1).units.get(Status::Pass), 1);
+}
+TEST(Dfm, TerminalRingAndNpthUseFinishedEdgesAndActualCopper) {
+    Board b;
+    auto top = b.layer("top");
+    b.layer("inner");
+    b.layer("bot");
+    b.add(top, box(-1500, -2000, 10000, 2000));
+    b.add(top, box(4500, -1000, 5500, 1000), true);
+    b.b.add(EntityPayload{roundHole(b, {0, 0}, Plating::Plated)});
+    b.b.add(EntityPayload{roundHole(b, {5000, 0}, Plating::Plated)});
+    b.b.add(EntityPayload{roundHole(b, {12000, 0}, Plating::Unplated)});
+    b.b.add(EntityPayload{roundHole(b, {7500, 0}, Plating::Unplated)});
+    auto out = run(b.document(), {"g", "holes", 1, {rule("R2D-005", "top"), rule("R2D-006", "top"),
+                                                    rule("R2D-006", "inner"), rule("R2D-006", "bot")}});
+    ASSERT_TRUE(out.complete);
+    auto &npth = out.rules.at(0).layers.at(0).findings;
+    auto &ring = out.rules.at(1).layers.at(0).findings;
+    ASSERT_EQ(npth.size(), 2u);
+    ASSERT_EQ(ring.size(), 2u);
+    EXPECT_DOUBLE_EQ(npth[0].value, 0);
+    EXPECT_DOUBLE_EQ(npth[1].value, 1500);
+    EXPECT_DOUBLE_EQ(ring[0].value, 0);
+    EXPECT_DOUBLE_EQ(ring[1].value, 1000);
+    EXPECT_EQ(out.rules.at(2).layers.at(0).status, Status::Empty);
+    EXPECT_EQ(out.rules.at(3).units.get(Status::Fail), 2);
+}
+TEST(Dfm, UnknownPlatingCannotPassAndDoesNotBlockDimensions) {
+    Board b;
+    b.layer("top");
+    b.b.add(EntityPayload{roundHole(b, {2000, 0}, Plating::Unknown)});
+    auto out = run(b.document(), {"g", "holes", 1, {rule("R2D-005", "top"), rule("R2D-006", "top"),
+                                                    rule("R2D-012")}});
+    EXPECT_FALSE(out.complete);
+    EXPECT_EQ(out.rules.at(0).units.get(Status::Unknown), 1);
+    EXPECT_EQ(out.rules.at(1).units.get(Status::Unknown), 1);
+    EXPECT_TRUE(out.rules.at(2).complete);
+}
+TEST(Dfm, SlottedRingUsesExposedCopperAfterMergingAndRespectsGreenLimit) {
+    Board b;
+    auto top = b.layer("top");
+    b.add(top, box(-5000, -3000, 500, 3000));
+    b.add(top, box(-500, -3000, 5000, 3000));
+    auto d = roundHole(b, {0, 0}, Plating::Plated);
+    d.kind = DrillKind::Slot;
+    d.slot_width_mm = .1;
+    d.slot_height_mm = .5;
+    d.rotation_deg = 90;
+    b.b.add(EntityPayload{d});
+    d.location = {3000, 0};
+    b.b.add(EntityPayload{d});
+    auto out = run(b.document(), {"g", "holes", 1, {rule("R2D-006", "top"), rule("R2D-002", "top")}});
+    ASSERT_TRUE(out.complete);
+    auto &layer = out.rules.at(0).layers.at(0);
+    EXPECT_EQ(layer.units.get(Status::Pass), 1);
+    ASSERT_EQ(layer.findings.size(), 1u);
+    EXPECT_DOUBLE_EQ(layer.findings.front().value, 0);
+    EXPECT_EQ(out.rules.at(1).units.get(Status::Pass), 1);
+}
+TEST(Dfm, MaskWebIncludesSameNetAndNotchesOnlyOnMask) {
+    Board b;
+    auto mask = b.layer("mask", LayerType::SolderMask);
+    b.layer("top");
+    b.add(mask, box(0, 0, 3000, 8000), false, "GND");
+    b.add(mask, box(3500, 0, 6500, 8000), false, "GND");
+    b.add(mask, box(20000, 0, 30000, 8000));
+    b.add(mask, box(23000, 2000, 23750, 9000), true);
+    auto doc = b.document();
+    auto out = run(doc, {"g", "mask", 1, {rule("R2D-020", "mask")}});
+    ASSERT_TRUE(out.complete);
+    auto &webs = out.rules[0].layers.at(0).findings;
+    ASSERT_EQ(webs.size(), 2u);
+    EXPECT_DOUBLE_EQ(webs[0].value, 500);
+    EXPECT_DOUBLE_EQ(webs[1].value, 750);
+    EXPECT_EQ(webs[1].grade, Grade::Yellow);
+    EXPECT_FALSE(run(doc, {"g", "mask", 1, {rule("R2D-020", "top")}}).complete);
+}
+TEST(Dfm, ManufacturingChecksOnImportedOdbStack) {
+    auto path = fixture::make_f1("dfm-manufacturing");
+    auto layers = path / "steps/pcb/layers";
+    fixture::write_file(path / "matrix/matrix",
+                        "LAYER {\nNAME=mask\nROW=1\nCONTEXT=BOARD\nTYPE=SOLDER_MASK\nPOLARITY=POSITIVE\n}\n"
+                        "LAYER {\nNAME=top\nROW=2\nCONTEXT=BOARD\nTYPE=SIGNAL\nPOLARITY=POSITIVE\n}\n"
+                        "LAYER {\nNAME=core\nROW=3\nCONTEXT=BOARD\nTYPE=DIELECTRIC\nPOLARITY=POSITIVE\n}\n"
+                        "LAYER {\nNAME=bot\nROW=4\nCONTEXT=BOARD\nTYPE=SIGNAL\nPOLARITY=POSITIVE\n}\n"
+                        "LAYER {\nNAME=drill\nROW=5\nCONTEXT=BOARD\nTYPE=DRILL\nPOLARITY=POSITIVE\n"
+                        "START_NAME=top\nEND_NAME=bot\n}\n");
+    fixture::write_file(layers / "top/attrlist", "UNITS=MM\n.copper_weight = 35\n");
+    fixture::write_file(layers / "bot/attrlist", "UNITS=MM\n.copper_weight = 35\n");
+    fixture::write_file(layers / "bot/features", "UNITS=MM\n");
+    fixture::write_file(layers / "core/features", "UNITS=MM\n");
+    fixture::write_file(layers / "core/attrlist", "UNITS=MM\n.layer_dielectric = 1.5\n");
+    fixture::write_file(layers / "top/features", "UNITS=MM\n$1 r400\nP 0.3 2 1 P 0 0;\n");
+    fixture::write_file(layers / "mask/features", "UNITS=MM\n$1 r400\nP 0.3 2 1 P 0 0;\nP 0.75 2 1 P 0 0;\n");
+    fixture::write_file(layers / "drill/features",
+                        "UNITS=MM\n$1 r200\n$2 r100\nP 0.3 2 1 P 0 0;\nL 0.6 2 1.6 2 2 P 0;\n");
+    fixture::write_file(layers / "drill/tools",
+                        "UNITS=MM\nTOOLS {\nNUM=1\nTYPE=PLATED\nFINISH_SIZE=200\nDRILL_SIZE=250\n}\n"
+                        "TOOLS {\nNUM=2\nTYPE=NON_PLATED\nFINISH_SIZE=100\nDRILL_SIZE=100\n}\n");
+    auto doc = std::make_shared<PcbDocument>();
+    ASSERT_TRUE(easydrc::io::import_odb_directory(*doc, path).ok);
+    auto out = run(doc, {"g", "odb", 1, {rule("R2D-004", "top"), rule("R2D-005", "top"),
+                                          rule("R2D-006", "top"), rule("R2D-014"), rule("R2D-015"),
+                                          rule("R2D-020", "mask")}});
+    ASSERT_TRUE(out.complete) << (out.diagnostics.empty() ? out.state : out.diagnostics.front().message);
+    ASSERT_EQ(out.rules.size(), 6u);
+    const double expected[] = {1000, 500, 1000, 1500, 1000, 500};
+    for (size_t i = 0; i < out.rules.size(); ++i) {
+        SCOPED_TRACE(out.rules[i].entry.id);
+        auto &findings = out.rules[i].layers.at(0).findings;
+        ASSERT_EQ(findings.size(), 1u);
+        EXPECT_NEAR(findings.front().value, expected[i], chordDbu + 1);
+    }
+}
+TEST(Dfm, AcidRecessAngleOpeningAndConvexTip) {
+    Board b;
+    auto top = b.layer("top");
+    auto add = [&](kl::Region r) {
+        Surface s;
+        s.header.definition_id = b.step;
+        s.header.layer_id = top;
+        s.header.layer = "top";
+        s.header.draw_order = b.order++;
+        s.outline = OutlineBlock::from_polygon(*r.begin());
+        return b.b.add(EntityPayload{s});
+    };
+    auto src = add(polygon({{0, 0}, {0, 5000}, {2000, 5000}, {2400, 3000}, {2800, 5000},
+                            {5000, 5000}, {5000, 0}}));
+    add(polygon({{10000, 0}, {10400, 2000}, {10800, 0}}));
+    auto doc = b.document();
+    auto acid = rule("R2D-007", "top");
+    auto test = [&] { return run(doc, {"g", "traps", 1, {acid}}); };
+    auto result = test();
+    ASSERT_TRUE(result.complete);
+    const auto &hits = result.rules.at(0).layers.at(0).findings;
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_EQ(hits[0].a.ref.id, src);
+    EXPECT_DOUBLE_EQ(hits[0].value, 800);
+    EXPECT_NEAR(hits[0].angleDeg, 22.62, .01);
+    acid.maxAngleDeg = 20;
+    EXPECT_TRUE(test().passed);
+    acid.maxAngleDeg = 60;
+    acid.bands = {800, 800, 800};
+    EXPECT_TRUE(test().passed);
+    acid.maxAngleDeg = 91;
+    EXPECT_FALSE(test().complete);
+}
+TEST(Dfm, SliverUsesRotatedWidthOfMergedIsland) {
+    Board b;
+    auto top = b.layer("top");
+    Surface s;
+    s.header.definition_id = b.step;
+    s.header.layer_id = top;
+    s.header.layer = "top";
+    s.outline = OutlineBlock::from_polygon(*polygon({{0, 0}, {3000, 4000}, {2600, 4300}, {-400, 300}}).begin());
+    b.b.add(EntityPayload{s});
+    b.add(top, box(8000, 0, 8700, 5000));
+    b.add(top, box(8700, 0, 9400, 5000));
+    b.add(top, box(11000, 0, 12250, 5000));
+    auto out = run(b.document(), {"g", "slivers", 1, {rule("R2D-008", "top")}});
+    ASSERT_TRUE(out.complete);
+    const auto &hits = out.rules.at(0).layers.at(0).findings;
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_NEAR(hits.front().value, 500, .001);
+    EXPECT_EQ(hits.front().region.size(), 1u);
+    EXPECT_DOUBLE_EQ(hits.front().areaDbu2, 2500000);
+}
+TEST(Dfm, DuplicateDrillKeepsFirstAndSeparatesToolsAndSpans) {
+    Board b;
+    auto d = roundHole(b, {4000, 5000}, Plating::Plated);
+    d.header.source.file = "drill/features";
+    auto first = b.b.add(EntityPayload{d});
+    d.header.source.ordinal = 1;
+    b.b.add(EntityPayload{d});
+    d.header.source.ordinal = 2;
+    b.b.add(EntityPayload{d});
+    for (int i = 0; i < 6; ++i) {
+        auto other = d;
+        if (i == 0) other.header.source.file = "backdrill/features";
+        if (i == 1) other.diameter_mm *= 2;
+        if (i == 2) other.drill_diameter_mm *= 2;
+        if (i == 3) other.end_layer = "inner";
+        if (i == 4) other.plating = Plating::Unplated;
+        if (i == 5) other.location = {4001, 5000};
+        b.b.add(EntityPayload{other});
+    }
+    d.kind = DrillKind::Slot;
+    d.slot_height_mm = 1;
+    d.slot_width_mm = .1;
+    auto slot = b.b.add(EntityPayload{d});
+    d.rotation_deg = 180;
+    b.b.add(EntityPayload{d});
+    d.rotation_deg = 90;
+    b.b.add(EntityPayload{d});
+    auto doc = b.document();
+    auto duplicate = rule("R2D-016");
+    auto out = run(doc, {"g", "drills", 1, {duplicate}});
+    ASSERT_TRUE(out.complete);
+    auto &layer = out.rules.at(0).layers.at(0);
+    ASSERT_EQ(layer.findings.size(), 3u);
+    EXPECT_EQ(layer.findings[0].a.ref.id, first);
+    EXPECT_EQ(layer.findings[1].a.ref.id, first);
+    EXPECT_EQ(layer.findings[2].a.ref.id, slot);
+    EXPECT_EQ(layer.units.get(Status::Pass), 9);
+    EXPECT_EQ(layer.units.get(Status::Fail), 3);
+    duplicate.budget = 1;
+    EXPECT_FALSE(run(doc, {"g", "drills", 1, {duplicate}}).complete);
+}
+TEST(Dfm, MissingMaskHonorsExposurePolarityAndPadScope) {
+    auto job = fixture::make_f1("missing-mask-odb");
+    fixture::write_file(job / "matrix/matrix",
+                        "LAYER {\nNAME=mt\nROW=0\nCONTEXT=BOARD\nTYPE=SOLDER_MASK\nPOLARITY=POSITIVE\n}\n" +
+                        fixture::f1_matrix() +
+                        "LAYER {\nNAME=mb\nROW=4\nCONTEXT=BOARD\nTYPE=SOLDER_MASK\nPOLARITY=POSITIVE\n}\n");
+    auto layers = job / "steps/pcb/layers";
+    fixture::write_file(layers / "top/features",
+                        "UNITS=MM\n$1 r500\n@0 .smd\nP 1 1 1 P 0 0;0;\nP 2 1 1 P 0 0;0;\nP 3 1 1 P 0 0;\n");
+    fixture::write_file(layers / "mt/features",
+                        "UNITS=MM\n$1 r500\nP 1 1 1 P 0 0;\nP 2 1 1 P 0 0;\nP 2 1 1 N 0 0;\n");
+    fixture::write_file(layers / "mb/features", "UNITS=MM\n$1 r500\nP 2 1 1 P 0 0;\n");
+    auto doc = std::make_shared<PcbDocument>();
+    ASSERT_TRUE(easydrc::io::import_odb_directory(*doc, job).ok);
+    auto e = rule("R2D-021", "top");
+    auto test = [&] { return run(doc, {"g", "mask", 1, {e}}); };
+    auto out = test();
+    ASSERT_TRUE(out.complete) << (out.diagnostics.empty() ? out.state : out.diagnostics.front().message);
+    auto &layer = out.rules.at(0).layers.at(0);
+    EXPECT_EQ(layer.target, "mt");
+    ASSERT_EQ(layer.findings.size(), 1u);
+    EXPECT_DOUBLE_EQ(layer.findings[0].a.point.x(), 20000);
+    EXPECT_EQ(layer.units.get(Status::Empty), 1);
+    e.includeNonSmd = true;
+    EXPECT_EQ(test().rules.at(0).units.get(Status::Fail), 2);
+    e.target = "mb";
+    EXPECT_FALSE(test().complete);
+}
+TEST(Dfm, MissingMaskIsolatesUnresolvedAttributesAndAcceptsAllFlash) {
+    auto entry = rule("R2D-021", "top");
+    auto job = fixture::make_f1("missing-mask-attributes");
+    fixture::write_file(job / "matrix/matrix",
+                        "LAYER {\nNAME=mt\nROW=0\nCONTEXT=BOARD\nTYPE=SOLDER_MASK\nPOLARITY=POSITIVE\n}\n" +
+                        fixture::f1_matrix());
+    fixture::write_file(job / "steps/pcb/layers/top/features",
+                        "UNITS=MM\n$1 r500\n@0 .smd\nP 1 1 1 P 0 0;0=unknown;\nP 2 1 1 P 0 0;0;\n");
+    fixture::write_file(job / "steps/pcb/layers/mt/features", "UNITS=MM\n");
+    auto doc = std::make_shared<PcbDocument>();
+    ASSERT_TRUE(easydrc::io::import_odb_directory(*doc, job).ok);
+    auto checkMask = [&] { return run(doc, {"g", "mask", 1, {entry}}); };
+    auto partial = checkMask();
+    EXPECT_FALSE(partial.complete);
+    EXPECT_EQ(partial.rules.at(0).units.get(Status::Unknown), 1);
+    EXPECT_EQ(partial.rules.at(0).units.get(Status::Fail), 1);
+    entry.includeNonSmd = true;
+    auto all = checkMask();
+    EXPECT_TRUE(all.complete);
+    EXPECT_EQ(all.rules.at(0).units.get(Status::Fail), 2);
+}
+TEST(Dfm, SilkMaskMatchesFaceAndKeepsPartialTextDiagnostic) {
+    Board b;
+    auto silk = b.layer("silk", LayerType::SilkScreen, 1);
+    auto mt = b.layer("mt", LayerType::SolderMask, 2);
+    b.layer("top", LayerType::Signal, 3);
+    b.layer("inner", LayerType::Signal, 4);
+    b.layer("bot", LayerType::Signal, 5);
+    b.layer("mb", LayerType::SolderMask, 6);
+    b.add(mt, box(0, 0, 10000, 10000));
+    b.add(silk, box(200, 500, 500, 1200));
+    b.add(silk, box(10200, 0, 11000, 800));
+    b.add(silk, box(11000, 0, 12000, 800));
+    TextGraphic text;
+    text.header.definition_id = b.step;
+    text.header.layer_id = silk;
+    text.header.layer = "silk";
+    text.text = "U1";
+    b.b.add(EntityPayload{text});
+    auto doc = b.document();
+    auto out = run(doc, {"g", "silk", 1, {rule("R2D-022", "silk")}});
+    EXPECT_FALSE(out.complete);
+    ASSERT_FALSE(out.diagnostics.empty());
+    EXPECT_EQ(out.diagnostics.front().code, "text");
+    auto &layer = out.rules.at(0).layers.at(0);
+    ASSERT_EQ(layer.findings.size(), 2u);
+    EXPECT_EQ(layer.targetId, mt);
+    EXPECT_EQ(layer.units.get(Status::Unknown), 1);
+    EXPECT_EQ(layer.findings[0].grade, Grade::Red);
+    EXPECT_DOUBLE_EQ(layer.findings[1].value, 200);
+    EXPECT_EQ(layer.findings[1].grade, Grade::Yellow);
+    EXPECT_FALSE(run(doc, {"g", "inner", 1, {rule("R2D-021", "inner")}}).complete);
+}
+TEST(Dfm, AmbiguousMaskNeedsExplicitBinding) {
+    Board b;
+    auto silk = b.layer("silk", LayerType::SilkScreen);
+    b.layer("mask1", LayerType::SolderMask);
+    auto mask = b.layer("mask2", LayerType::SolderMask);
+    b.add(silk, box(0, 0, 500, 500));
+    b.add(mask, box(500, 0, 800, 500));
+    auto doc = b.document();
+    auto e = rule("R2D-022", "silk");
+    EXPECT_FALSE(run(doc, {"g", "silk", 1, {e}}).complete);
+    e.target = "mask2";
+    auto out = run(doc, {"g", "silk", 1, {e}});
+    ASSERT_TRUE(out.complete);
+    EXPECT_EQ(out.rules.at(0).units.get(Status::Fail), 1);
+}
 TEST(Dfm, MissingAndCancellation) {
     Board b;
     auto id = b.layer("top");
@@ -475,6 +905,20 @@ TEST(Dfm, AttributeDictionaryAndPairs) {
                                 [](auto &stat) { return stat.op == "resolve_material@1"; }),
                   1);
     }
+}
+TEST(Dfm, UnresolvedPadDoesNotHideKnownSmdPairs) {
+    auto job = fixture::make_f1("dfm-partial-smd");
+    fixture::write_file(job / "steps/pcb/layers/top/features",
+                        "UNITS=MM\n$1 r1000\n@0 .smd\nP 3 1 1 P 0 0;0=unknown;\n"
+                        "P 1 1 1 P 0 0;0;\nP 2.1 1 1 P 0 0;0;\n");
+    auto doc = std::make_shared<PcbDocument>();
+    ASSERT_TRUE(easydrc::io::import_odb_directory(*doc, job).ok);
+    auto result = run(doc, {"g", "pads", 1, {rule("R2D-011", "top")}});
+    EXPECT_FALSE(result.complete);
+    const auto &units = result.rules.at(0).units;
+    EXPECT_EQ(units.planned, 3);
+    EXPECT_EQ(units.get(Status::Unknown), 2);
+    EXPECT_EQ(units.get(Status::Fail), 1);
 }
 TEST(Dfm, SilkSpacingRuleRemoved) {
     EXPECT_EQ(lookup("R2D-010"), nullptr);

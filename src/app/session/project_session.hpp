@@ -31,6 +31,7 @@
 
 namespace easydrc::view {
 class Canvas;
+struct LayerInput;
 }
 
 namespace easydrc::app {
@@ -52,6 +53,9 @@ class ProjectSession : public QObject {
     Q_PROPERTY(int missingObjectCount READ missingObjectCount NOTIFY statusChanged)
     Q_PROPERTY(QString unit READ unit WRITE setUnit NOTIFY unitChanged)
     Q_PROPERTY(bool linked READ linked WRITE setLinked NOTIFY linkedChanged)
+    Q_PROPERTY(int pickMask READ pickMask WRITE setPickMask NOTIFY pickMaskChanged)
+    Q_PROPERTY(bool hasPickedObject READ hasPickedObject NOTIFY pickedChanged)
+    Q_PROPERTY(QVariantList objectProperties READ objectProperties NOTIFY objectPropertiesChanged)
     Q_PROPERTY(QVariantList selectionPoints READ selectionPoints NOTIFY selectionChanged)
     Q_PROPERTY(QVariantMap marker READ marker NOTIFY markerChanged)
     Q_PROPERTY(QString ruleGroupName READ ruleGroupName NOTIFY ruleChanged)
@@ -89,6 +93,11 @@ public:
         return hasProject() ? displayName_ : QStringLiteral("EasyDRC");
     }
     QString sourcePath() const { return sourcePath_; }
+    db::SourceRecordStore odbExportSnapshot() const {
+        if (!document_ || document_->dirty())
+            return {};
+        return document_->read().sources();
+    }
     bool hasProject() const { return document_ != nullptr; }
     QString stepName() const;
     QString revisionLabel() const { return hasProject() ? QStringLiteral("r%1").arg(revision_) : QString(); }
@@ -146,6 +155,13 @@ public:
                         QStringList& diagnostics);
     Q_INVOKABLE void attachCanvas(QObject* canvas);
     Q_INVOKABLE void restoreView();
+    int pickMask() const { return pickMask_; }
+    void setPickMask(int mask);
+    bool hasPickedObject() const { return bool(picked_); }
+    QVariantList objectProperties() const;
+    Q_INVOKABLE void pickObject(QPointF point, double zoom, bool mirrored);
+    Q_INVOKABLE void clearPicked();
+    Q_INVOKABLE void updateHighlight(QObject* canvas);
     Q_INVOKABLE void bindLayer(QObject* canvas, const QString& layerName);
     Q_INVOKABLE void fitView();
     Q_INVOKABLE void activateLayer(int row);
@@ -184,6 +200,9 @@ Q_SIGNALS:
     void cameraChanged();
     void linkedChanged();
     void selectionChanged();
+    void pickedChanged();
+    void objectPropertiesChanged();
+    void pickMaskChanged();
     void ruleChanged();
     void markerChanged();
     void dfmFinished();
@@ -207,6 +226,7 @@ Q_SIGNALS:
     void syncBoardPresentations();
     void focusSelection();
     void refreshMarkerDisplay();
+    void refreshPickedNet(const db::ReadView& snapshot);
     db::ReadView view() const;
 
     std::shared_ptr<db::PcbDocument> document_;
@@ -221,6 +241,13 @@ Q_SIGNALS:
     QString activeLayer_;
     QString unit_ = QStringLiteral("mm");
     bool linked_ = true;
+    int pickMask_ = 15;
+    bool pickedNegative_ = false;
+    int pickedKind_ = 0;
+    QString pickedLayer_;
+    db::EntityId pickedNet_;
+    QVariantList pickedNetProperties_;
+    std::shared_ptr<view::LayerInput> picked_;
     QString selectionKey_;
     db::EntityId selectionStep_;
     QVariantList selectionPoints_;

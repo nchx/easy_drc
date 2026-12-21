@@ -118,6 +118,8 @@ class SourceRecordStore {
     const Files& files() const {
         return files_;
     }
+    void set_directories(std::vector<std::string> paths) { directories_ = std::move(paths); }
+    const std::vector<std::string>& directories() const { return directories_; }
     void set_origin(std::string origin) {
         origin_ = std::move(origin);
     }
@@ -158,6 +160,7 @@ class SourceRecordStore {
 
   private:
     Files files_;
+    std::vector<std::string> directories_;
     std::string origin_;
     Fingerprint fingerprint_;
     std::shared_ptr<std::vector<SourceRecord>> records_ = std::make_shared<std::vector<SourceRecord>>();

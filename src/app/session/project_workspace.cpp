@@ -3,6 +3,12 @@
 #include "board3d/board_model_controller.hpp"
 #include "dfm/files.hpp"
 
+#include "io/odb_source.hpp"
+
+#include <QDir>
+#include <QFutureWatcher>
+#include <QSaveFile>
+#include <QtConcurrentRun>
 #include <QFileInfo>
 #include <QDateTime>
 #include <QPointer>
@@ -30,6 +36,72 @@ void ProjectWorkspace::appendLog(const QString& level, const QString& message) {
         logEntries_.removeFirst();
     logEntries_.append(QStringLiteral("[%1] [%2] %3").arg(
         QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss")), level, message));
+}
+
+bool ProjectWorkspace::exportOdb(ProjectSession* session, const QUrl& target) {
+    const auto report = [this](const QString& error) {
+        appendLog(QStringLiteral("错误"), error);
+        Q_EMIT logTextChanged();
+        showOutput(LogTab);
+        return false;
+    };
+    if (odbExportBusy_ || !session || session != currentSession() || !session->hasProject())
+        return report(QStringLiteral("当前工程已切换或正在导出，请稍后重试。"));
+    const auto path = target.toLocalFile();
+    if (!target.isLocalFile() || !path.endsWith(QStringLiteral(".tgz"), Qt::CaseInsensitive))
+        return report(QStringLiteral("请选择扩展名为 .tgz 的本地文件。"));
+
+    const QFileInfo output(path);
+    const auto parent = output.dir().canonicalPath();
+    if (parent.isEmpty() || output.isSymLink() || output.isDir())
+        return report(QStringLiteral("无效的导出路径：%1").arg(path));
+    const auto canonical = QDir(parent).filePath(output.fileName());
+    for (int i = 0; i < projectCount(); ++i) {
+        const QFileInfo input(sessionAt(i)->sourcePath());
+        const auto source = input.canonicalFilePath();
+        if (!source.isEmpty() && (input == output ||
+            (input.isDir() && canonical.startsWith(source + '/', Qt::CaseInsensitive))))
+            return report(QStringLiteral("请在源工程目录外另存，不能覆盖已打开的 ODB++ 源文件。"));
+    }
+
+    auto snapshot = session->odbExportSnapshot();
+    if (snapshot.files().empty())
+        return report(QStringLiteral("工程已修改或缺少源文件，无法安全导出原始 ODB++。"));
+
+    auto* watcher = new QFutureWatcher<QString>(this);
+    connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher, path, report] {
+        const auto error = watcher->result();
+        watcher->deleteLater();
+        odbExportBusy_ = false;
+        Q_EMIT odbExportBusyChanged();
+        if (!error.isEmpty()) {
+            report(QStringLiteral("ODB++ 导出失败：%1 · %2").arg(path, error));
+            return;
+        }
+        appendLog(QStringLiteral("信息"), QStringLiteral("ODB++ 导出完成：%1").arg(path));
+        Q_EMIT logTextChanged();
+        showOutput(LogTab);
+    });
+    odbExportBusy_ = true;
+    Q_EMIT odbExportBusyChanged();
+    appendLog(QStringLiteral("信息"), QStringLiteral("正在导出 %1 到 %2").arg(session->jobName(), path));
+    Q_EMIT logTextChanged();
+    watcher->setFuture(QtConcurrent::run([snapshot = std::move(snapshot), path]() -> QString {
+        QSaveFile file(path);
+        if (!file.open(QIODevice::WriteOnly))
+            return file.errorString();
+        try {
+            io::write_odb_tgz(snapshot, [&file](const void* block, size_t size) {
+                const auto count = static_cast<qint64>(size);
+                return file.write(static_cast<const char*>(block), count) == count;
+            });
+        } catch (const std::exception& error) {
+            return file.error() == QFileDevice::NoError
+                ? QString::fromUtf8(error.what()) : file.errorString();
+        }
+        return file.commit() ? QString() : file.errorString();
+    }));
+    return true;
 }
 
 QVariantList ProjectWorkspace::documentViews() const {

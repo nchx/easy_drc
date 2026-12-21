@@ -322,15 +322,19 @@ std::string package_fingerprint(const db::SourceRecordStore::Files& files) {
     return sha256(text);
 }
 
-db::SourceRecordStore::Files capture_odb_source(const std::filesystem::path& root) {
+db::SourceRecordStore::Files capture_odb_source(
+    const std::filesystem::path& root, std::vector<std::string>* directories) {
     namespace fs = std::filesystem;
     db::SourceRecordStore::Files files;
     const auto scan_root = extended_path(root);
     for (const auto& entry : fs::recursive_directory_iterator(scan_root)) {
         if (fs::is_symlink(entry.symlink_status()))
             throw std::runtime_error("source symlink forbidden");
-        if (entry.is_directory())
+        if (entry.is_directory()) {
+            if (directories)
+                directories->push_back(entry.path().lexically_relative(scan_root).generic_string());
             continue;
+        }
         if (!entry.is_regular_file())
             throw std::runtime_error("source special file forbidden");
 
@@ -346,6 +350,70 @@ db::SourceRecordStore::Files capture_odb_source(const std::filesystem::path& roo
                       db::SourceRecordStore::File{bytes, text});
     }
     return files;
+}
+
+void write_odb_tgz(const db::SourceRecordStore& source, OdbSink sink) {
+    if (!source.files().count("matrix/matrix"))
+        throw std::runtime_error("Missing ODB++ matrix/matrix");
+
+    std::unique_ptr<archive, decltype(&archive_write_free)> writer(
+        archive_write_new(), archive_write_free);
+    if (!writer)
+        throw std::bad_alloc();
+    auto* out = writer.get();
+    const auto check = [out](int status) {
+        if (status != ARCHIVE_OK) {
+            const auto* error = archive_error_string(out);
+            throw std::runtime_error(error ? error : "ODB++ archive write failed");
+        }
+    };
+    check(archive_write_set_format_pax_restricted(out));
+    check(archive_write_add_filter_gzip(out));
+    check(archive_write_set_bytes_in_last_block(out, 1));
+    const auto write = [](archive*, void* context, const void* data, size_t size) -> la_ssize_t {
+        try {
+            if ((*static_cast<const OdbSink*>(context))(data, size))
+                return static_cast<la_ssize_t>(size);
+        } catch (...) {
+            // Never propagate a C++ exception through libarchive.
+        }
+        return -1;
+    };
+    check(archive_write_open(out, &sink, nullptr, write, nullptr));
+
+    const auto add = [&](const std::string& path, const std::string* bytes) {
+        const auto relative = fs::path(path);
+        if (path.empty() || path.find_first_of("\\:") != std::string::npos ||
+            path.find('\0') != std::string::npos || relative.has_root_path())
+            throw std::runtime_error("Invalid ODB++ member path");
+        for (const auto& part : relative)
+            if (part == ".." || part == "." || part.empty())
+                throw std::runtime_error("Invalid ODB++ member path");
+
+        std::unique_ptr<archive_entry, decltype(&archive_entry_free)> entry(
+            archive_entry_new(), archive_entry_free);
+        if (!entry)
+            throw std::bad_alloc();
+        const auto name = (fs::path("odb") / relative).generic_u8string();
+        archive_entry_set_pathname_utf8(entry.get(), name.c_str());
+        archive_entry_set_filetype(entry.get(), bytes ? AE_IFREG : AE_IFDIR);
+        archive_entry_set_perm(entry.get(), bytes ? 0644 : 0755);
+        archive_entry_set_size(entry.get(), bytes ? bytes->size() : 0);
+        check(archive_write_header(out, entry.get()));
+        if (bytes && !bytes->empty() &&
+            archive_write_data(out, bytes->data(), bytes->size()) !=
+                static_cast<la_ssize_t>(bytes->size()))
+            throw std::runtime_error("Cannot write ODB++ file: " + path);
+        check(archive_write_finish_entry(out));
+    };
+    for (const auto& path : source.directories())
+        add(path, nullptr);
+    for (const auto& [path, file] : source.files()) {
+        if (!file.bytes)
+            throw std::runtime_error("Missing ODB++ file: " + path);
+        add(path, file.bytes.get());
+    }
+    check(archive_write_close(out));
 }
 
 OdbInput::~OdbInput() {
@@ -366,7 +434,7 @@ fs::path OdbInput::prepare(const fs::path& source, const fs::path& temporary_fal
         root = extracted;
     }
     root = design_root(root);
-    files = capture_odb_source(root);
+    files = capture_odb_source(root, &directories);
 
     auto parser_root = root;
     for (const auto& [path, file] : files) {

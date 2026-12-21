@@ -263,16 +263,23 @@ void Canvas::zoomCentered(double factor) {
         return;
     camera(boardCenter(), zoom_ * factor);
 }
+void Canvas::showSelection(std::shared_ptr<LayerInput> input) {
+    if (source_ == input) return;
+    source_ = std::move(input);
+    ++sourceEpoch_;
+    update();
+}
+
 QSGNode* Canvas::updatePaintNode(QSGNode* old, UpdatePaintNodeData*) {
     auto* node = static_cast<RenderNode*>(old);
-    if (!source_ || !doc_ || doc_->state() != db::DocumentAccess::State::Open) { delete node; return nullptr; }
+    if (!source_ || (doc_ && doc_->state() != db::DocumentAccess::State::Open)) { delete node; return nullptr; }
     if (!node || syncedEpoch_ != sourceEpoch_) {
         delete node;
         node = new RenderNode(window());
         node->counter = bytes_;
         node->metrics = metrics_;
         node->owner = this;
-        node->enableReuse({doc_,notifiedRevision_,step_,layer_});
+        if (doc_) node->enableReuse({doc_,notifiedRevision_,step_,layer_});
         if (prepared_) node->adoptPrepared(std::move(*prepared_),source_->objects.size()<=8192 && source_->children.empty());
         else node->replaceLayer(source_);
         prepared_.reset();

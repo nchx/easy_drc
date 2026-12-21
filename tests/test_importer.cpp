@@ -1,6 +1,7 @@
 #include "db/content.hpp"
 #include "db/transform.hpp"
 #include "io/odb_importer.hpp"
+#include "io/odb_source.hpp"
 #include "odb_fixture.hpp"
 
 #include <archive.h>
@@ -223,6 +224,33 @@ void make_tgz(const fs::path& root, const fs::path& archive_path) {
 } // namespace
 
 // I01 F1：目录导入，比对层序、特征、板框、净铜、钻孔、器件与网络。
+TEST(Exporter, TgzRoundTripPreservesOriginalFilesAndEmptyDirectories) {
+    const auto job = fixture::make_f1("export-roundtrip");
+    const auto target = job.parent_path() / "copy.tgz";
+    fixture::write_file(job / "misc" / "extra.bin", std::string("a\0b", 3));
+    fs::create_directories(job / "misc" / "empty");
+    edb::PcbDocument original;
+    ASSERT_TRUE(io::import_odb_directory(original, job).ok);
+    fixture::write_file(job / "misc" / "extra.bin", "changed after import");
+    const auto source = original.read().sources();
+    std::ofstream out(target, std::ios::binary);
+    io::write_odb_tgz(source, [&](const void* block, size_t size) {
+        return bool(out.write(static_cast<const char*>(block), size));
+    });
+    out.close();
+    ASSERT_TRUE(out);
+    edb::PcbDocument copy;
+    const auto result = io::import_odb_archive(copy, target);
+    ASSERT_TRUE(result.ok) << result.error;
+    const auto view = copy.read();
+    EXPECT_EQ(view.sources().fingerprint(), source.fingerprint());
+    const auto& dirs = view.sources().directories();
+    EXPECT_NE(std::find(dirs.begin(), dirs.end(), "misc/empty"), dirs.end());
+    EXPECT_NE(view.by_net("GND"), nullptr);
+    EXPECT_THROW(io::write_odb_tgz(source, [](const void*, size_t) { return false; }),
+                 std::runtime_error);
+}
+
 TEST(Importer, I01_ImportF1Directory) {
     const auto job = fixture::make_f1();
     make_two_layer_stack(job, "top", "bot");

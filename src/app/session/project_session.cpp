@@ -112,6 +112,23 @@ ProjectSession::ProjectSession(std::shared_ptr<db::PcbDocument> document, db::En
       layers_(this),
       tree_(this) {
     setProject(std::move(document), step, std::move(displayName), std::move(sourcePath), preferredLayer);
+    connect(&layers_, &LayerListModel::modelReset, this, &ProjectSession::clearPicked);
+    connect(&layers_, &LayerListModel::dataChanged, this,
+            [this](const QModelIndex&, const QModelIndex&, const QList<int>& roles) {
+        if (!picked_ || (!roles.isEmpty() && !roles.contains(LayerListModel::VisibleRole))) return;
+        if (pickedNet_.valid()) {
+            refreshPickedNet(view());
+            return;
+        }
+        const int row = layers_.rowOf(pickedLayer_);
+        if (row < 0 || !layers_.data(layers_.index(row), LayerListModel::VisibleRole).toBool())
+            clearPicked();
+    });
+    connect(this, &ProjectSession::revisionChanged, this, &ProjectSession::clearPicked);
+    connect(this, &ProjectSession::pickedChanged, this, &ProjectSession::objectPropertiesChanged);
+    connect(this, &ProjectSession::unitChanged, this, [this] {
+        if (picked_) Q_EMIT objectPropertiesChanged();
+    });
     results_ = std::make_unique<DfmResultsModel>(this);
     ruleEditor_ = std::make_unique<DfmRuleEditorModel>(this);
 }

@@ -14,6 +14,7 @@ public:
     explicit Canvas(QQuickItem* parent = nullptr);
     ~Canvas() override;
     void bind(std::shared_ptr<db::PcbDocument> doc, db::EntityId step, std::string layer);
+    void showSelection(std::shared_ptr<LayerInput> input);
     bool negativeFilm() const { return negative_; }
     QPointF center() const { return center_; }
     double zoom() const { return zoom_; }

@@ -643,9 +643,12 @@ namespace Odb::Lib::FileModel::Design
                         pCurrentNetRecord->name = token;
                         pCurrentNetRecord->index = static_cast<unsigned>(m_netRecords.size());
 
-                        std::string attrIdString;
-                        lineStream >> attrIdString;
-                        if (!pCurrentNetRecord->ParseAttributeLookupTable(attrIdString))
+                        // getline(name, ';') consumed the delimiter expected by the lookup parser.
+                        const auto suffix = line.find(';');
+                        if (suffix != std::string::npos)
+                            pCurrentNetRecord->attributeText = line.substr(suffix);
+                        if (!pCurrentNetRecord->attributeText.empty() &&
+                            !pCurrentNetRecord->ParseAttributeLookupTable(pCurrentNetRecord->attributeText))
                         {
                             throw_parse_error(m_path, line, token, lineNumber);
                         }

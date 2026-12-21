@@ -11,8 +11,10 @@ Rectangle {
 
     required property ProjectWorkspace workspace
 
+    property bool inspectorVisible: true
     signal openDirectoryRequested()
     signal openArchiveRequested()
+    signal exportOdbRequested()
     signal aboutRequested()
     signal manageDfmRequested()
     signal exportCurrent3DModelRequested()
@@ -180,6 +182,15 @@ Rectangle {
                 }
                 MenuSeparator {}
                 MenuItem {
+                    objectName: "exportOdb"
+                    text: root.workspace.odbExportBusy ? "正在导出 ODB++…" : "导出 ODB++ 归档 (.tgz)…"
+                    enabled: root.workspace.currentSession.hasProject && !root.workspace.odbExportBusy
+                    onTriggered: root.exportOdbRequested()
+                    ToolTip.visible: hovered
+                    ToolTip.text: "导出导入时的完整工程，包含所有 Step 及附加文件。"
+                    ToolTip.delay: 400
+                }
+                MenuItem {
                     action: exportCurrent3DModelStep
                     ToolTip.visible: hovered
                     ToolTip.text: enabled
@@ -204,6 +215,13 @@ Rectangle {
                     text: "工程 / 图层"
                     checkable: true
                     onTriggered: root.workspace.leftDockVisible = checked
+                }
+                MenuItem {
+                    id: inspectorItem
+                    objectName: "inspectorDockAction"
+                    text: "对象参数 / 选择过滤"
+                    checkable: true
+                    onTriggered: root.inspectorVisible = checked
                 }
                 MenuItem {
                     id: outputDockItem
@@ -271,6 +289,12 @@ Rectangle {
         property: "checked"
         value: root.workspace.leftDockVisible
         restoreMode: Binding.RestoreBindingOrValue
+    }
+
+    Binding {
+        target: inspectorItem
+        property: "checked"
+        value: root.inspectorVisible
     }
 
     Binding {

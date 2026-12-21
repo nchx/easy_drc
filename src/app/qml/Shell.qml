@@ -239,6 +239,16 @@ ApplicationWindow {
         workspace: root.workspace
         onOpenDirectoryRequested: openDirectoryDialog.open()
         onOpenArchiveRequested: openArchiveDialog.open()
+        onExportOdbRequested: {
+            const session = root.workspace.currentSession;
+            const name = root.safeStepExportName(session.jobName, "board")
+                             .replace(/\.(tar\.gz|tgz|zip|z)$/i, "");
+            const folder = String(StandardPaths.writableLocation(StandardPaths.DocumentsLocation));
+            odbExportDialog.requestedSession = session;
+            odbExportDialog.currentFile = folder.replace(/\/+$/, "") + "/"
+                                          + encodeURIComponent(name + "-export.tgz");
+            odbExportDialog.open();
+        }
         onAboutRequested: aboutDialog.open()
         onManageDfmRequested: root.openDfmManager()
         onExportCurrent3DModelRequested: {
@@ -282,6 +292,22 @@ ApplicationWindow {
             if (error && error.length > 0)
                 root.workspace.showOutput(ProjectWorkspace.LogTab);
         }
+    }
+
+    FileDialog {
+        id: odbExportDialog
+        objectName: "odbExportDialog"
+        title: "导出完整 ODB++ 工程"
+        fileMode: FileDialog.SaveFile
+        defaultSuffix: "tgz"
+        nameFilters: ["ODB++ 归档 (*.tgz)"]
+        property var requestedSession
+        onAccepted: {
+            if (requestedSession)
+                root.workspace.exportOdb(requestedSession, selectedFile);
+            requestedSession = null;
+        }
+        onRejected: requestedSession = null
     }
 
     FileDialog {
@@ -757,6 +783,20 @@ ApplicationWindow {
                         }
                     }
                 }
+            }
+        }
+
+        DockPanel {
+            objectName: "inspectorDock"
+            visible: mainMenuBar.inspectorVisible && root.workspace.activeDocumentViewKind === "2d"
+            SplitView.preferredWidth: 256
+            SplitView.minimumWidth: 212
+            SplitView.maximumWidth: Math.min(460, root.width * 0.4)
+            SplitView.fillHeight: true
+            contentData: SelectionPanel {
+                anchors.fill: parent
+                session: root.workspace.currentSession
+                onCloseRequested: mainMenuBar.inspectorVisible = false
             }
         }
     }

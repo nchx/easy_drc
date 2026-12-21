@@ -13,6 +13,7 @@ namespace easydrc::app {
 
 class ProjectWorkspace : public QObject {
     Q_OBJECT
+    Q_PROPERTY(bool odbExportBusy READ odbExportBusy NOTIFY odbExportBusyChanged)
     Q_PROPERTY(QVariantList documentViews READ documentViews NOTIFY documentViewsChanged)
     Q_PROPERTY(QString activeDocumentViewKey READ activeDocumentViewKey
                    NOTIFY activeDocumentViewChanged)
@@ -56,6 +57,8 @@ public:
 
     QString openProject(const QString& sourcePath, const QString& stepName = {},
                         const QString& preferredLayer = {});
+    bool odbExportBusy() const { return odbExportBusy_; }
+    Q_INVOKABLE bool exportOdb(ProjectSession* session, const QUrl& target);
     Q_INVOKABLE QString openProjectUrl(const QUrl& url);
     Q_INVOKABLE void showOutput(int tab);
     Q_INVOKABLE void activateProject(int index);
@@ -69,6 +72,7 @@ public:
     void setBoardModelManifestRootForTests(const QString& rootDirectory);
 
 Q_SIGNALS:
+    void odbExportBusyChanged();
     void projectsChanged();
     void documentViewsChanged();
     void activeDocumentViewChanged();
@@ -82,6 +86,7 @@ Q_SIGNALS:
     void logTextChanged();
 
 private:
+    bool odbExportBusy_ = false;
     struct Entry;
     struct DocumentView;
 

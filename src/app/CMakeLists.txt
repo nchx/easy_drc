@@ -29,6 +29,7 @@ add_library(pcb_app_session STATIC
     session/layer_list_model.hpp
     session/project_tree_model.cpp
     session/project_tree_model.hpp
+    session/object_selection.cpp
     session/project_session.cpp
     session/project_session.hpp
     session/project_workspace.cpp
