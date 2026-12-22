@@ -252,7 +252,7 @@ Codex 默认沙箱会阻止 vcpkg 配置写入和 KLayout/ODB DLL 初始化；`B
 --create-3d           通过真实 QML Action 触发“创建3D模型”
 --3d-view oblique     自动截图使用的 3D 视角（oblique/top/bottom，默认 oblique）
 --open-dfm            启动后打开 DFM 规则管理器（需要先打开工程）
---dfm-rule 最小铜宽   打开规则管理器并选中指定规则（名称或序号）
+--dfm-rule 最小线宽   打开规则管理器并选中指定规则（名称或序号）
 --screenshot out.png  启动后抓取窗口并退出。与 --create-3d 同用时等待模型就绪，
                       就绪后再切换视角并抓屏；60 秒未就绪或构建失败时非零退出
 --size 1600x930       初始窗口尺寸

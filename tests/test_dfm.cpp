@@ -6,6 +6,8 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <utility>
@@ -1261,7 +1263,7 @@ TEST(Dfm, NotchUsesMergedIslandAndKeepsSameNet) {
     auto doc = b.document();
     auto g = defaults(doc->read());
     auto notch = makeEntry(*lookup("R2D-003"), "notch");
-    auto width = width_entry();
+    auto width = makeEntry(*lookup("R2D-008"), "width");
     notch.layer = width.layer = "top";
     g.entries.push_back(width);
     g.entries.push_back(notch);
@@ -1350,7 +1352,7 @@ TEST(Dfm, CopperParallelOrderBudgetAndSharing) {
     auto doc = b.document();
     auto g = defaults(doc->read());
     auto smd = makeEntry(*lookup("R2D-011"), "smd");
-    auto width = width_entry();
+    auto width = makeEntry(*lookup("R2D-008"), "width");
     smd.layer = width.layer = "top";
     g.entries.push_back(smd);
     g.entries.push_back(width);
@@ -1466,7 +1468,8 @@ TEST(Dfm, MixedLayersKeepIndependentMaterialAndShareWithinLayer) {
         auto id = board.layer(name);
         if (w)
             board.add(id, box(0, 0, 12000, w));
-        auto width = width_entry(1500, 1500, 1500, 0);
+        auto width = makeEntry(*lookup("R2D-008"), "width");
+        width.bands = {1500, 1500, 1500};
         width.layer = width.key = name;
         group.entries.push_back(width);
     }
@@ -1498,7 +1501,8 @@ TEST(Dfm, ParallelCopperLayersKeepPlanOrderAndSharedBudget) {
     auto doc = board.document();
     Group g;
     for (auto name : {"third", "second", "first"}) {
-        auto entry = width_entry(1500, 1500, 1500, 0);
+        auto entry = makeEntry(*lookup("R2D-008"), "width");
+        entry.bands = {1500, 1500, 1500};
         entry.layer = entry.key = name;
         g.entries.push_back(entry);
     }
@@ -1539,7 +1543,59 @@ TEST(Dfm, ParallelCopperLayersKeepPlanOrderAndSharedBudget) {
     EXPECT_FALSE(cancelled.complete);
     EXPECT_NE(cancelled.state, serial.state);
 }
-TEST(Dfm, MinimumWidthSharesLayerWithSpacing) {
+TEST(Dfm, ApertureWidthLdoIncludesPlaneStrokes) {
+    auto file = std::getenv("EASYDRC_LDO_ARCHIVE");
+    const std::filesystem::path path(file ? file : "D:/data/ODB++/odb++_pcb_LDO.tgz");
+    if (!file && !std::filesystem::exists(path))
+        GTEST_SKIP() << "Set EASYDRC_LDO_ARCHIVE for the LDO board";
+    auto doc = std::make_shared<PcbDocument>();
+    ASSERT_TRUE(easydrc::io::import_odb_archive(*doc, path).ok);
+    auto top = rule("R2D-001", "top_layer");
+    top.bands = {2286, 2286, 2286}; // 9 mil
+    auto bottom = top;
+    bottom.layer = bottom.key = "bottom_layer";
+    auto result = run(doc, {"g", "LDO", 1, {top, bottom}});
+    ASSERT_TRUE(result.complete);
+    ASSERT_EQ(result.rules.size(), 2u);
+    for (size_t i = 0; i < 2; ++i) {
+        const auto &layer = result.rules[i].layers.at(0);
+        ASSERT_TRUE(layer.minimum);
+        EXPECT_DOUBLE_EQ(layer.minimum->value, 8 * 254);
+        EXPECT_EQ(layer.findings.size(), i == 0 ? 916u : 169u);
+    }
+}
+TEST(Dfm, ApertureWidthReadsLineAndArcWithoutCopperMerge) {
+    auto path = fixture::make_f1("dfm-aperture-width");
+    fixture::write_file(path / "steps/pcb/layers/top/features",
+                        "UNITS=MM\n$1 r254\n$2 r203.2\n$3 r50\n$4 r0\n$5 r5000\n"
+                        "L 1 1 2 1 1 P 0;\nA 2 1 1 2 1 1 2 P 0 N;\n"
+                        "P 1 1 3 P 0 0;\nL 1 1 1 2 3 N 0;\nL 1 1 1 2 4 P 0;\nP 1 1 5 P 0 0;\n");
+    auto doc = std::make_shared<PcbDocument>();
+    ASSERT_TRUE(easydrc::io::import_odb_directory(*doc, path).ok);
+    auto width = rule("R2D-001", "top");
+    width.bands = {2032, 2032, 2032};
+    auto result = run(doc, {"g", "width", 1, {width}});
+    ASSERT_TRUE(result.complete);
+    const auto &layer = result.rules.at(0).layers.at(0);
+    ASSERT_TRUE(layer.minimum);
+    EXPECT_DOUBLE_EQ(layer.minimum->value, 2032);
+    EXPECT_EQ(layer.minimum->a.ref.type, EntityType::ArcStroke);
+    EXPECT_EQ(layer.status, Status::Pass);
+    EXPECT_TRUE(layer.findings.empty());
+    for (auto &stat : result.stats)
+        EXPECT_TRUE(stat.op == "features@1" || stat.op == "aperture_width@1");
+    width.bands = {2286, 2540, 3000};
+    auto graded = run(doc, {"g", "width", 1, {width}});
+    const auto &hits = graded.rules.at(0).layers.at(0).findings;
+    ASSERT_EQ(hits.size(), 2u);
+    EXPECT_EQ(hits[0].grade, Grade::Red);
+    EXPECT_EQ(hits[1].grade, Grade::Green);
+    EXPECT_EQ(hits[1].a.ref.type, EntityType::LineStroke);
+    EXPECT_DOUBLE_EQ(hits[1].value, 2540);
+    for (auto &hit : hits)
+        EXPECT_NEAR((hit.b.point - hit.a.point).double_length(), hit.value, 1e-7);
+}
+TEST(Dfm, ApertureWidthIgnoresSurfacesSharingLayerWithSpacing) {
     Board b;
     auto layer = b.layer("top");
     b.add(layer, {0, 0, 600, 10000}, false, "GND");
@@ -1547,7 +1603,6 @@ TEST(Dfm, MinimumWidthSharesLayerWithSpacing) {
     auto doc = b.document();
     auto width = makeEntry(*lookup("R2D-001"), "width");
     width.bands = {1500, 2000, 2500};
-    width.failurePercent = 0;
     width.layer = "top";
     auto spacing = makeEntry(*lookup("R2D-002"), "spacing");
     spacing.bands = {500, 800, 1000};
@@ -1562,10 +1617,9 @@ TEST(Dfm, MinimumWidthSharesLayerWithSpacing) {
     EXPECT_TRUE(spacingResult.complete);
     ASSERT_EQ(widthResult.layers.size(), 1u);
     ASSERT_EQ(spacingResult.layers.size(), 1u);
-    ASSERT_FALSE(widthResult.layers.at(0).findings.empty());
-    EXPECT_EQ(widthResult.layers.at(0).findings.front().widthKind, WidthKind::Neck);
-    EXPECT_TRUE(widthResult.layers.at(0).findings.front().a.ref.valid());
-    EXPECT_TRUE(widthResult.layers.at(0).findings.front().b.ref.valid());
+    EXPECT_EQ(widthResult.layers.at(0).status, Status::Empty);
+    EXPECT_FALSE(widthResult.layers.at(0).minimum);
+    EXPECT_TRUE(widthResult.layers.at(0).findings.empty());
     EXPECT_TRUE(spacingResult.layers.at(0).findings.empty());
 }
 } // namespace

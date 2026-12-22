@@ -13,13 +13,8 @@ const std::vector<Definition> &library() {
          Coverage::Layer,
          {},
          {"features@1", "resolve_material@1", "merge@1", "minimum_gap@1"}},
-        {"R2D-001",
-         "1.0.0",
-         "最小铜宽",
-         Role::Copper,
-         Coverage::Layer,
-         {},
-         {"features@1", "resolve_material@1", "merge@1", "minimum_width@1"}},
+        {"R2D-001", "2.0.0", "最小线宽", Role::Copper, Coverage::Layer, {},
+         {"features@1", "aperture_width@1"}},
         {"R2D-003",
          "1.0.0",
          "最小铜凹槽",
@@ -129,7 +124,7 @@ bool valid(const Definition &d) {
                                                                     {"merge@1", {P::Material, P::Merged}},
                                                                     {"minimum_gap@1", {P::Merged, P::LayerValue}},
                                                                     {"minimum_notch@1", {P::Merged, P::LayerValue}},
-                                                                    {"minimum_width@1", {P::Merged, P::LayerValue}},
+                                                                    {"aperture_width@1", {P::Features, P::LayerValue}},
                                                                     {"copper_profile@1", {P::Merged, P::LayerValue}},
                                                                     {"acid_trap@1", {P::Merged, P::LayerValue}},
                                                                     {"copper_sliver@1", {P::Merged, P::LayerValue}},
@@ -170,9 +165,6 @@ bool sameParameters(const Entry &a, const Entry &b) {
     if (!presenceCheck(a) && std::tie(a.bands.red, a.bands.yellow, a.bands.green) !=
                                   std::tie(b.bands.red, b.bands.yellow, b.bands.green))
         return false;
-    if (a.id == "R2D-001")
-        return std::tie(a.checkNecks, a.checkSpikes, a.failurePercent) ==
-               std::tie(b.checkNecks, b.checkSpikes, b.failurePercent);
     if (a.id == "R2D-007")
         return a.maxAngleDeg == b.maxAngleDeg;
     if (a.id == "R2D-021" || a.id == "R2D-022")
@@ -258,16 +250,6 @@ std::vector<Task> bind(const ReadView &v, const Job &job, Record &rec) {
         if (e.id == "R2D-007" && !validTrapAngle(e.maxAngleDeg)) {
             reject("max_angle_deg", "酸陷阱角度须大于 0° 且不超过 90°");
             continue;
-        }
-        if (e.id == "R2D-001") {
-            if (!validFailurePercent(e.failurePercent)) {
-                reject("failure_percent", "过滤百分比须为 0 到 100 之间的有限数值");
-                continue;
-            }
-            if (!e.checkNecks && !e.checkSpikes) {
-                reject("width_types", "最小铜宽至少选择颈缩或尖刺中的一种");
-                continue;
-            }
         }
         auto selected = [&](auto s) { return e.step == "*" || s->name == e.step; };
         if (e.step != "*" && std::count_if(steps.begin(), steps.end(), selected) != 1) {

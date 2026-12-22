@@ -67,16 +67,11 @@ QString minimumLayerText(const LayerResult& layer, const Entry& entry, const Dis
     if (presenceCheck(entry))
         return QStringLiteral("违规 %1 处").arg(layer.grades[0]);
     auto length = [&](double value) { return number(unit.length(value)) + " " + unit.name; };
-    const bool filtered = filteredWidth(entry);
     if (!layer.minimum) {
-        if (filtered && layer.status != Status::Empty)
-            return QStringLiteral("面积过滤后无保留结果（不据此宣称无更窄铜）");
         if (layer.complete && layer.lower)
             return QStringLiteral("最小 ≥ ") + length(*layer.lower);
         return layer.complete ? QStringLiteral("最小 —") : QStringLiteral("已测 —");
     }
-    if (filtered)
-        return QStringLiteral("过滤后测得 ") + length(layer.minimum->value);
     if (layer.complete && !hasMinimumPoint(layer))
         return QStringLiteral("最小 ≥ ") + length(*layer.lower);
     return (layer.complete ? QStringLiteral("最小 ") : QStringLiteral("已测 ")) +
@@ -541,7 +536,6 @@ void DfmResultsModel::rebuildRecord() {
         double lower = std::numeric_limits<double>::infinity();
         bool applicable = false;
     } gap, notch, widthInfo;
-    bool widthFiltered = false;
 
     d->scopes = QVariantList{
         QVariantMap{{QStringLiteral("label"), QStringLiteral("全部范围")},
@@ -553,7 +547,6 @@ void DfmResultsModel::rebuildRecord() {
                 auto& summary = rule.entry.id == "R2D-001" ? widthInfo : rule.entry.id == "R2D-003" ? notch : gap;
                 if (layer.status != Status::Empty) {
                     summary.applicable = true;
-                    widthFiltered = widthFiltered || filteredWidth(rule.entry);
                 }
                 if (layer.minimum)
                     summary.measured = std::min(summary.measured, layer.minimum->value);
@@ -583,8 +576,6 @@ void DfmResultsModel::rebuildRecord() {
         }
     }
 
-    const bool filteredWithoutResult =
-        record.complete && widthFiltered && widthInfo.applicable && !std::isfinite(widthInfo.measured);
     QString state;
     if (record.passed)
         state = QStringLiteral("全部通过");
@@ -610,16 +601,9 @@ void DfmResultsModel::rebuildRecord() {
     };
     appendGap(gap, QStringLiteral("  ·  铜间距 "));
     appendGap(notch, QStringLiteral("  ·  铜凹槽 "));
-    const double width = widthFiltered ? widthInfo.measured : std::min(widthInfo.lower, widthInfo.measured);
-    if (record.complete && widthInfo.applicable && std::isfinite(width)) {
-        const auto prefix = widthFiltered ? QStringLiteral("过滤后测得 ")
-                            : widthInfo.lower < widthInfo.measured ? QStringLiteral("≥ ")
-                                                    : QString();
-        d->overview += QStringLiteral("  ·  铜宽 ") + prefix + number(unit.length(width)) +
+    if (record.complete && widthInfo.applicable && std::isfinite(widthInfo.measured))
+        d->overview += QStringLiteral("  ·  最小线宽 ") + number(unit.length(widthInfo.measured)) +
                        QStringLiteral(" ") + unit.name;
-    } else if (filteredWithoutResult) {
-        d->overview += QStringLiteral("  ·  铜宽面积过滤后无保留结果（不据此宣称无更窄铜）");
-    }
     if (d->historyIndex + 1 < int(d->runs.size()))
         d->overview += QStringLiteral("  ·  ") +
                        compare(*d->runs[d->runs.size() - 2 - d->historyIndex], record);
@@ -671,14 +655,11 @@ void DfmResultsModel::rebuildView() {
                    .arg(scope->grades[2]);
     }
 
-    const bool layerFilteredWithoutResult =
-        scope && scope->status != Status::Empty && entry && filteredWidth(*entry) && !scope->minimum;
     d->countText = d->findingsModel->rowCount()
                        ? QStringLiteral("显示 %1/%2").arg(d->findingsModel->rowCount()).arg(total)
                    : total ? QStringLiteral("筛选后无记录")
                    : d->rows.empty() ? QStringLiteral("请查看日志")
-                   : layerFilteredWithoutResult ? QStringLiteral("面积过滤后无保留结果")
-                                                : QStringLiteral("无明细");
+                   : QStringLiteral("无明细");
     d->summary = text;
     d->summaryTooltip = text;
     for (const auto& diagnostic : d->record->diagnostics)
@@ -744,9 +725,7 @@ void DfmResultsModel::locateMinimum() {
                        exact ? findingLimit(pair.first->entry, *minimum) : pair.first->entry.bands.red,
                        exact ? findingKindText(pair.first->entry, *minimum) : QString());
     if (!exact) {
-        d->summary = filteredWidth(pair.first->entry) && !minimum
-                         ? QStringLiteral("面积过滤后无保留结果（不据此宣称无更窄铜）")
-                         : QStringLiteral("无精确测量点，仅查看范围");
+        d->summary = QStringLiteral("无精确定位点，请查看范围");
         d->summaryTooltip = d->summary;
         Q_EMIT changed();
     }

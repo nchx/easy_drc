@@ -48,7 +48,7 @@ RuleInfo info(const Definition& definition) {
                 QStringLiteral("检查外轮廓和内孔的无铜锐角。按较短邻边等长截取两侧，测量开口宽度，忽略超过角度上限的凹角。")};
     if (definition.id == "R2D-008")
         return {QStringLiteral("铜层与焊盘"), QStringLiteral("独立铜区"), QStringLiteral("最小卡尺宽度"),
-                QStringLiteral("检查合并后的独立细条和小铜岛。旋转两条平行线，取能夹住整个铜区的最小宽度。局部颈缩请用最小铜宽。")};
+                QStringLiteral("检查合并后的独立细条和小铜岛。旋转两条平行线，取能夹住整个铜区的最小宽度。")};
     if (definition.id == "R2D-016")
         return {QStringLiteral("钻孔加工"), QStringLiteral("圆孔与直槽"), QStringLiteral("重复记录"),
                 QStringLiteral("同一加工文件中，孔位、孔型、尺寸、跨度和已知刀径及镀层一致时，保留首孔并标出每条重复记录。")};
@@ -59,8 +59,8 @@ RuleInfo info(const Definition& definition) {
         return {QStringLiteral("丝印"), QStringLiteral("丝印与阻焊开窗"), QStringLiteral("丝印净距"),
                 QStringLiteral("测量丝印图形到同面开窗的最小净距。接触或相交记零。未展开为笔画的文字会标为不确定。")};
     if (definition.id == "R2D-001")
-        return {QStringLiteral("铜层与焊盘"), QStringLiteral("独立铜区"), QStringLiteral("最小铜宽"),
-                QStringLiteral("在每个选中层内合并相连铜图形，按过滤区域检查颈缩和尖刺的最小铜宽。")};
+        return {QStringLiteral("铜层与焊盘"), QStringLiteral("直线与圆弧"), QStringLiteral("最小线宽"),
+                QStringLiteral("按正极性直线和圆弧的光圈检查线宽，含铺铜绘制线。圆形取直径，矩形取短边，忽略零光圈。")};
     if (definition.id == "R2D-003")
         return {QStringLiteral("铜层与焊盘"), QStringLiteral("同一铜区"), QStringLiteral("凹槽净宽"),
                 QStringLiteral("测量同一连通铜区内相对边之间的无铜间隙，包括封闭的窄开口。同网络也检查。")};
@@ -103,7 +103,6 @@ struct Draft {
     QString yellow;
     QString green;
     QString budget;
-    QString failurePercentText;
     QString angleText;
     QStringList layers;
     QMap<QString, std::string> keys;
@@ -112,7 +111,7 @@ struct Draft {
 
     Draft(const Entry& source, const DisplayUnit& unit)
         : entry(source), budget(QString::number(source.budget)),
-          failurePercentText(decimal(source.failurePercent)), angleText(decimal(source.maxAngleDeg)) {
+          angleText(decimal(source.maxAngleDeg)) {
         displayBands(unit);
     }
 
@@ -473,21 +472,6 @@ bool DfmRuleEditorModel::allowEmpty() const {
     return draft && draft->entry.allowEmpty;
 }
 
-bool DfmRuleEditorModel::checkNecks() const {
-    const auto* draft = draftAt(ruleAt(d->catalog, d->current));
-    return draft && draft->entry.checkNecks;
-}
-
-bool DfmRuleEditorModel::checkSpikes() const {
-    const auto* draft = draftAt(ruleAt(d->catalog, d->current));
-    return draft && draft->entry.checkSpikes;
-}
-
-QString DfmRuleEditorModel::failurePercent() const {
-    const auto* draft = draftAt(ruleAt(d->catalog, d->current));
-    return draft ? draft->failurePercentText : QString();
-}
-
 bool DfmRuleEditorModel::presenceOnly() const {
     auto draft = draftAt(ruleAt(d->catalog, d->current));
     return draft && presenceCheck(draft->entry);
@@ -565,11 +549,6 @@ void DfmRuleEditorModel::selectMask(int index) {
     draft->configured = true;
     clearError();
     refreshAll();
-}
-
-bool DfmRuleEditorModel::widthOptionsVisible() const {
-    const auto* rule = ruleAt(d->catalog, d->current);
-    return rule && rule->definition->id == "R2D-001";
 }
 
 QString DfmRuleEditorModel::totalLoaded() const {
@@ -901,39 +880,6 @@ void DfmRuleEditorModel::setScopeEnabled(bool value) {
     refreshAll();
 }
 
-void DfmRuleEditorModel::setCheckNecks(bool value) {
-    auto* draft = draftAt(ruleAt(d->catalog, d->current));
-    if (!draft)
-        return;
-    draft->entry.checkNecks = value;
-    draft->configured = true;
-    clearError();
-    refreshAll();
-}
-
-void DfmRuleEditorModel::setCheckSpikes(bool value) {
-    auto* draft = draftAt(ruleAt(d->catalog, d->current));
-    if (!draft)
-        return;
-    draft->entry.checkSpikes = value;
-    draft->configured = true;
-    clearError();
-    refreshAll();
-}
-
-void DfmRuleEditorModel::setFailurePercent(const QString& value) {
-    auto* draft = draftAt(ruleAt(d->catalog, d->current));
-    if (!draft)
-        return;
-    draft->failurePercentText = value;
-    bool ok = false;
-    const auto parsed = value.toDouble(&ok);
-    draft->entry.failurePercent = ok ? parsed : std::numeric_limits<double>::quiet_NaN();
-    draft->configured = true;
-    clearError();
-    refreshAll();
-}
-
 void DfmRuleEditorModel::resetBands() {
     auto* rule = ruleAt(d->catalog, d->current);
     auto* draft = draftAt(rule);
@@ -1226,20 +1172,6 @@ std::optional<Group> DfmRuleEditorModel::collect() {
                 setError(QStringLiteral("酸陷阱角度须大于 0° 且不超过 90°。"), QStringLiteral("maxAngle"));
                 return {};
             }
-            if (rule.definition->id == "R2D-001") {
-                if (!validFailurePercent(entry.failurePercent)) {
-                    focusScope(ruleIndex, scopeIndex);
-                    setError(QStringLiteral("过滤百分比须为 0 到 100 之间的有限数值。"),
-                             QStringLiteral("failurePercent"));
-                    return {};
-                }
-                if (!entry.checkNecks && !entry.checkSpikes) {
-                    focusScope(ruleIndex, scopeIndex);
-                    setError(QStringLiteral("最小铜宽至少选择颈缩或尖刺中的一种。"),
-                             QStringLiteral("checkNecks"));
-                    return {};
-                }
-            }
             if (rule.definition->source != Role::None && !draft.allCopper && draft.layers.empty()) {
                 if (!entry.enabled)
                     continue;
@@ -1364,15 +1296,6 @@ QString DfmRuleEditorModel::scopeText(int index) const {
         text += QStringLiteral(" / ") + draft.layerSummary();
     if (rule->definition->coverage == Coverage::Feature)
         text += QStringLiteral(" → ") + (draft.entry.target.empty() ? QStringLiteral("同面阻焊") : qs(draft.entry.target));
-    if (rule->definition->id == "R2D-001") {
-        QStringList types;
-        if (draft.entry.checkNecks)
-            types << QStringLiteral("颈缩");
-        if (draft.entry.checkSpikes)
-            types << QStringLiteral("尖刺");
-        text += QStringLiteral("  ·  ") + types.join(QStringLiteral("+")) +
-                QStringLiteral("  ·  过滤 %1%").arg(decimal(draft.entry.failurePercent));
-    }
     return QStringLiteral("%1  ·  %2").arg(index + 1).arg(text);
 }
 

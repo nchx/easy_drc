@@ -25,10 +25,27 @@ const db::FeatureHeader* artworkHeader(const db::ReadView& snapshot, db::EntityR
     }
 }
 
+const db::NetIntent* namedNet(const db::ReadView& snapshot, db::EntityId step, const std::string& name) {
+    const db::NetIntent* result = nullptr;
+    if (const auto* named = snapshot.by_net(name)) {
+        for (auto candidate : *named) {
+            if (candidate.type != EntityType::NetIntent) continue;
+            const auto* intent = snapshot.find<db::NetIntent>(candidate.id);
+            if (!intent || intent->header.definition_id != step) continue;
+            if (result) return nullptr;
+            result = intent;
+        }
+    }
+    return result;
+}
+
 const db::NetIntent* netFor(const db::ReadView& snapshot, db::EntityRef ref, const db::FeatureHeader& h) {
     if (snapshot.net_conflict(ref)) return nullptr;
     const auto& ids = snapshot.nets_for_object(ref);
     const auto* net = ids.size() == 1 ? snapshot.find<db::NetIntent>(ids.front().id) : nullptr;
+    // A named stroke can lack a FID. Never override explicit or conflicting membership.
+    if (ids.empty() && h.net && !h.net->empty() && *h.net != "$NONE$")
+        net = namedNet(snapshot, h.definition_id, *h.net);
     if (!net || net->header.definition_id != h.definition_id || net->net_name.empty() ||
         net->net_name == "$NONE$" || (h.net && !h.net->empty() && *h.net != net->net_name))
         return nullptr;
@@ -114,11 +131,25 @@ void ProjectSession::refreshPickedNet(const db::ReadView& snapshot) {
     overlay->steps = picked_->steps;
     std::map<std::string, std::set<db::EntityRef>> groups;
     const auto& members = snapshot.objects_for_net(pickedNet_);
+    auto include = [&](db::EntityRef ref, const db::FeatureHeader& h) {
+        const auto* layer = snapshot.find<db::LayerDefinition>(h.layer_id);
+        groups[layer ? layer->name : h.layer].insert(ref);
+    };
     for (const auto& ref : members) {
         const auto* h = artworkHeader(snapshot, ref);
-        if (!h || netFor(snapshot, ref, *h) != net) continue;
-        const auto* layer = snapshot.find<db::LayerDefinition>(h->layer_id);
-        groups[layer ? layer->name : h->layer].insert(ref);
+        if (h && netFor(snapshot, ref, *h) == net) include(ref, *h);
+    }
+    auto memberCount = members.size();
+    // Resolve the name once for the entire overlay, even for large power nets.
+    const auto* named = snapshot.by_net(net->net_name);
+    if (named && named->size() > 1 && namedNet(snapshot, net->header.definition_id, net->net_name) == net) {
+        for (auto ref : *named) {
+            const auto* h = artworkHeader(snapshot, ref);
+            if (!h || h->definition_id != net->header.definition_id || snapshot.net_conflict(ref) ||
+                !snapshot.nets_for_object(ref).empty()) continue;
+            include(ref, *h);
+            ++memberCount;
+        }
     }
 
     QStringList names;
@@ -145,7 +176,7 @@ void ProjectSession::refreshPickedNet(const db::ReadView& snapshot) {
     add("网络", QString::fromStdString(net->net_name));
     add("可见图层", names.join("、"));
     add("高亮图元", QString::number(overlay->objects.size()));
-    add("网络成员", QString::number(members.size()));
+    add("网络成员", QString::number(memberCount));
     add("网络点", QString::number(net->points.size()));
     for (const auto& attr : net->attributes)
         add(QString::fromStdString(attr.name), attr.value.empty() ? QStringLiteral("✓") : QString::fromStdString(attr.value));
@@ -169,13 +200,12 @@ void ProjectSession::pickObject(QPointF world, double zoom, bool mirrored) {
             visible[layers_.nameAt(n).toStdString()] = mirrored ? -n : n;
 
     if (visible.empty()) return clearPicked();
-    const bool networksOnly = pickMask_ == netMask;
-    const int geometryMask = networksOnly ? allGeometry : (pickMask_ & allGeometry);
-    const bool smallestFirst = !networksOnly && geometryMask == allGeometry;
+    const int geometryMask = pickMask_ & allGeometry;
+    const bool smallestFirst = geometryMask == allGeometry;
     const bool expandNet = !smallestFirst && (pickMask_ & netMask);
     db::EntityId winnerNet;
     std::shared_ptr<view::LayerInput> winner;
-    std::tuple<double, double, int, double, double> best;
+    std::tuple<double, int, double, int, double, double> best;
     std::vector<db::PlacementRef> path;
     std::function<void(db::EntityId, QPointF)> visit = [&](db::EntityId step, QPointF local) {
         const double x = local.x() * db::kUnitsPerMm, y = local.y() * db::kUnitsPerMm;
@@ -191,7 +221,7 @@ void ProjectSession::pickObject(QPointF world, double zoom, bool mirrored) {
 
         for (auto ref : candidates) {
             auto test = [&](const auto* feature, int kind) {
-                if (!feature || !(geometryMask & kind)) return;
+                if (!feature || (!expandNet && !(geometryMask & kind))) return;
                 const auto& h = feature->header;
                 if (h.definition_id != step) return;
                 const auto* layer = snapshot.find<db::LayerDefinition>(h.layer_id);
@@ -206,7 +236,9 @@ void ProjectSession::pickObject(QPointF world, double zoom, bool mirrored) {
                         edited |= e.matches(ref, path[n].ix, path[n].iy, path.data()+n+1, path.size()-n-1);
                 if (!edited && !bounds.touches(box)) return;
                 const auto* net = netFor(snapshot, ref, h);
-                if (networksOnly && !net) return;
+                // A net may be picked through any of its members. The other
+                // checkboxes control standalone geometry, not net membership.
+                if (!net && !(geometryMask & kind)) return;
                 const std::set<db::EntityRef> only{ref};
                 auto input = view::readLayer(snapshot, step_, name, &only);
                 if (input.objects.empty()) return;
@@ -234,7 +266,10 @@ void ProjectSession::pickObject(QPointF world, double zoom, bool mirrored) {
                 // Direct hits beat tolerance-only hits. With all types enabled,
                 // rank the individual feature before its layer or parent net.
                 const double area = double(bounds.width()) * bounds.height();
-                const auto rank = std::make_tuple(std::max(0., distance), smallestFirst ? area : 0.,
+                // A trace crossing a pour must remain reachable in network mode,
+                // including across visible layers and when the view is mirrored.
+                const int priority = !expandNet ? 0 : !net ? 2 : kind == 8 ? 1 : 0;
+                const auto rank = std::make_tuple(std::max(0., distance), priority, smallestFirst ? area : 0.,
                                                   it->second, area, -double(h.draw_order));
                 if (winner && rank >= best) return;
                 best = rank;

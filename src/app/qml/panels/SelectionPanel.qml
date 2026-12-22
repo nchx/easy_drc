@@ -94,7 +94,7 @@ ColumnLayout {
             Caption {
                 text: !panel.mask ? "请在下方勾选可选类型"
                       : (panel.mask & 15) === 15 ? "重叠时优先选择小图元"
-                      : (panel.mask & 16) ? "单击图形高亮同一网络" : "单击图形查看参数"
+                      : (panel.mask & 16) ? "点击走线或焊盘高亮网络" : "单击图形查看参数"
                 color: Theme.textMuted
                 font.pixelSize: Theme.fontSmall
             }
@@ -165,7 +165,10 @@ ColumnLayout {
                     anchors.fill: parent
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: panel.session.pickMask = panel.mask ^ option.bit
+                    // Enabling Net from the default four geometry types should
+                    // enter net picking. The Select All button keeps mask 31.
+                    onClicked: panel.session.pickMask = option.bit === 16 && panel.mask === 15
+                               ? 16 : (panel.mask ^ option.bit)
                 }
             }
         }

@@ -45,9 +45,6 @@ class DfmRuleEditorModel : public QObject {
     Q_PROPERTY(int reportIndex READ reportIndex WRITE setReportIndex NOTIFY changed)
     Q_PROPERTY(bool required READ required WRITE setRequired NOTIFY changed)
     Q_PROPERTY(bool allowEmpty READ allowEmpty WRITE setAllowEmpty NOTIFY changed)
-    Q_PROPERTY(bool checkNecks READ checkNecks WRITE setCheckNecks NOTIFY changed)
-    Q_PROPERTY(bool checkSpikes READ checkSpikes WRITE setCheckSpikes NOTIFY changed)
-    Q_PROPERTY(QString failurePercent READ failurePercent WRITE setFailurePercent NOTIFY changed)
     Q_PROPERTY(bool presenceOnly READ presenceOnly NOTIFY changed)
     Q_PROPERTY(bool angleVisible READ angleVisible NOTIFY changed)
     Q_PROPERTY(QString maxAngle READ maxAngle WRITE setMaxAngle NOTIFY changed)
@@ -56,7 +53,6 @@ class DfmRuleEditorModel : public QObject {
     Q_PROPERTY(bool includeNonSmd READ includeNonSmd WRITE setIncludeNonSmd NOTIFY changed)
     Q_PROPERTY(QStringList maskLayers READ maskLayers NOTIFY changed)
     Q_PROPERTY(int maskIndex READ maskIndex NOTIFY changed)
-    Q_PROPERTY(bool widthOptionsVisible READ widthOptionsVisible NOTIFY changed)
     Q_PROPERTY(QString totalLoaded READ totalLoaded NOTIFY changed)
     Q_PROPERTY(QAbstractListModel* catalog READ catalog CONSTANT)
     Q_PROPERTY(QAbstractListModel* layers READ layers CONSTANT)
@@ -95,9 +91,6 @@ public:
     int reportIndex() const;
     bool required() const;
     bool allowEmpty() const;
-    bool checkNecks() const;
-    bool checkSpikes() const;
-    QString failurePercent() const;
     bool presenceOnly() const;
     bool angleVisible() const;
     QString maxAngle() const;
@@ -109,7 +102,6 @@ public:
     Q_INVOKABLE void setMaxAngle(const QString& value);
     Q_INVOKABLE void setIncludeNonSmd(bool value);
     Q_INVOKABLE void selectMask(int index);
-    bool widthOptionsVisible() const;
     QString totalLoaded() const;
     bool importNeedsConfirmation() const;
     QAbstractListModel* catalog() const;
@@ -142,9 +134,6 @@ public:
     Q_INVOKABLE void setRequired(bool value);
     Q_INVOKABLE void setAllowEmpty(bool value);
     Q_INVOKABLE void setScopeEnabled(bool value);
-    Q_INVOKABLE void setCheckNecks(bool value);
-    Q_INVOKABLE void setCheckSpikes(bool value);
-    Q_INVOKABLE void setFailurePercent(const QString& value);
     Q_INVOKABLE void resetBands();
     Q_INVOKABLE void importFromUrl(const QUrl& url);
     Q_INVOKABLE void exportToUrl(const QUrl& url);

@@ -1012,66 +1012,6 @@ Dialog {
 
                         RowLayout {
                             Layout.fillWidth: true
-                            visible: root.ruleEditor && root.ruleEditor.widthOptionsVisible
-                            spacing: 8
-
-                            CheckBox {
-                                objectName: "checkNecks"
-                                text: "颈缩"
-                                checked: root.ruleEditor ? root.ruleEditor.checkNecks : false
-                                font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontSmall
-                                onToggled: {
-                                    if (root.ruleEditor)
-                                        root.ruleEditor.setCheckNecks(checked);
-                                }
-                            }
-                            CheckBox {
-                                objectName: "checkSpikes"
-                                text: "尖刺"
-                                checked: root.ruleEditor ? root.ruleEditor.checkSpikes : false
-                                font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontSmall
-                                onToggled: {
-                                    if (root.ruleEditor)
-                                        root.ruleEditor.setCheckSpikes(checked);
-                                }
-                            }
-                            Text {
-                                text: "过滤百分比"
-                                color: Theme.textMuted
-                                font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontSmall
-                            }
-                            TextField {
-                                objectName: "widthFailurePercent"
-                                Layout.preferredWidth: 72
-                                implicitHeight: 28
-                                text: root.ruleEditor ? root.ruleEditor.failurePercent : ""
-                                horizontalAlignment: TextInput.AlignRight
-                                color: Theme.textPrimary
-                                font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontBody
-                                background: Rectangle {
-                                    color: Theme.fieldBg
-                                    border.color: Theme.controlBorder
-                                    radius: Theme.radius
-                                }
-                                onTextChanged: {
-                                    if (root.ruleEditor && text !== root.ruleEditor.failurePercent)
-                                        root.ruleEditor.setFailurePercent(text);
-                                }
-                            }
-                            Text {
-                                text: "%"
-                                color: Theme.textMuted
-                                font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontSmall
-                            }
-                        }
-
-                        RowLayout {
-                            Layout.fillWidth: true
                             spacing: 12
 
                             CheckBox {

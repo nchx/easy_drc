@@ -111,6 +111,71 @@ unsigned layerCapacity(unsigned requested, unsigned workers, unsigned bands) {
     return std::max(1u, slots);
 }
 
+// Nominal drawing aperture, independent of net class, copper overlap and arc tessellation.
+static std::optional<Finding> apertureWidth(const ReadView &view, EntityRef ref) {
+    using DPoint = ::db::DPoint;
+    const FeatureHeader *header;
+    EntityId symbol;
+    double fallback, x, y, nx, ny;
+    if (ref.type == EntityType::LineStroke) {
+        const auto &line = *view.find<LineStroke>(ref.id);
+        header = &line.header;
+        symbol = line.symbol_id;
+        fallback = line.width_mm;
+        const DPoint a(line.seg.p1()), b(line.seg.p2());
+        x = (a.x() + b.x()) / 2;
+        y = (a.y() + b.y()) / 2;
+        double length = std::hypot(b.x() - a.x(), b.y() - a.y());
+        nx = length ? (a.y() - b.y()) / length : 1;
+        ny = length ? (b.x() - a.x()) / length : 0;
+    } else if (ref.type == EntityType::ArcStroke) {
+        const auto &stroke = *view.find<ArcStroke>(ref.id);
+        header = &stroke.header;
+        symbol = stroke.symbol_id;
+        fallback = stroke.width_mm;
+        const auto &arc = stroke.arc;
+        const auto [start, sweep] = arc.angles();
+        nx = std::cos(start + sweep / 2);
+        ny = std::sin(start + sweep / 2);
+        x = arc.center.x() + nx * arc.radius();
+        y = arc.center.y() + ny * arc.radius();
+    } else {
+        return {};
+    }
+    if (header->polarity != Polarity::Positive)
+        return {};
+    Finding f;
+    f.a.ref = f.b.ref = ref;
+    f.a.source = f.b.source = header->source;
+    double mm = fallback;
+    if (symbol.valid()) {
+        auto brush = view.find<SymbolDefinition>(symbol);
+        if (!brush || !brush->decode_ok)
+            throw Missing{"无法解析线条光圈", f.a};
+        if (brush->zero_aperture())
+            return {};
+        mm = brush->width_mm;
+        if (brush->shape != SymbolDefinition::Shape::Circle) {
+            if (brush->shape != SymbolDefinition::Shape::Rectangle)
+                throw Missing{"自定义光圈没有明确的标称线宽", f.a};
+            // A rectangular aperture is specified by its shorter side.
+            if (brush->height_mm != mm) {
+                nx = mm < brush->height_mm ? 1 : 0;
+                ny = 1 - nx;
+                mm = std::min(mm, brush->height_mm);
+            }
+        }
+    }
+    if (!(mm > 0) || !std::isfinite(mm) || mm * kUnitsPerMm >= kCoordMax)
+        throw Missing{"无效的线条光圈尺寸", f.a};
+    f.value = mm * kUnitsPerMm;
+    if (std::abs(f.value - std::round(f.value)) < 1e-8)
+        f.value = std::round(f.value);
+    f.a.point = DPoint(x - nx * f.value / 2, y - ny * f.value / 2);
+    f.b.point = DPoint(x + nx * f.value / 2, y + ny * f.value / 2);
+    return f;
+}
+
 struct Runner {
     const ReadView &view;
     const Job &job;
@@ -176,7 +241,7 @@ struct Runner {
                     auto &next = tasks[i];
                     if (!sameLayer(next, t))
                         break;
-                    if (next.definition->coverage != Coverage::Layer)
+                    if (next.definition->coverage != Coverage::Layer || next.definition->id == "R2D-001")
                         continue;
                     auto &entry = out.rules[next.rule].entry;
                     consumers.push_back(entry.key);
@@ -245,9 +310,7 @@ struct Runner {
                                 emitFinding(std::move(f));
                                 ++o.stat.output;
                             }
-                        } else if (o.stat.op == "minimum_width@1")
-                            widths(input, *o.entry, job, o.stat, emitFinding);
-                        else
+                        } else
                             throw std::logic_error("Unknown copper operator");
                     } catch (...) {
                         o.error = std::current_exception();
@@ -484,6 +547,35 @@ struct Runner {
         size_t first = stats.size();
         try {
             check(job);
+            if (program.back() == "aperture_width@1") {
+                const auto &missing = t.step->incomplete_layers;
+                if (std::find(missing.begin(), missing.end(), l.layer) != missing.end())
+                    throw Missing{l.layer + " 图层导入不完整"};
+                auto refs = view.by_layer(l.stepId, l.layerId);
+                auto count = refs ? refs->size() : 0;
+                start(e, l, program.front(), count).output = count;
+                auto &stat = start(e, l, program.back(), count);
+                if (refs) {
+                    for (auto ref : *refs) {
+                        check(job);
+                        auto f = apertureWidth(view, ref);
+                        if (!f)
+                            continue;
+                        ++stat.output;
+                        // Keep an exact minimum even when every stroke clears all bands.
+                        if (f->value >= e.bands.green && l.minimum && f->value >= l.minimum->value) {
+                            ++l.grades[size_t(Grade::Clear)];
+                            continue;
+                        }
+                        if (f->value < e.bands.green)
+                            spend();
+                        submit(std::move(*f));
+                    }
+                }
+                stat.ms = elapsed(begin);
+                finish(!l.minimum ? Status::Empty : l.grades[0] ? Status::Fail : Status::Pass);
+                return;
+            }
             if (r.coverage == Coverage::Hole) {
                 runDrills(t, e, l, issue, spend, submit);
             } else {
@@ -509,10 +601,9 @@ struct Runner {
                         finish(Status::Empty);
                         return;
                     }
-                    bool width = program.back() == "minimum_width@1";
                     bool gap = program.back() == "minimum_gap@1" || program.back() == "minimum_notch@1" ||
                                program.back() == "mask_web@1";
-                    l.search = gap ? gapSearch(e.bands) : width ? std::ceil(e.bands.green) : 0;
+                    l.search = gap ? gapSearch(e.bands) : 0;
                     auto &output = copperResult(t, e, l, m);
                     stats.push_back(std::move(output.stat));
                     for (auto &f : output.findings) {
@@ -521,7 +612,7 @@ struct Runner {
                     }
                     if (output.error)
                         std::rethrow_exception(output.error);
-                    if (!l.minimum && e.id != "R2D-007" && (!width || (e.failurePercent == 0 && e.checkNecks)))
+                    if (!l.minimum && e.id != "R2D-007")
                         l.lower = e.bands.green;
                     finish(l.grades[0] ? Status::Fail : Status::Pass);
                     return;
@@ -603,14 +694,13 @@ struct Runner {
         unsigned weight = 0, maxWeight = 1;
         for (size_t i = 0; i < total; ++i) {
             auto &t = tasks[i];
-            if (t.definition->coverage != Coverage::Layer)
+            if (t.definition->coverage != Coverage::Layer || t.definition->id == "R2D-001")
                 return false; // mixed plans also need the material during submission
             if (!i || !sameLayer(t, tasks[i - 1])) {
                 starts.push_back(i);
                 weight = 0;
             }
-            auto &e = out.rules[t.rule].entry;
-            weight += e.id == "R2D-001" ? 1 + (e.bands.red != e.bands.yellow) + (e.bands.yellow != e.bands.green) : 1;
+            ++weight;
             maxWeight = std::max(maxWeight, weight);
         }
         if (starts.size() < 2)
@@ -721,8 +811,6 @@ void summarize(Record &out) {
         key << (definition ? definition->program.back() : e.id) << '/' << std::quoted(e.step) << '/'
             << std::quoted(e.layer) << '/' << std::quoted(e.target) << '/' << e.mask << '/' << e.bands.red << '/'
             << e.bands.yellow << '/' << e.bands.green;
-        if (e.id == "R2D-001")
-            key << '/' << e.checkNecks << '/' << e.checkSpikes << '/' << e.failurePercent;
         if (e.id == "R2D-007")
             key << '/' << e.maxAngleDeg;
         if (e.id == "R2D-021")

@@ -1423,6 +1423,58 @@ TEST(Render, ObjectPickingFiltersGeometryAndIsolatesPanelOccurrences) {
     EXPECT_EQ(revision, doc->current_revision());
 }
 
+TEST(Render, NetworkFilterLdoCc1TraceAndPads) {
+    const auto path = filesystemPath(qEnvironmentVariable("EASYDRC_LDO_ARCHIVE",
+                                                        QStringLiteral("D:/data/ODB++/odb++_pcb_LDO.tgz")));
+    if (!std::filesystem::exists(path)) GTEST_SKIP() << "LDO archive unavailable";
+    auto doc = std::make_shared<edb::PcbDocument>();
+    const auto result = easydrc::io::import_odb_archive(*doc, path);
+    ASSERT_TRUE(result.ok) << result.error;
+    easydrc::app::ProjectSession session(doc, doc->current_root_step(), "test", "", "top_layer");
+    session.setPickMask(16);
+    // FIDs 1310, 1311 and 1312: vertical, horizontal and diagonal trace interiors.
+    for (auto p : {QPointF(3.921, 20), QPointF(5.8, 16.8689), QPointF(4.3211, 17.2689)}) {
+        session.pickObject(p, 200, false);
+        const auto rows = session.objectProperties();
+        ASSERT_GE(rows.size(), 4);
+        EXPECT_EQ(rows[1].toMap()["value"].toString(), QStringLiteral("CC1"));
+        EXPECT_EQ(rows[3].toMap()["value"].toString(), QStringLiteral("5"));
+    }
+}
+
+TEST(Render, NetworkFilterPicksStrokeInteriorsAcrossVisiblePours) {
+    const auto root = fixture::make_f1("pick_stroke_net");
+    fixture::write_file(root / "steps/pcb/layers/top/features",
+        "UNITS=MM\nS P 0;\nOB 0 0 I\nOS 12 0\nOS 12 10\nOS 0 10\nOS 0 0\nOE\nSE\n");
+    fixture::write_file(root / "steps/pcb/layers/bot/features",
+        "UNITS=MM\n$1 r203.2\n$2 r800\nL 1 2 8 2 1 P 0;\nA 8 2 10 4 8 4 1 P 0 N;\nP 1 2 2 P 0 0;\n");
+    fixture::write_file(root / "steps/pcb/eda/data",
+        "HDR pick\nUNITS=MM\nLYR top bot\nNET GND\nSNT TRC\nFID C 0 0\n"
+        "NET SIG\nSNT TRC\nFID C 1 0\nSNT TRC\nFID C 1 1\nSNT TOP T 0 0\nFID C 1 2\n");
+    auto doc = std::make_shared<edb::PcbDocument>();
+    ASSERT_TRUE(easydrc::io::import_odb_directory(*doc, root).ok);
+    easydrc::app::ProjectSession session(doc, doc->current_root_step(), "test", "", "top");
+    session.setLayerVisible(session.layers()->rowOf("bot"), true);
+    for (int mask : {16, 16 | 4, 16 | 1, 16 | 2}) {
+        session.setPickMask(mask);
+        for (bool mirrored : {false, true}) {
+            for (auto p : {QPointF(4, 2), QPointF(9.414214, 2.585786), QPointF(1, 2)}) {
+                session.pickObject(p, 100, mirrored);
+                const auto rows = session.objectProperties();
+                ASSERT_GE(rows.size(), 4);
+                EXPECT_EQ(rows[0].toMap()["value"].toString(), QStringLiteral("网络"));
+                EXPECT_EQ(rows[1].toMap()["value"].toString(), QStringLiteral("SIG"));
+                EXPECT_EQ(rows[3].toMap()["value"].toString(), QStringLiteral("3"));
+            }
+        }
+    }
+    session.setPickMask(16);
+    session.setLayerVisible(session.layers()->rowOf("bot"), false);
+    session.pickObject({4, 2}, 100, false);
+    ASSERT_TRUE(session.hasPickedObject());
+    EXPECT_EQ(session.objectProperties().at(1).toMap()["value"].toString(), QStringLiteral("GND"));
+}
+
 TEST(Render, NetPickingUsesExplicitMembersAndTracksVisibleLayers) {
     const auto root = fixture::make_f1("pick_net");
     fixture::write_file(root / "steps/pcb/layers/bot/features",
@@ -1447,6 +1499,9 @@ TEST(Render, NetPickingUsesExplicitMembersAndTracksVisibleLayers) {
     EXPECT_EQ(property("类型"), QStringLiteral("焊盘"));
     EXPECT_EQ(property("网络"), QStringLiteral("GND"));
     session.setPickMask(16);
+    session.pickObject({7, 5}, 100, false); // midpoint, away from both pads
+    EXPECT_EQ(property("类型"), QStringLiteral("网络"));
+    EXPECT_EQ(property("网络"), QStringLiteral("GND"));
     session.pickObject({3, 2}, 100, false);
     ASSERT_EQ(property("类型"), QStringLiteral("网络"));
     EXPECT_EQ(property("网络"), QStringLiteral("GND"));
@@ -1654,8 +1709,8 @@ TEST(Dfm, RuleEditorModelEditsAndSavesRules) {
     for (size_t index = 0; index < easydrc::dfm::library().size(); ++index)
         EXPECT_EQ(names.at(int(index)), QString::fromStdString(easydrc::dfm::library()[index].name));
 
-    EXPECT_TRUE(editor->selectRuleByName(QStringLiteral("最小铜宽")));
-    EXPECT_EQ(editor->currentRule(), ruleIndexFor(editor, QStringLiteral("最小铜宽")));
+    EXPECT_TRUE(editor->selectRuleByName(QStringLiteral("最小线宽")));
+    EXPECT_EQ(editor->currentRule(), ruleIndexFor(editor, QStringLiteral("最小线宽")));
     EXPECT_TRUE(editor->selectRuleByName(QStringLiteral("R2D-002")));
     EXPECT_EQ(editor->currentRule(), ruleIndexFor(editor, QStringLiteral("最小铜间距")));
     EXPECT_FALSE(editor->selectRuleByName(QStringLiteral("不存在的规则")));

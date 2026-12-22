@@ -33,11 +33,6 @@ QJsonObject entry(const Entry &e) {
         parameters["max_angle_deg"] = e.maxAngleDeg;
     if (e.id == "R2D-021")
         parameters["include_non_smd"] = e.includeNonSmd;
-    if (e.id == "R2D-001") {
-        parameters["check_necks"] = e.checkNecks;
-        parameters["check_spikes"] = e.checkSpikes;
-        parameters["failure_percent"] = e.failurePercent;
-    }
     return {{"key", qs(e.key)},
             {"id", qs(e.id)},
             {"version", qs(e.version)},
@@ -199,13 +194,8 @@ struct FindingKind {
     QString label;
 };
 FindingKind findingKind(const Entry &entry, const Finding &finding) {
-    if (entry.id == "R2D-001") {
-        if (finding.widthKind == WidthKind::Neck)
-            return {QStringLiteral("neck"), QStringLiteral("颈缩")};
-        if (finding.widthKind == WidthKind::Spike)
-            return {QStringLiteral("spike"), QStringLiteral("尖刺")};
-    }
     static const std::map<std::string, FindingKind> kinds{
+        {"R2D-001", {"aperture_width", "线宽"}},
         {"R2D-003", {"gap", "凹槽"}},
         {"R2D-004", {"gap", "铜到板边"}},
         {"R2D-005", {"gap", "孔铜间距"}},
@@ -286,9 +276,6 @@ double findingLimit(const Entry &entry, const Finding &finding) {
         return finding.limitDbu;
     return entry.bands.red;
 }
-bool filteredWidth(const Entry &entry) {
-    return entry.id == "R2D-001" && std::isfinite(entry.failurePercent) && entry.failurePercent > 0;
-}
 QJsonObject encode(const Group &g) {
     QJsonArray entries;
     for (auto &e : g.entries)
@@ -311,14 +298,16 @@ Group decode(const QByteArray &bytes, QString &notice) {
         require(root["length_unit"] == "dbu", "规则组长度单位必须明确为 DBU");
     Group g;
     g.name = root["name"].toString().toStdString();
-    bool convertedLegacy = false, migratedGap = false;
+    bool convertedLegacy = false, migratedGap = false, migratedWidth = false;
     for (auto v : root["entries"].toArray()) {
         auto o = v.toObject();
         auto d = lookup(o["id"].toString().toStdString());
         require(d, "规则未发布");
         auto e = makeEntry(*d, o["key"].toString(QString::number(g.entries.size() + 1)).toStdString());
         auto ver = o["version"].toString();
-        if (d->id == "R2D-002" && d->coverage == Coverage::Layer && (ver == "2.0.0" || ver == "2.1.0")) {
+        if (d->id == "R2D-001" && ver == "1.0.0") {
+            migratedWidth = true;
+        } else if (d->id == "R2D-002" && d->coverage == Coverage::Layer && (ver == "2.0.0" || ver == "2.1.0")) {
             migratedGap = true;
         } else {
             require(ver == qs(d->version), "版本未发布");
@@ -368,16 +357,6 @@ Group decode(const QByteArray &bytes, QString &notice) {
             require(p["include_non_smd"].isBool(), "焊盘范围必须为布尔值");
             e.includeNonSmd = p["include_non_smd"].toBool();
         }
-        if (e.id == "R2D-001") {
-            require(!p.contains("check_necks") || p["check_necks"].isBool(), "颈缩开关应为布尔值");
-            require(!p.contains("check_spikes") || p["check_spikes"].isBool(), "尖刺开关应为布尔值");
-            e.checkNecks = p["check_necks"].toBool(e.checkNecks);
-            e.checkSpikes = p["check_spikes"].toBool(e.checkSpikes);
-            e.failurePercent = number("failure_percent", e.failurePercent);
-            require(validFailurePercent(e.failurePercent),
-                    "过滤百分比须为 0 到 100 之间的有限数值");
-            require(e.checkNecks || e.checkSpikes, "最小铜宽至少选择颈缩或尖刺中的一种");
-        }
         if (o.contains("budget")) {
             auto budget = o["budget"].toInteger(-1);
             require(budget >= 0, "测量预算必须是非负整数");
@@ -388,6 +367,8 @@ Group decode(const QByteArray &bytes, QString &notice) {
     QStringList messages;
     if (convertedLegacy)
         messages << "旧规则阈值已从 mm 转换为 DBU。";
+    if (migratedWidth)
+        messages << "R2D-001 已改为按光圈检查最小线宽，保留原阈值和图层，忽略颈缩、尖刺及面积过滤参数。";
     if (migratedGap)
         messages << "R2D-002 已迁移至 3.0.0，按不同铜区之间的间距检查。";
     notice = messages.join('\n');
@@ -445,11 +426,8 @@ QJsonObject report(const Record &r) {
                 row["lower_dbu"] = *l.lower;
             }
             if (l.minimum) {
-                const bool exact = l.complete && !filteredWidth(rule.entry) && hasMinimumPoint(l);
+                const bool exact = l.complete && hasMinimumPoint(l);
                 row[exact ? "minimum" : "measured_minimum"] = finding(rule.entry, *l.minimum);
-            } else if (filteredWidth(rule.entry) && l.status != Status::Empty) {
-                row["area_filtered_without_retained_result"] = true;
-                row["does_not_imply_no_narrower_copper"] = true;
             }
             layers.append(row);
         }
@@ -493,21 +471,7 @@ void exportReport(const Record &r, QString path, const DisplayUnit &unit) {
         return;
     }
     require(ext == "html" || ext == "csv", "文件名需要 .json、.html 或 .csv 后缀");
-    bool hasWidthResult = false, hasFilteredWidthLayer = false;
-    for (auto &rule : r.rules)
-        if (rule.entry.id == "R2D-001")
-            for (auto &layer : rule.layers) {
-                if (layer.status == Status::Empty)
-                    continue;
-                if (layer.minimum)
-                    hasWidthResult = true;
-                if (filteredWidth(rule.entry))
-                    hasFilteredWidthLayer = true;
-            }
-    const bool onlyFilteredWidth = r.complete && hasFilteredWidthLayer && !hasWidthResult;
     QString resultState = r.passed ? QStringLiteral("全部通过") : QStringLiteral("未通过");
-    if (onlyFilteredWidth)
-        resultState += QStringLiteral(" · 铜宽面积过滤后无保留结果（不据此宣称无更窄铜）");
     QString html = QStringLiteral("<meta charset=utf-8><style>body{font:15px sans-serif;margin:3em}"
                                   "td{padding:6px;border-bottom:1px solid #ccc}</style><h1>DFM #") +
                    QString::number(r.run) + QStringLiteral(" ") + qs(r.groupName).toHtmlEscaped() +
@@ -562,12 +526,8 @@ void exportReport(const Record &r, QString path, const DisplayUnit &unit) {
             QString minimumText;
             if (binary || !l.complete)
                 minimumText = QStringLiteral("—");
-            else if (hasMinimumPoint(l) || (filteredWidth(rule.entry) && l.minimum))
-                minimumText = (filteredWidth(rule.entry) ? QStringLiteral("过滤后 ")
-                                                          : QStringLiteral("")) +
-                              num(unit.length(l.minimum->value));
-            else if (filteredWidth(rule.entry) && l.status != Status::Empty)
-                minimumText = QStringLiteral("面积过滤后无保留结果（不据此宣称无更窄铜）");
+            else if (hasMinimumPoint(l))
+                minimumText = num(unit.length(l.minimum->value));
             else if (l.lower)
                 minimumText = QStringLiteral("≥") + num(unit.length(*l.lower));
             else

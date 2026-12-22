@@ -37,18 +37,16 @@ Polygon polygonWithHole() {
     return polygon;
 }
 
-Record widthRecord(double failurePercent) {
+Record widthRecord() {
     auto entry = makeEntry(*lookup("R2D-001"), "width");
     entry.layer = "top";
     entry.bands = {1000, 2000, 3000};
-    entry.failurePercent = failurePercent;
 
     Finding finding;
     finding.number = 1;
     finding.key = "width/1";
     finding.value = 127;
     finding.grade = Grade::Red;
-    finding.widthKind = WidthKind::Neck;
     finding.areaDbu2 = 64516;
     finding.limitDbu = 1000;
     finding.region.push_back(polygonWithHole());
@@ -193,7 +191,6 @@ TEST(AppUnits, CopperNotchRoundTrip) {
     EXPECT_EQ(e.bands.red, 900);
     EXPECT_EQ(e.bands.green, 1600);
     EXPECT_EQ(findingKindText(e, Finding{}), QStringLiteral("凹槽"));
-    EXPECT_FALSE(filteredWidth(e));
 }
 TEST(AppUnits, ManufacturingRulesKeepLayerThresholdAndReportLabel) {
     for (auto [id, label] : std::vector<std::pair<std::string, QString>>{
@@ -251,9 +248,6 @@ TEST(AppUnits, RuleGroupsPersistAndLoadDbu) {
     auto entry = makeEntry(*lookup("R2D-001"), "width");
     entry.layer = "top";
     entry.bands = {1500, 2000, 2500};
-    entry.checkNecks = true;
-    entry.checkSpikes = false;
-    entry.failurePercent = 50;
     Group group{"group", "dbu", 1, {entry}};
 
     const auto json = encode(group);
@@ -276,9 +270,15 @@ TEST(AppUnits, RuleGroupsPersistAndLoadDbu) {
     EXPECT_DOUBLE_EQ(loaded.entries.front().bands.red, 1500);
     EXPECT_DOUBLE_EQ(loaded.entries.front().bands.yellow, 2000);
     EXPECT_DOUBLE_EQ(loaded.entries.front().bands.green, 2500);
-    EXPECT_TRUE(loaded.entries.front().checkNecks);
-    EXPECT_FALSE(loaded.entries.front().checkSpikes);
-    EXPECT_DOUBLE_EQ(loaded.entries.front().failurePercent, 50);
+    EXPECT_FALSE(parameters.contains("check_necks"));
+    EXPECT_FALSE(parameters.contains("check_spikes"));
+    EXPECT_FALSE(parameters.contains("failure_percent"));
+    oldEntry["version"] = "1.0.0";
+    oldFile["entries"] = QJsonArray{oldEntry};
+    const auto migrated = decode(QJsonDocument(oldFile).toJson(), notice);
+    EXPECT_EQ(migrated.entries.at(0).version, "2.0.0");
+    EXPECT_DOUBLE_EQ(migrated.entries.at(0).bands.red, 1500);
+    EXPECT_TRUE(notice.contains(QStringLiteral("最小线宽")));
 }
 
 TEST(AppUnits, LegacyMillimetersConvertOnce) {
@@ -378,7 +378,7 @@ TEST(AppUnits, DeclarativeLengthImportsAsDbu) {
 }
 
 TEST(AppUnits, MachineReportHasExplicitDbuAndCompatibilityFields) {
-    const auto json = report(widthRecord(50));
+    const auto json = report(widthRecord());
     EXPECT_EQ(json["length_unit"].toString(), "dbu");
     EXPECT_EQ(json["area_unit"].toString(), "dbu2");
     EXPECT_EQ(json["compatibility_unit"].toString(), "mm");
@@ -393,9 +393,9 @@ TEST(AppUnits, MachineReportHasExplicitDbuAndCompatibilityFields) {
     EXPECT_DOUBLE_EQ(layer["lower_dbu"].toDouble(), 1000);
     EXPECT_NEAR(layer["lower"].toDouble(), 0.1, 1e-12);
 
-    EXPECT_FALSE(layer.contains("minimum"));
-    ASSERT_TRUE(layer.contains("measured_minimum"));
-    const auto finding = layer["measured_minimum"].toObject();
+    ASSERT_TRUE(layer.contains("minimum"));
+    const auto finding = layer["minimum"].toObject();
+    EXPECT_EQ(finding["type"].toString(), "aperture_width");
     EXPECT_DOUBLE_EQ(finding["value_dbu"].toDouble(), 127);
     EXPECT_NEAR(finding["value"].toDouble(), 0.0127, 1e-12);
     EXPECT_DOUBLE_EQ(finding["area_dbu2"].toDouble(), 64516);
@@ -407,13 +407,6 @@ TEST(AppUnits, MachineReportHasExplicitDbuAndCompatibilityFields) {
     EXPECT_EQ(finding["region"].toArray().first().toObject()["length_unit"].toString(), "dbu");
     EXPECT_EQ(finding["region"].toArray().first().toObject()["area_unit"].toString(), "dbu2");
 
-    Record filtered = widthRecord(50);
-    filtered.rules.front().layers.front().minimum.reset();
-    filtered.rules.front().layers.front().findings.clear();
-    const auto filteredLayer =
-        report(filtered)["rules"].toArray().first().toObject()["layers"].toArray().first().toObject();
-    EXPECT_TRUE(filteredLayer["area_filtered_without_retained_result"].toBool());
-    EXPECT_TRUE(filteredLayer["does_not_imply_no_narrower_copper"].toBool());
 }
 
 TEST(AppUnits, FindingKindsFollowRuleSemanticsInReportAndCsv) {
@@ -421,12 +414,7 @@ TEST(AppUnits, FindingKindsFollowRuleSemanticsInReportAndCsv) {
     auto spacing = makeEntry(*lookup("R2D-002"), "spacing");
     auto hole = makeEntry(*lookup("R2D-012"), "hole");
     Finding finding;
-    finding.widthKind = WidthKind::Neck;
-    EXPECT_EQ(findingKindText(width, finding), QStringLiteral("颈缩"));
-    finding.widthKind = WidthKind::Spike;
-    EXPECT_EQ(findingKindText(width, finding), QStringLiteral("尖刺"));
-    finding.widthKind = WidthKind::None;
-    EXPECT_EQ(findingKindText(width, finding), QStringLiteral("间距"));
+    EXPECT_EQ(findingKindText(width, finding), QStringLiteral("线宽"));
     EXPECT_EQ(findingKindText(spacing, finding), QStringLiteral("间距"));
     EXPECT_EQ(findingKindText(hole, finding), QStringLiteral("孔径"));
 
@@ -476,7 +464,7 @@ TEST(AppUnits, DisplayExportPreservesHolesAndUsesSelectedUnit) {
     QTemporaryDir temp;
     ASSERT_TRUE(temp.isValid());
     const auto path = temp.filePath(QStringLiteral("report.CSV"));
-    exportReport(widthRecord(50), path, DisplayUnit::fromName("mil"));
+    exportReport(widthRecord(), path, DisplayUnit::fromName("mil"));
 
     const auto summary = read(path);
     EXPECT_FALSE(summary.contains("red_dbu"));
@@ -489,7 +477,7 @@ TEST(AppUnits, DisplayExportPreservesHolesAndUsesSelectedUnit) {
     const auto findings = read(findingsPath);
     EXPECT_TRUE(findings.contains(QString::fromUtf8("面积 mil²").toUtf8()));
     EXPECT_TRUE(findings.contains("Ax mil"));
-    EXPECT_TRUE(findings.contains(QString::fromUtf8("颈缩").toUtf8()));
+    EXPECT_TRUE(findings.contains(QString::fromUtf8("线宽").toUtf8()));
     EXPECT_TRUE(findings.contains("holes"));
     EXPECT_TRUE(findings.contains("length_unit"));
     EXPECT_TRUE(findings.contains("mil"));

@@ -11,7 +11,6 @@ QString statusText(dfm::Status);
 QString gradeText(dfm::Grade);
 QString findingKindText(const dfm::Entry &, const dfm::Finding &);
 double findingLimit(const dfm::Entry &, const dfm::Finding &);
-bool filteredWidth(const dfm::Entry &);
 inline bool hasMinimumPoint(const dfm::LayerResult &layer) {
     return layer.minimum && (!layer.lower || layer.minimum->value <= *layer.lower);
 }
