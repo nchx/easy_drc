@@ -1,1 +1,203 @@
-# easy_drc
+# EasyDRC
+
+**PCB 设计检查工具**
+
+当前版本：**V0.1.0-beta**（Windows x64）
+
+EasyDRC 是一款本地运行的 PCB 设计检查工具，具备电气和DFM相关的检查能力。它直接读取 ODB++ 工程资料，提供 2D / 3D 板图查看、对象拾取与网络高亮、基于规则组的几何检查，以及 JSON / HTML / CSV 检查报告导出。解析、渲染和检查全部在本机完成，不依赖云端服务。主要目标时帮助工程师在设计完成之后，即时发现问题，帮助板厂实现全自动的CAM处理，降低工程费用。
+
+后续计划：
+
+* 与Agent的交互
+* 基于仿真(SIPI、热 )的checklist检查
+* 更加丰富的DFM规则
+* 3D装配检查
+* 一键比价功能与订单管理功能
+* 支持带弧多边形的2D几何引擎，替代klayout
+
+> V0.1.0-beta 为公开测试版本：功能可用，但界面、规则算法、规则文件和命令行选项仍可能变化。用于正式投产前，请用实际板厂的工艺能力复核规则阈值和临界结果。
+
+## 功能
+
+### ODB++ 导入与导出
+
+- 打开 ODB++ 目录，或 `.tgz`、`.tar.gz`、`.tar`、`.zip`、`.gz`、`.gzip`、`.Z`、`.z` 归档文件。
+- 自动识别根 Step，可切换 Step 和图层；导入诊断写入日志面板。
+- 将工程导出为完整 ODB++ 归档（`.tgz`），包含全部 Step 与附加文件；不能在已打开源工程目录内覆盖保存。
+- 同时打开多个工程，每个工程保留独立的 Step、图层显隐、视图与 DFM 规则组；支持标签页和多文档平铺。
+
+### 2D 板图查看
+
+- 图层显隐与全部显示/隐藏，按图层颜色叠印显示；显示单位支持 `mm`、`mil`、`inch`。
+- 平移、缩放、适配板框；顶视/底视切换，可叠加参考板框。
+- 两点测量工具：点击放置测量点，右键或 `Esc` 取消。
+- 对象拾取：可分别选择直线、圆弧、焊盘、面域，查看对象参数；选中“网络”后点击走线或焊盘可高亮整条网络（支持跨可见图层），当前版本对缺少 FID 的具名走线也会按名称归网。
+- 视图联动开关；查看 DFM 结果时可在画布上定位违规位置、显示测量线和差值标记。
+
+### 3D 板体
+
+- 根据 ODB++ 的板框、层叠、钻孔/铣削和铜层数据，在后台线程构建 OCCT B-Rep 板体，并从同一实体生成显示网格和双面贴图。
+- 缺少可靠板厚时可在对话框输入厚度，或按 `1.6 mm` 预览当前派生模型；不支持的局部结构会在日志中标记，预览模型不会冒充可导出的实体。
+- 鼠标旋转、平移、缩放，适配视图；支持斜视、顶视、底视以及翻到底面查看。
+- 将最终板体导出为 STEP AP242（`.step` / `.stp`），可导出当前活动的 3D 模型，也可从工程树导出任意已构建的模型。
+
+### DFM 检查
+
+- 规则管理器：按规则组启用规则，选择 Step、适用图层与检查范围，设置红 / 黄 / 绿三档阈值（DBU，`1 mm = 10000 DBU`）、角度上限等参数，并可将规则组导入/导出为 JSON。
+- 后台执行检查，支持取消和进度显示；本次会话内保留多次检查的历史记录。
+- 结果面板：按规则、图层、检查范围筛选和排序，定位最小值或违规位置；支持将全量结果导出为 JSON、HTML 或 CSV。
+- 当前内置 17 条规则：
+
+| 编号    | 规则             | 编号    | 规则         |
+| ------- | ---------------- | ------- | ------------ |
+| R2D-001 | 最小线宽         | R2D-013 | 孔到板边     |
+| R2D-002 | 最小铜间距       | R2D-014 | 最小孔间距   |
+| R2D-003 | 最小铜凹槽       | R2D-015 | 最小成品槽宽 |
+| R2D-004 | 铜到板边         | R2D-016 | 重复钻孔     |
+| R2D-005 | 非金属化孔到铜   | R2D-020 | 最小阻焊桥   |
+| R2D-006 | 金属化孔端层铜环 | R2D-021 | 阻焊漏开窗   |
+| R2D-007 | 酸陷阱           | R2D-022 | 丝印压窗     |
+| R2D-008 | 铜碎片           |         |              |
+| R2D-011 | SMD 间距         |         |              |
+| R2D-012 | 最小成品圆孔径   |         |              |
+
+- R2D-001 按正极性直线和圆弧的光圈标称宽度检查（圆形取直径，矩形取短边，铺铜绘制线一并检查），不再做铜区合并后的颈缩/尖刺检查；旧版 `1.0.0` 规则组在加载时会自动迁移。
+- 各规则的判定边界、覆盖范围和配置建议见 [docs/dfm_rules.md](docs/dfm_rules.md)。
+
+### 命令行选项
+
+`easy_drc.exe` 支持位置参数（ODB++ 目录或归档路径）以及用于自动化验收的选项，例如 `--screenshot`、`--create-3d`、`--3d-view`、`--run-dfm`、`--open-dfm`、`--dfm-rule`、`--size`。完整列表见 `easy_drc.exe --help`，开发说明见仓库中的 `src/app/README.md`。
+
+## 下载与运行
+
+1. 从发布页下载 `EasyDRC-V0.1.0-beta-win64.zip`，解压到任意可写目录。
+2. 双击 `easy_drc.exe` 启动。发行包已包含 Qt、KLayout、OpenCASCADE、ODB++ 核心和 vcpkg 运行时 DLL，无需安装 Qt 或配置 `PATH`。
+3. 通过“文件 → 打开 ODB++ 目录…”或“文件 → 打开 ODB++ 归档…”载入工程，选择图层查看板图；需要检查时打开“规则管理器”，配置规则组后点击“执行”。
+
+运行要求：Windows 10 / 11 x64，支持 Direct3D 11 的显卡和正常工作的图形驱动，以及 Microsoft Visual C++ 2015–2022 x64 运行库（多数系统已自带；缺失时安装 VC++ 可再发行组件）。大型工程首次载入和构建 3D 模型需要一定时间。
+
+## 构建
+
+### 环境要求
+
+- Windows 10 / 11 x64
+- Visual Studio 2022（MSVC v143，含 Windows SDK）
+- CMake 3.25 及以上
+- vcpkg（manifest 模式）
+- Qt 6.9.3 MSVC 2022 x64，至少包含 Quick、Qml、Quick3D、QuickControls2、QuickLayouts、QuickDialogs2、Concurrent、Test 模块
+- PowerShell 7（推荐）或 Windows PowerShell 5.1
+- 仓库子模块 `3rdParty/klayout`（KLayout 0.30.12 源码）
+
+vcpkg 依赖由 `vcpkg.json` 的 manifest 自动安装：GTest、libarchive、OpenCASCADE 7.9.3、protobuf、pthreads、Taskflow、zlib。
+
+### 路径配置
+
+仓库只提供 `msvc-debug` 和 `msvc-release` 两个 CMake 预设。预设中的工具路径集中在 `CMakePresets.json` 的 `environment` 中，本机路径不同时请修改这三项（或在本地 `CMakeUserPresets.json` 中继承预设后覆盖）：
+
+| 变量                  | 默认值                                                   |
+| --------------------- | -------------------------------------------------------- |
+| `VCPKG_ROOT`        | `D:/Software/vcpkg`                                    |
+| `VS_INSTANCE`       | `D:/Software/VS2022/Community`                         |
+| `EASYDRC_QT_PREFIX` | `D:/Software/Qt5.15.2/OnlineInstall/6.9.3/msvc2022_64` |
+
+`scripts/build_klayout_sdk.ps1` 使用 `build/sdk/klayout/<Configuration>` 作为 SDK 输出目录，并会读取当前命令行进程的 `VCPKG_ROOT` 与 `EASYDRC_QT_PREFIX`；未设置时回退到上表默认值。
+
+### 首次构建
+
+```powershell
+git clone --recursive <仓库地址> easy_drc
+cd easy_drc
+
+# 首次需要构建 KLayout 原生 SDK（需要 Qt 6.9.3 的 qmake 与 vcpkg）
+.\scripts\build_klayout_sdk.ps1 -Configuration Release
+
+# 配置并构建 Release；配置阶段会按 vcpkg.json 安装缺失依赖
+.\scripts\dev.ps1 -Configuration Release -Task Build
+```
+
+Debug 构建将两条命令中的 `Release` 换成 `Debug`。
+
+`dev.ps1` 是统一的构建/测试/启动入口：
+
+```powershell
+.\scripts\dev.ps1 -Configuration Release -Task Build   # 配置 + 构建 easy_drc
+.\scripts\dev.ps1 -Configuration Release -Task Test    # 构建全部目标并运行 ctest
+.\scripts\dev.ps1 -Configuration Release -Task Run     # 启动 GUI
+.\scripts\dev.ps1 -Configuration Release -Task Smoke   # 启动、截图并校验 PNG
+```
+
+默认任务为 `Build`。等价的底层命令：
+
+```powershell
+cmake --preset msvc-release
+cmake --build --preset msvc-release --target easy_drc
+```
+
+构建产物：
+
+```text
+build/msvc-release/src/app/Release/easy_drc.exe
+build/msvc-debug/src/app/Debug/easy_drc.exe
+```
+
+- `easy_drc` 的 POST_BUILD 会自动把 KLayout、ODB++ 核心和 vcpkg 运行时 DLL 复制到 exe 同目录，并调用 `windeployqt` 部署 Qt DLL、平台插件和 QML 模块；不要手动复制 Qt DLL，也不要在启动器里拼接 Qt `PATH`。
+- `vcpkg_installed/` 是依赖目录，缺失时重新执行配置即可；`build/sdk/klayout/` 是预编译 SDK，完成首次构建后应保留。
+- 同一时间只运行一个构建或测试任务，避免 MSBuild 与 `windeployqt` 争用输出文件。
+- `render_tests` 需要图形会话；纯命令行环境可只运行 `-R db_tests`。
+
+> 如果构建环境是受限沙箱，配置阶段的 vcpkg 写入和运行库加载可能被拒绝（测试进程以 `0xC0000142` 退出），需要在具备正常写权限和图形会话的终端中执行 `Configure` / `Build` / `Test` / `Run` / `Smoke`。
+
+### 打包
+
+```powershell
+.\scripts\package.ps1 -Version 0.1.0-beta
+```
+
+打包脚本会：
+
+1. 构建 Release `easy_drc`，并默认运行完整测试（`-SkipTests` 可跳过；`-SkipBuild` 可直接使用已有产物）。
+2. 在 `build/package/EasyDRC-V0.1.0-beta-win64/` 组装绿色发行目录：复制 exe 及其全部运行时 DLL、Qt 插件和 QML 模块，并附带 `README.md` 与 `docs/dfm_rules.md`；默认排除 `.lib`、`.exp`、`.pdb`、`.ilk` 和 `qmltooling`。
+3. 校验关键文件（exe、Qt 核心 DLL、KLayout / ODB++ DLL、`platforms/qwindows.dll`、QML 模块）是否齐全。
+4. 压缩为 `dist/EasyDRC-V0.1.0-beta-win64.zip`，并生成同名 `.sha256` 校验文件。
+
+常用参数：
+
+| 参数                       | 说明                                          |
+| -------------------------- | --------------------------------------------- |
+| `-Version 0.1.0-beta`    | 版本号，写入目录和压缩包名（生成 `V` 前缀） |
+| `-Configuration Release` | 构建配置，默认 `Release`                    |
+| `-OutputDir <路径>`      | 压缩包输出目录，默认仓库下 `dist/`          |
+| `-SkipBuild`             | 跳过构建，直接使用已有产物                    |
+| `-SkipTests`             | 跳过测试                                      |
+| `-IncludePdb`            | 打包时保留 PDB 调试符号                       |
+
+打包完成后将 `dist/EasyDRC-V0.1.0-beta-win64.zip` 与 `.sha256` 一并上传即可；用户解压后直接运行，不需要安装。
+
+## 目录结构
+
+```text
+src/app/         Qt Quick 桌面应用：会话、面板、DFM 视图模型
+src/dfm/         DFM 规则定义、任务规划与检查运行时
+src/db/          文档、实体与几何数据模型
+src/io/          ODB++ 导入、导出与归档处理
+src/view/        2D 图层渲染与画布
+src/board3d/     OCCT 板体建模、网格与 STEP 导出
+tests/           单元测试与渲染测试
+tools/           诊断与基准工具
+scripts/         构建、测试、启动与打包脚本
+docs/            规则与实现说明
+```
+
+更多开发者文档见仓库中的 `src/app/README.md`。
+
+## 已知限制
+
+- 仅提供 Windows x64（MSVC）构建和发行包，暂不支持其他平台。
+- 3D 建模需要可靠的板厚信息，并依赖 ODB++ 中完整的层叠、钻孔/铣削数据；部分工程只能生成预览模型，无法导出闭合实体。
+- 当前规则覆盖固定组合的铜、孔、阻焊和丝印检查；锡膏、负片平面、装配、软硬结合等检查尚未实现，详见 [docs/dfm_rules.md](docs/dfm_rules.md)。
+- 无安装程序，仅提供解压即用的绿色包；检查结果与规则组不会自动写入工程文件，请通过导出功能保存。
+- Beta 阶段规则算法、结果字段和规则文件版本可能继续调整，升级后旧规则组可能需要迁移。
+
+## 第三方组件
+
+发行包包含 Qt、KLayout、OpenCASCADE、libarchive、protobuf、OpenSSL、zlib、Taskflow、Abseil、pthreads-win32 等第三方组件，它们各自遵循原始许可证。分发或商用前请核对各组件对应版本的许可证要求。

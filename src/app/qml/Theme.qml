@@ -44,6 +44,9 @@ QtObject {
 
     // 字体 ------------------------------------------------------------------
     readonly property string fontFamily: "Microsoft YaHei UI"
+    readonly property string numberFont: "Consolas"
+    readonly property int fontCaption: 12
+    readonly property int fontHeading: 16
     readonly property int fontTiny: 10
     readonly property int fontSmall: 11
     readonly property int fontBody: 13

@@ -38,6 +38,85 @@ Dialog {
     palette.mid: Theme.controlBorder
     palette.dark: Theme.chromeLine
 
+    component RuleComboBox: AppComboBox {
+        font.pixelSize: Theme.fontBody
+    }
+
+    component RuleButton: Button {
+        id: button
+        property bool primary: false
+        font.family: Theme.fontFamily
+        font.pixelSize: Theme.fontBody
+        horizontalPadding: 12
+        verticalPadding: 3
+        implicitWidth: implicitContentWidth + leftPadding + rightPadding
+        opacity: enabled ? 1 : 0.45
+        contentItem: Text {
+            text: button.text
+            font: button.font
+            color: button.primary ? Theme.windowBg : Theme.textPrimary
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+        }
+        background: Rectangle {
+            radius: Theme.radius
+            color: button.primary ? Theme.accent : (button.down ? Theme.selectedBg : button.hovered ? Theme.hoverBg : Theme.chromeBg)
+            opacity: button.primary && button.down ? 0.75 : 1
+            border.color: button.visualFocus || button.hovered ? Theme.accent : Theme.controlBorder
+        }
+    }
+
+    component RuleCheckBox: CheckBox {
+        id: check
+        property color labelColor: Theme.textPrimary
+        implicitHeight: 28
+        implicitWidth: leftPadding + (text ? implicitContentWidth : implicitIndicatorWidth) + rightPadding
+        horizontalPadding: 8
+        verticalPadding: 0
+        spacing: 7
+        hoverEnabled: true
+        font.family: Theme.fontFamily
+        font.pixelSize: Theme.fontBody
+        indicator: Rectangle {
+            implicitWidth: 14
+            implicitHeight: 14
+            x: check.text ? check.leftPadding : Math.round((check.width - width) / 2)
+            y: Math.round((check.height - height) / 2)
+            radius: 3
+            color: check.checkState === Qt.Unchecked ? Theme.windowBg : Theme.accent
+            border.color: check.hovered || check.checkState !== Qt.Unchecked ? Theme.accent : Theme.textMuted
+            Rectangle {
+                anchors.centerIn: parent
+                width: 8
+                height: 2
+                color: Theme.windowBg
+                visible: check.checkState === Qt.PartiallyChecked
+            }
+            Text {
+                anchors.centerIn: parent
+                text: "✓"
+                font.family: "Segoe UI Symbol"
+                font.pixelSize: Theme.fontBody
+                font.bold: true
+                color: Theme.windowBg
+                visible: check.checkState === Qt.Checked
+            }
+        }
+        contentItem: Text {
+            leftPadding: check.text ? check.indicator.width + check.spacing : 0
+            text: check.text
+            font: check.font
+            color: check.labelColor
+            verticalAlignment: Text.AlignVCenter
+            elide: Text.ElideRight
+        }
+        background: Rectangle {
+            radius: Theme.radius
+            color: check.hovered ? Theme.hoverBg : "transparent"
+            border.color: check.visualFocus ? Theme.accent : "transparent"
+        }
+    }
+
     background: Rectangle {
         color: Theme.panelBg
         border.color: Theme.controlBorder
@@ -81,7 +160,7 @@ Dialog {
                 text: root.title
                 color: Theme.textPrimary
                 font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontTitle
+                font.pixelSize: Theme.fontHeading
                 font.bold: true
                 verticalAlignment: Text.AlignVCenter
             }
@@ -91,7 +170,7 @@ Dialog {
                 text: root.ruleEditor ? "单位 · " + root.ruleEditor.unitName : "单位 · mm"
                 color: Theme.textMuted
                 font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontSmall
+                font.pixelSize: Theme.fontCaption
                 verticalAlignment: Text.AlignVCenter
             }
 
@@ -171,7 +250,7 @@ Dialog {
                     }
                 }
 
-                Button {
+                RuleButton {
                     objectName: "newGroup"
                     text: "新建"
                     implicitHeight: 28
@@ -184,7 +263,7 @@ Dialog {
                     }
                 }
 
-                Button {
+                RuleButton {
                     objectName: "duplicateGroup"
                     text: "复制为新组"
                     implicitHeight: 28
@@ -194,14 +273,14 @@ Dialog {
                     }
                 }
 
-                Button {
+                RuleButton {
                     objectName: "importGroup"
                     text: "导入…"
                     implicitHeight: 28
                     onClicked: importDialog.open()
                 }
 
-                Button {
+                RuleButton {
                     objectName: "exportGroup"
                     text: "导出…"
                     implicitHeight: 28
@@ -237,7 +316,7 @@ Dialog {
                             text: root.ruleEditor ? root.ruleEditor.totalLoaded : ""
                             color: Theme.textMuted
                             font.family: Theme.fontFamily
-                            font.pixelSize: Theme.fontSmall
+                            font.pixelSize: Theme.fontCaption
                         }
                     }
 
@@ -291,7 +370,7 @@ Dialog {
                                     text: section
                                     color: Theme.textSecondary
                                     font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fontSmall
+                                    font.pixelSize: Theme.fontCaption
                                     font.bold: true
                                     verticalAlignment: Text.AlignVCenter
                                 }
@@ -312,21 +391,22 @@ Dialog {
                                            ? Theme.selectedBg
                                            : (rulePointer.containsMouse ? Theme.hoverBg : "transparent")
 
-                                CheckBox {
+                                RuleCheckBox {
                                     id: ruleCheck
                                     objectName: "ruleCheck_" + index
-                                    x: 7
-                                    width: 20
-                                    height: 20
-                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: 32
+                                    height: parent.height
+                                    Accessible.name: model.name
                                     tristate: true
                                     checkState: model.checkState
-                                    onToggled: {
-                                        if (root.ruleEditor)
-                                            root.ruleEditor.setRuleEnabled(model.ruleIndex,
-                                                                           ruleCheck.checkState === 2);
+                                    // Partial is a summary of scopes, never a user-selected state.
+                                    nextCheckState: function() {
+                                        return checkState === Qt.Checked ? Qt.Unchecked : Qt.Checked;
                                     }
-                                    contentItem: Item {}
+                                    onClicked: {
+                                        if (root.ruleEditor)
+                                            root.ruleEditor.setRuleEnabled(model.ruleIndex, checkState === Qt.Checked);
+                                    }
                                 }
 
                                 Text {
@@ -352,7 +432,7 @@ Dialog {
                                     text: model.summary
                                     color: model.enabled ? Theme.success : Theme.textMuted
                                     font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fontSmall
+                                    font.pixelSize: Theme.fontCaption
                                     horizontalAlignment: Text.AlignRight
                                     elide: Text.ElideRight
                                 }
@@ -360,7 +440,7 @@ Dialog {
                                 MouseArea {
                                     id: rulePointer
                                     anchors.fill: parent
-                                    anchors.leftMargin: 26
+                                    anchors.leftMargin: ruleCheck.width
                                     hoverEnabled: true
                                     cursorShape: Qt.PointingHandCursor
                                     onClicked: {
@@ -403,7 +483,7 @@ Dialog {
 
                     Rectangle {
                         Layout.fillWidth: true
-                        implicitHeight: 116
+                        implicitHeight: 126
                         color: Theme.panelBandBg
                         radius: Theme.radius
                         border.color: Theme.panelLine
@@ -417,7 +497,7 @@ Dialog {
                                 text: "规则属性"
                                 color: Theme.textSecondary
                                 font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontSmall
+                                font.pixelSize: Theme.fontCaption
                                 font.bold: true
                             }
                             RowLayout {
@@ -426,14 +506,14 @@ Dialog {
                                     text: "编号与版本"
                                     color: Theme.textMuted
                                     font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fontSmall
+                                    font.pixelSize: Theme.fontCaption
                                 }
                                 Text {
                                     Layout.fillWidth: true
                                     text: root.ruleEditor ? root.ruleEditor.versionText : ""
                                     color: Theme.textSecondary
                                     font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fontSmall
+                                    font.pixelSize: Theme.fontCaption
                                     horizontalAlignment: Text.AlignRight
                                     elide: Text.ElideRight
                                 }
@@ -444,14 +524,14 @@ Dialog {
                                     text: "检查对象"
                                     color: Theme.textMuted
                                     font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fontSmall
+                                    font.pixelSize: Theme.fontCaption
                                 }
                                 Text {
                                     Layout.fillWidth: true
                                     text: root.ruleEditor ? root.ruleEditor.objectLabel : ""
                                     color: Theme.textSecondary
                                     font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fontSmall
+                                    font.pixelSize: Theme.fontCaption
                                     horizontalAlignment: Text.AlignRight
                                     elide: Text.ElideRight
                                 }
@@ -462,14 +542,14 @@ Dialog {
                                     text: "测量属性"
                                     color: Theme.textMuted
                                     font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fontSmall
+                                    font.pixelSize: Theme.fontCaption
                                 }
                                 Text {
                                     Layout.fillWidth: true
                                     text: root.ruleEditor ? root.ruleEditor.measurementLabel : ""
                                     color: Theme.textSecondary
                                     font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fontSmall
+                                    font.pixelSize: Theme.fontCaption
                                     horizontalAlignment: Text.AlignRight
                                     elide: Text.ElideRight
                                 }
@@ -480,14 +560,14 @@ Dialog {
                                     text: "检查方式"
                                     color: Theme.textMuted
                                     font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fontSmall
+                                    font.pixelSize: Theme.fontCaption
                                 }
                                 Text {
                                     Layout.fillWidth: true
                                     text: root.ruleEditor ? root.ruleEditor.methodLabel : ""
                                     color: Theme.textSecondary
                                     font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fontSmall
+                                    font.pixelSize: Theme.fontCaption
                                     horizontalAlignment: Text.AlignRight
                                     elide: Text.ElideRight
                                 }
@@ -498,6 +578,7 @@ Dialog {
 
                 ScrollView {
                     id: editorScroll
+                    padding: 12
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     clip: true
@@ -522,7 +603,7 @@ Dialog {
 
                     ColumnLayout {
                         width: Math.max(0, editorScroll.availableWidth - 8)
-                        spacing: 7
+                        spacing: 10
 
                         RowLayout {
                             Layout.fillWidth: true
@@ -531,7 +612,7 @@ Dialog {
                                 text: root.ruleEditor ? root.ruleEditor.title : ""
                                 color: Theme.textPrimary
                                 font.family: Theme.fontFamily
-                                font.pixelSize: 16
+                                font.pixelSize: Theme.fontHeading
                                 font.bold: true
                                 elide: Text.ElideRight
                             }
@@ -548,7 +629,7 @@ Dialog {
                                     color: root.ruleEditor && root.ruleEditor.enabled
                                                ? Theme.success : Theme.textSecondary
                                     font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fontSmall
+                                    font.pixelSize: Theme.fontCaption
                                 }
                             }
                         }
@@ -580,7 +661,7 @@ Dialog {
                                 font.pixelSize: Theme.fontBody
                             }
 
-                            AppComboBox {
+                            RuleComboBox {
                                 objectName: "ruleScope"
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 120
@@ -599,20 +680,18 @@ Dialog {
                                 }
                             }
 
-                            CheckBox {
+                            RuleCheckBox {
                                 objectName: "scopeEnabled"
                                 text: "启用"
                                 checked: root.ruleEditor ? root.ruleEditor.scopeEnabled : false
                                 visible: root.ruleEditor && root.ruleEditor.scopes.length > 1
-                                font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontSmall
                                 onToggled: {
                                     if (root.ruleEditor)
                                         root.ruleEditor.setScopeEnabled(checked);
                                 }
                             }
 
-                            Button {
+                            RuleButton {
                                 objectName: "addScope"
                                 text: "新增范围"
                                 implicitHeight: 28
@@ -622,7 +701,7 @@ Dialog {
                                 }
                             }
 
-                            Button {
+                            RuleButton {
                                 objectName: "removeScope"
                                 text: "移除"
                                 implicitHeight: 28
@@ -644,7 +723,7 @@ Dialog {
                                 font.family: Theme.fontFamily
                                 font.pixelSize: Theme.fontBody
                             }
-                            AppComboBox {
+                            RuleComboBox {
                                 objectName: "ruleStep"
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 120
@@ -667,10 +746,10 @@ Dialog {
                                 Layout.maximumWidth: root.compact ? 120 : 100000
                                 color: Theme.textMuted
                                 font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontSmall
+                                font.pixelSize: Theme.fontCaption
                                 elide: Text.ElideRight
                             }
-                            Button {
+                            RuleButton {
                                 objectName: "selectAllLayers"
                                 text: "全选"
                                 implicitHeight: 28
@@ -680,7 +759,7 @@ Dialog {
                                         root.ruleEditor.selectAllLayers();
                                 }
                             }
-                            Button {
+                            RuleButton {
                                 objectName: "clearLayers"
                                 text: "清空"
                                 implicitHeight: 28
@@ -696,61 +775,48 @@ Dialog {
                             id: layerListFrame
                             objectName: "ruleSource"
                             Layout.fillWidth: true
-                            Layout.preferredHeight: 92
+                            Layout.preferredHeight: Math.max(1, Math.min(4, layerList.rows)) * layerList.cellHeight + 8
                             visible: root.ruleEditor && root.ruleEditor.hasLayers
-                            clip: true
-                            color: Theme.fieldBg
+                            color: Theme.windowBg
                             border.color: Theme.controlBorder
                             radius: Theme.radius
 
-                            ListView {
+                            GridView {
                                 id: layerList
                                 anchors.fill: parent
-                                anchors.margins: 1
+                                anchors.margins: 4
                                 clip: true
                                 model: root.ruleEditor ? root.ruleEditor.layers : null
                                 boundsBehavior: Flickable.StopAtBounds
+                                readonly property int columns: Math.max(1, Math.min(count, 5, Math.floor((width - 8) / 124)))
+                                readonly property int rows: Math.ceil(count / columns)
+                                cellWidth: Math.max(5, Math.floor((width - (rows > 4 ? 8 : 0)) / columns))
+                                cellHeight: 32
 
-                                delegate: Item {
-                                    width: ListView.view.width
-                                    height: 25
-
-                                    CheckBox {
-                                        id: layerCheck
-                                        x: 7
-                                        width: 20
-                                        height: 20
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        checked: model.selected
-                                        contentItem: Item {}
-                                        onToggled: {
-                                            if (root.ruleEditor)
-                                                root.ruleEditor.setLayerChecked(index, checked);
-                                        }
+                                delegate: RuleCheckBox {
+                                    objectName: "layerCheck_" + index
+                                    width: GridView.view.cellWidth - 4
+                                    height: GridView.view.cellHeight - 2
+                                    text: model.name
+                                    checked: model.selected
+                                    labelColor: model.missing ? Theme.danger : (checked ? Theme.textPrimary : Theme.textSecondary)
+                                    background: Rectangle {
+                                        radius: Theme.radius
+                                        color: parent.hovered ? Theme.hoverBg : (parent.checked ? Theme.selectedBg : Theme.panelBg)
+                                        border.color: parent.visualFocus || parent.hovered ? Theme.accent : Theme.panelLine
                                     }
-
-                                    Text {
-                                        anchors.left: parent.left
-                                        anchors.leftMargin: 34
-                                        anchors.right: parent.right
-                                        anchors.rightMargin: 12
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        text: model.name
-                                        color: model.missing ? Theme.danger
-                                                             : (layerCheck.checked ? Theme.textPrimary
-                                                                                   : Theme.textSecondary)
-                                        font.family: Theme.fontFamily
-                                        font.pixelSize: Theme.fontSmall
-                                        elide: Text.ElideRight
-                                        verticalAlignment: Text.AlignVCenter
+                                    ToolTip.visible: hovered && contentItem.truncated
+                                    ToolTip.text: text
+                                    onToggled: {
+                                        if (root.ruleEditor)
+                                            root.ruleEditor.setLayerChecked(index, checked);
                                     }
                                 }
 
                                 ScrollBar.vertical: ScrollBar {
                                     id: layerScrollBar
                                     width: 8
-                                    policy: layerList.contentHeight > layerList.height
-                                            ? ScrollBar.AlwaysOn : ScrollBar.AsNeeded
+                                    policy: layerList.rows > 4 ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
                                     background: Item {}
                                     contentItem: Rectangle {
                                         implicitWidth: 4
@@ -771,7 +837,7 @@ Dialog {
                                 font.family: Theme.fontFamily
                                 font.pixelSize: Theme.fontBody
                             }
-                            AppComboBox {
+                            RuleComboBox {
                                 objectName: "targetMask"
                                 Layout.fillWidth: true
                                 model: root.ruleEditor ? root.ruleEditor.maskLayers : []
@@ -780,7 +846,7 @@ Dialog {
                             }
                         }
 
-                        CheckBox {
+                        RuleCheckBox {
                             objectName: "includeNonSmd"
                             visible: root.ruleEditor && root.ruleEditor.padOptionsVisible
                             text: "同时检查非 SMD 的 Flash（含过孔焊盘）"
@@ -804,6 +870,8 @@ Dialog {
                                 text: root.ruleEditor ? root.ruleEditor.maxAngle : ""
                                 color: Theme.textPrimary
                                 horizontalAlignment: TextInput.AlignRight
+                                font.family: Theme.numberFont
+                                font.pixelSize: Theme.fontBody
                                 background: Rectangle {
                                     color: Theme.fieldBg
                                     border.color: Theme.controlBorder
@@ -828,11 +896,11 @@ Dialog {
                                 text: root.ruleEditor ? "单位 · " + root.ruleEditor.unitName : "单位 · mm"
                                 color: Theme.textMuted
                                 font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontSmall
+                                font.pixelSize: Theme.fontCaption
                             }
-                            Button {
+                            RuleButton {
                                 text: "恢复默认阈值"
-                                implicitHeight: 25
+                                implicitHeight: 28
                                 onClicked: {
                                     if (root.ruleEditor)
                                         root.ruleEditor.resetBands();
@@ -851,7 +919,7 @@ Dialog {
                                     text: "红 · 违规"
                                     color: Theme.dfmRed
                                     font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fontSmall
+                                    font.pixelSize: Theme.fontCaption
                                 }
                                 TextField {
                                     objectName: "redLimit"
@@ -860,11 +928,11 @@ Dialog {
                                     text: root.ruleEditor ? root.ruleEditor.red : ""
                                     horizontalAlignment: TextInput.AlignRight
                                     color: Theme.textPrimary
-                                    font.family: Theme.fontFamily
+                                    font.family: Theme.numberFont
                                     font.pixelSize: Theme.fontBody
                                     background: Rectangle {
                                         color: Theme.fieldBg
-                                        border.color: Theme.controlBorder
+                                        border.color: parent.activeFocus ? Theme.accent : Theme.controlBorder
                                         radius: Theme.radius
                                     }
                                     onTextChanged: {
@@ -877,7 +945,7 @@ Dialog {
                                     text: root.ruleEditor ? root.ruleEditor.ranges[0] : ""
                                     color: Theme.textMuted
                                     font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fontTiny
+                                    font.pixelSize: Theme.fontCaption
                                     elide: Text.ElideRight
                                 }
                             }
@@ -888,7 +956,7 @@ Dialog {
                                     text: "黄 · 警告"
                                     color: Theme.dfmYellow
                                     font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fontSmall
+                                    font.pixelSize: Theme.fontCaption
                                 }
                                 TextField {
                                     objectName: "yellowLimit"
@@ -897,11 +965,11 @@ Dialog {
                                     text: root.ruleEditor ? root.ruleEditor.yellow : ""
                                     horizontalAlignment: TextInput.AlignRight
                                     color: Theme.textPrimary
-                                    font.family: Theme.fontFamily
+                                    font.family: Theme.numberFont
                                     font.pixelSize: Theme.fontBody
                                     background: Rectangle {
                                         color: Theme.fieldBg
-                                        border.color: Theme.controlBorder
+                                        border.color: parent.activeFocus ? Theme.accent : Theme.controlBorder
                                         radius: Theme.radius
                                     }
                                     onTextChanged: {
@@ -914,7 +982,7 @@ Dialog {
                                     text: root.ruleEditor ? root.ruleEditor.ranges[1] : ""
                                     color: Theme.textMuted
                                     font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fontTiny
+                                    font.pixelSize: Theme.fontCaption
                                     elide: Text.ElideRight
                                 }
                             }
@@ -925,7 +993,7 @@ Dialog {
                                     text: "绿 · 提示"
                                     color: Theme.dfmGreen
                                     font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fontSmall
+                                    font.pixelSize: Theme.fontCaption
                                 }
                                 TextField {
                                     objectName: "greenLimit"
@@ -934,11 +1002,11 @@ Dialog {
                                     text: root.ruleEditor ? root.ruleEditor.green : ""
                                     horizontalAlignment: TextInput.AlignRight
                                     color: Theme.textPrimary
-                                    font.family: Theme.fontFamily
+                                    font.family: Theme.numberFont
                                     font.pixelSize: Theme.fontBody
                                     background: Rectangle {
                                         color: Theme.fieldBg
-                                        border.color: Theme.controlBorder
+                                        border.color: parent.activeFocus ? Theme.accent : Theme.controlBorder
                                         radius: Theme.radius
                                     }
                                     onTextChanged: {
@@ -951,7 +1019,7 @@ Dialog {
                                     text: root.ruleEditor ? root.ruleEditor.ranges[2] : ""
                                     color: Theme.textMuted
                                     font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fontTiny
+                                    font.pixelSize: Theme.fontCaption
                                     elide: Text.ElideRight
                                 }
                             }
@@ -967,7 +1035,7 @@ Dialog {
                                 font.family: Theme.fontFamily
                                 font.pixelSize: Theme.fontBody
                             }
-                            AppComboBox {
+                            RuleComboBox {
                                 objectName: "ruleReport"
                                 Layout.preferredWidth: 112
                                 model: ["全部", "红黄", "仅红"]
@@ -995,7 +1063,7 @@ Dialog {
                                 text: root.ruleEditor ? root.ruleEditor.budget : ""
                                 horizontalAlignment: TextInput.AlignRight
                                 color: Theme.textPrimary
-                                font.family: Theme.fontFamily
+                                font.family: Theme.numberFont
                                 font.pixelSize: Theme.fontBody
                                 background: Rectangle {
                                     color: Theme.fieldBg
@@ -1014,23 +1082,19 @@ Dialog {
                             Layout.fillWidth: true
                             spacing: 12
 
-                            CheckBox {
+                            RuleCheckBox {
                                 objectName: "required"
                                 text: "必检"
                                 checked: root.ruleEditor ? root.ruleEditor.required : false
-                                font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontSmall
                                 onToggled: {
                                     if (root.ruleEditor)
                                         root.ruleEditor.setRequired(checked);
                                 }
                             }
-                            CheckBox {
+                            RuleCheckBox {
                                 objectName: "allowEmpty"
                                 text: "允许无适用对象"
                                 checked: root.ruleEditor ? root.ruleEditor.allowEmpty : false
-                                font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontSmall
                                 onToggled: {
                                     if (root.ruleEditor)
                                         root.ruleEditor.setAllowEmpty(checked);
@@ -1045,7 +1109,7 @@ Dialog {
                                   : "红、黄、绿阈值按当前显示单位输入，保存时统一转换为 DBU。"
                             color: Theme.textMuted
                             font.family: Theme.fontFamily
-                            font.pixelSize: Theme.fontSmall
+                            font.pixelSize: Theme.fontCaption
                             wrapMode: Text.WordWrap
                         }
                         Item { Layout.fillHeight: true }
@@ -1078,7 +1142,7 @@ Dialog {
                 text: root.ruleEditor ? root.ruleEditor.message : ""
                 color: root.ruleEditor && root.ruleEditor.error ? Theme.danger : Theme.textSecondary
                 font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontSmall
+                font.pixelSize: Theme.fontCaption
                 elide: Text.ElideRight
                 ToolTip.visible: hintPointer.hovered && text.length > 0
                 ToolTip.text: text
@@ -1088,18 +1152,17 @@ Dialog {
                 }
             }
 
-            Button {
+            RuleButton {
                 objectName: "cancelDfm"
                 text: "取消"
                 implicitHeight: 30
                 onClicked: root.close()
             }
-            Button {
+            RuleButton {
                 objectName: "saveGroup"
                 text: "保存规则组"
                 implicitHeight: 30
-                palette.button: Theme.checkBg
-                palette.buttonText: Theme.textOnAccent
+                primary: true
                 onClicked: {
                     if (root.ruleEditor)
                         root.ruleEditor.save();

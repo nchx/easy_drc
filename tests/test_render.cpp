@@ -3183,6 +3183,56 @@ TEST(Shell, OpensOdbDirectoryWhenSystemTempIsUnavailable) {
     EXPECT_EQ(readBytes(features).toStdString(), original);
 }
 
+TEST(Shell, DfmManagerSingleClickAndLayerSelection) {
+    easydrc::app::ProjectWorkspace workspace;
+    ASSERT_TRUE(workspace.openProject(pathString(fixture::make_f1("dfm-manager-click"))).isEmpty());
+    auto* editor = workspace.currentSession()->ruleEditor();
+    QQmlEngine engine;
+    QQmlComponent component(&engine, QUrl(QStringLiteral("qrc:/app/qml/Shell.qml")));
+    ASSERT_TRUE(QTest::qWaitFor([&] { return !component.isLoading(); }, 30000));
+    std::unique_ptr<QObject> object(component.createWithInitialProperties(
+        {{QStringLiteral("workspace"), QVariant::fromValue(&workspace)}}));
+    auto* window = qobject_cast<QQuickWindow*>(object.get());
+    ASSERT_NE(window, nullptr) << component.errorString().toStdString();
+    window->show();
+    ASSERT_TRUE(QTest::qWaitForWindowExposed(window, 5000));
+    ASSERT_TRUE(QMetaObject::invokeMethod(window, "openDfmManager"));
+    // Catalog and layer delegates can be recreated after every model change.
+    auto click = [&](const QString& name, int offset = 0) {
+        QQuickItem* item = nullptr;
+        if (!QTest::qWaitFor([&] {
+                item = visualItem(window->contentItem(), name);
+                return item && item->isVisible() && item->width() > 0 && item->height() > 0;
+            }, 3000))
+            return false;
+        const QPointF point = item->mapToScene(item->boundingRect().center() + QPointF(offset, 0));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, point.toPoint());
+        QCoreApplication::processEvents();
+        return true;
+    };
+    ASSERT_TRUE(click(QStringLiteral("newGroup")));
+    const int width = ruleIndexFor(editor, QStringLiteral("最小线宽"));
+    ASSERT_GE(width, 0);
+    const QString check = QStringLiteral("ruleCheck_%1").arg(width);
+    ASSERT_TRUE(click(check, 55)); // Name selects the rule without enabling it.
+    ASSERT_EQ(editor->currentRule(), width);
+    EXPECT_FALSE(editor->scopeEnabled());
+    ASSERT_TRUE(click(check));
+    EXPECT_TRUE(editor->scopeEnabled());
+    ASSERT_TRUE(click(QStringLiteral("clearLayers")));
+    const int top = layerIndexFor(editor, QStringLiteral("top"));
+    ASSERT_GE(top, 0);
+    ASSERT_TRUE(click(QStringLiteral("layerCheck_%1").arg(top)));
+    EXPECT_TRUE(editor->layers()->index(top, 0).data(roleFor(editor->layers(), "selected")).toBool());
+    ASSERT_TRUE(click(QStringLiteral("addScope")));
+    editor->setScopeEnabled(false);
+    QCoreApplication::processEvents();
+    ASSERT_TRUE(click(check)); // Partial -> checked in a single click.
+    EXPECT_TRUE(editor->scopeEnabled());
+    ASSERT_TRUE(click(check));
+    EXPECT_FALSE(editor->scopeEnabled());
+}
+
 TEST(Shell, QmlShellLoadsPureQmlStructure) {
     using easydrc::app::ProjectWorkspace;
     const auto path = fixture::make_f1("pure-qml-shell");
