@@ -29,8 +29,8 @@ QByteArray read(const QString &path) {
 }
 
 Polygon polygonWithHole() {
-    std::vector<Point> hull{{0, 0}, {2540, 0}, {2540, 2540}, {0, 2540}};
-    std::vector<Point> hole{{508, 508}, {508, 2032}, {2032, 2032}, {2032, 508}};
+    std::vector<Point> hull{{0, 0}, {127000, 0}, {127000, 127000}, {0, 127000}};
+    std::vector<Point> hole{{25400, 25400}, {25400, 101600}, {101600, 101600}, {101600, 25400}};
     Polygon polygon;
     polygon.assign_hull(hull.begin(), hull.end());
     polygon.insert_hole(hole.begin(), hole.end());
@@ -119,20 +119,20 @@ TEST(AppUnits, DisplayFactorsAndRoundedInput) {
     const auto inch = DisplayUnit::fromName("inch");
     const auto dbu = DisplayUnit::tryFromName("dbu");
     ASSERT_TRUE(dbu.has_value());
-    EXPECT_EQ(mm.dbuPerUnit, 10000.0);
-    EXPECT_EQ(mil.dbuPerUnit, 254.0);
-    EXPECT_EQ(inch.dbuPerUnit, 254000.0);
+    EXPECT_EQ(mm.dbuPerUnit, 500000.0);
+    EXPECT_EQ(mil.dbuPerUnit, 12700.0);
+    EXPECT_EQ(inch.dbuPerUnit, 12700000.0);
     EXPECT_EQ(dbu->dbuPerUnit, 1.0);
     ASSERT_TRUE(mm.inputToDbu("0.15").has_value());
     ASSERT_TRUE(mil.inputToDbu("6").has_value());
     ASSERT_TRUE(inch.inputToDbu("0.01").has_value());
     ASSERT_TRUE(dbu->inputToDbu("1500.49").has_value());
-    EXPECT_EQ(*mm.inputToDbu("0.15"), 1500.0);
-    EXPECT_EQ(*mil.inputToDbu("6"), 1524.0);
-    EXPECT_EQ(*inch.inputToDbu("0.01"), 2540.0);
+    EXPECT_EQ(*mm.inputToDbu("0.15"), 75000.0);
+    EXPECT_EQ(*mil.inputToDbu("6"), 76200.0);
+    EXPECT_EQ(*inch.inputToDbu("0.01"), 127000.0);
     EXPECT_EQ(*dbu->inputToDbu("1500.49"), 1500.0);
-    EXPECT_NEAR(mm.area(1500.0 * 1500.0), 0.0225, 1e-12);
-    EXPECT_NEAR(mil.area(64516.0), 1.0, 1e-12);
+    EXPECT_NEAR(mm.area(75000.0 * 75000.0), 0.0225, 1e-12);
+    EXPECT_NEAR(mil.area(161290000.0), 1.0, 1e-12);
     EXPECT_NEAR(mm.fromMillimeters(0.0254), 0.0254, 1e-12);
     EXPECT_NEAR(mil.fromMillimeters(0.0254), 1.0, 1e-12);
     EXPECT_NEAR(inch.fromMillimeters(25.4), 1.0, 1e-12);
@@ -174,7 +174,7 @@ TEST(AppUnits, UneditedDisplayTextPreservesOriginalDbuAcrossUnits) {
     displayed = mil.lengthText(original);
     const auto edited = mil.editedDbu("6", displayed, original);
     ASSERT_TRUE(edited.has_value());
-    EXPECT_EQ(*edited, 1524);
+    EXPECT_EQ(*edited, 76200);
 }
 
 TEST(AppUnits, CopperNotchRoundTrip) {
@@ -254,6 +254,12 @@ TEST(AppUnits, RuleGroupsPersistAndLoadDbu) {
     const auto root = json["entries"].toArray().first().toObject();
     const auto parameters = root["parameters"].toObject();
     EXPECT_EQ(json["schema"].toString(), "easydrc.rule-group/3.0");
+    EXPECT_EQ(json["dbu_nm"].toInt(), 2);
+    auto previous = json;
+    previous.remove("dbu_nm");
+    QString migration;
+    auto legacy = decode(QJsonDocument(previous).toJson(), migration);
+    EXPECT_EQ(legacy.entries.at(0).bands.red, 75000);
     EXPECT_EQ(json["length_unit"].toString(), "dbu");
     EXPECT_DOUBLE_EQ(parameters["red_dbu"].toDouble(), 1500);
     EXPECT_FALSE(parameters.contains("red_mm"));
@@ -296,18 +302,18 @@ TEST(AppUnits, LegacyMillimetersConvertOnce) {
     QString notice;
     auto loaded = decode(legacy, notice);
     ASSERT_EQ(loaded.entries.size(), 1u);
-    EXPECT_DOUBLE_EQ(loaded.entries.front().bands.red, 1100);
-    EXPECT_DOUBLE_EQ(loaded.entries.front().bands.yellow, 1900);
-    EXPECT_DOUBLE_EQ(loaded.entries.front().bands.green, 2500);
+    EXPECT_DOUBLE_EQ(loaded.entries.front().bands.red, 55000);
+    EXPECT_DOUBLE_EQ(loaded.entries.front().bands.yellow, 95000);
+    EXPECT_DOUBLE_EQ(loaded.entries.front().bands.green, 125000);
     EXPECT_TRUE(notice.contains("DBU"));
 
     const auto upgraded = encode(loaded);
     const auto parameters =
         upgraded["entries"].toArray().first().toObject()["parameters"].toObject();
-    EXPECT_DOUBLE_EQ(parameters["red_dbu"].toDouble(), 1100);
+    EXPECT_DOUBLE_EQ(parameters["red_dbu"].toDouble(), 55000);
     EXPECT_FALSE(parameters.contains("red_mm"));
     auto reloaded = decode(QJsonDocument(upgraded).toJson(), notice);
-    EXPECT_DOUBLE_EQ(reloaded.entries.front().bands.red, 1100);
+    EXPECT_DOUBLE_EQ(reloaded.entries.front().bands.red, 55000);
 }
 
 TEST(AppUnits, OldGapVersionMigrationIsLimitedToR2D002) {
@@ -325,7 +331,7 @@ TEST(AppUnits, OldGapVersionMigrationIsLimitedToR2D002) {
     QString notice;
     const auto migrated = decode(gap, notice);
     EXPECT_EQ(migrated.entries.front().version, "3.0.0");
-    EXPECT_DOUBLE_EQ(migrated.entries.front().bands.red, 1100);
+    EXPECT_DOUBLE_EQ(migrated.entries.front().bands.red, 55000);
     EXPECT_TRUE(notice.contains("R2D-002"));
 
     const QByteArray width = R"({
@@ -362,9 +368,9 @@ TEST(AppUnits, DeclarativeLengthImportsAsDbu) {
             .toUtf8();
     };
     const std::vector<std::tuple<double, QString, double>> cases{
-        {6, QStringLiteral("mil"), 1524},
-        {0.15, QStringLiteral("mm"), 1500},
-        {0.01, QStringLiteral("inch"), 2540},
+        {6, QStringLiteral("mil"), 76200},
+        {0.15, QStringLiteral("mm"), 75000},
+        {0.01, QStringLiteral("inch"), 127000},
         {1500.49, QStringLiteral("dbu"), 1500},
     };
     for (const auto &[value, unit, expected] : cases) {
@@ -386,18 +392,18 @@ TEST(AppUnits, MachineReportHasExplicitDbuAndCompatibilityFields) {
     const auto rule = json["rules"].toArray().first().toObject();
     const auto parameters = rule["parameters"].toObject();
     EXPECT_DOUBLE_EQ(parameters["red_dbu"].toDouble(), 1000);
-    EXPECT_NEAR(parameters["red_mm"].toDouble(), 0.1, 1e-12);
+    EXPECT_NEAR(parameters["red_mm"].toDouble(), 0.002, 1e-12);
     const auto layer = rule["layers"].toArray().first().toObject();
     EXPECT_DOUBLE_EQ(layer["search_dbu"].toDouble(), 3000);
-    EXPECT_NEAR(layer["search"].toDouble(), 0.3, 1e-12);
+    EXPECT_NEAR(layer["search"].toDouble(), 0.006, 1e-12);
     EXPECT_DOUBLE_EQ(layer["lower_dbu"].toDouble(), 1000);
-    EXPECT_NEAR(layer["lower"].toDouble(), 0.1, 1e-12);
+    EXPECT_NEAR(layer["lower"].toDouble(), 0.002, 1e-12);
 
     ASSERT_TRUE(layer.contains("minimum"));
     const auto finding = layer["minimum"].toObject();
     EXPECT_EQ(finding["type"].toString(), "aperture_width");
     EXPECT_DOUBLE_EQ(finding["value_dbu"].toDouble(), 127);
-    EXPECT_NEAR(finding["value"].toDouble(), 0.0127, 1e-12);
+    EXPECT_NEAR(finding["value"].toDouble(), 0.000254, 1e-12);
     EXPECT_DOUBLE_EQ(finding["area_dbu2"].toDouble(), 64516);
     EXPECT_DOUBLE_EQ(finding["limit_dbu"].toDouble(), 1000);
     EXPECT_EQ(finding["a"].toObject()["point_dbu"].toArray().first().toInt(), 127);
@@ -445,8 +451,8 @@ TEST(AppUnits, PartialSearchDoesNotExportAnExactMinimum) {
     auto &rule = record.rules.front();
     rule.entry = makeEntry(*lookup("R2D-014"), "spacing");
     auto &layer = rule.layers.front();
-    layer.lower = 2500;
-    layer.minimum->value = 3000;
+    layer.lower = 125000;
+    layer.minimum->value = 150000;
     layer.minimum->grade = Grade::Clear;
     layer.findings.clear();
     auto summary = report(record)["rules"].toArray().first().toObject()["layers"].toArray().first().toObject();

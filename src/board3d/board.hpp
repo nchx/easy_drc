@@ -190,6 +190,9 @@ BoardBuildInput capture_input(const db::ReadView& view,
 ThicknessPlan resolve_thickness(const BoardBuildInput& input,
                                 const ThicknessRequest& request = {});
 
+// Reject routing that cannot be accounted for by the exported board profile.
+void verify_profile_routing(const BoardBuildInput& input);
+
 enum class MeshGroupKind {
     TopFace,
     BottomFace,

@@ -9,6 +9,7 @@ find_package(Qt6 6.9 REQUIRED COMPONENTS
     Quick Qml Quick3D QuickControls2 QuickLayouts QuickDialogs2 Concurrent)
 
 add_library(pcb_app_session STATIC
+    session/fabrication.cpp
     board3d/board_model_controller.cpp
     board3d/board_model_controller.hpp
     board3d/board_model_manifest.cpp
@@ -45,6 +46,7 @@ target_link_libraries(pcb_app_session
         easydrc_dfm
     PRIVATE
         Qt6::Concurrent
+        LibArchive::LibArchive
 )
 set_target_properties(pcb_app_session PROPERTIES AUTOMOC ON)
 

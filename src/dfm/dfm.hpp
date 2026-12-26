@@ -13,7 +13,7 @@ enum class WidthKind { None, Neck, Spike };
 // DFM uses DBU throughout, including evidence, search radii and lower bounds.
 // Distances/projections can be fractional. Polygon areas are in DBU².
 struct Bands {
-    double red = 1500, yellow = 2000, green = 2500;
+    double red = 75000, yellow = 100000, green = 125000;
 };
 inline bool validBands(Bands b) {
     return b.red > 0 && b.red <= b.yellow && b.yellow <= b.green && b.green < kCoordMax / 4.0;

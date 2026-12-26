@@ -10,11 +10,18 @@ namespace edb = easydrc::db;
 // G01 单位与极限：半格舍入、溢出预检、圆弧包络与方向（KLayout db 类型）。
 TEST(Geometry, G01_UnitsRoundingAndLimits) {
     EXPECT_EQ(edb::round_mm_to_coord(0.0), 0);
-    EXPECT_EQ(edb::round_mm_to_coord(0.00005), 1);   // 半格向离零方向
-    EXPECT_EQ(edb::round_mm_to_coord(-0.00005), -1);
-    EXPECT_EQ(edb::round_mm_to_coord(1.0), 10000);
-    EXPECT_DOUBLE_EQ(edb::coord_to_mm(10000), 1.0);
-    EXPECT_TRUE(edb::coord_quantizable(200000.0));
+    EXPECT_EQ(edb::round_mm_to_coord(0.000001), 1);   // 半格向离零方向
+    EXPECT_EQ(edb::round_mm_to_coord(-0.000001), -1);
+    EXPECT_EQ(edb::round_mm_to_coord(1.0), 500000);
+    EXPECT_DOUBLE_EQ(edb::coord_to_mm(500000), 1.0);
+    EXPECT_TRUE(edb::coord_quantizable(4294.0));
+    EXPECT_EQ(edb::round_mm_to_coord(66.543945), 33271973);
+    EXPECT_EQ(edb::round_mm_to_coord(-66.543945), -33271973);
+    EXPECT_EQ(edb::round_mm_to_coord(66.5439449999), 33271972);
+    EXPECT_EQ(edb::round_mm_to_coord(4294.967294), edb::kCoordMax);
+    EXPECT_EQ(edb::round_mm_to_coord(-4294.967296), edb::kCoordMin);
+    EXPECT_THROW(edb::round_mm_to_coord(4294.967296), std::out_of_range);
+    EXPECT_THROW(edb::round_mm_to_coord(-4294.967298), std::out_of_range);
     EXPECT_FALSE(edb::coord_quantizable(1.0e9));
 
     edb::Arc half;
@@ -81,19 +88,19 @@ TEST(Geometry, OccurrenceIdentityAndTransformsIncludeTypeAndArrayCell) {
     third.put(sibling);
     EXPECT_NE(first.bytes, second.bytes);
     EXPECT_NE(first.bytes, third.bytes);
-    EXPECT_EQ(edb::transform_to_root(store, occurrence.path, {}, occurrence.local), edb::Point(-5000,-30000));
-    EXPECT_EQ(edb::transform_to_root(store, wire.path, {}, wire.local), edb::Point(0,-20000));
-    EXPECT_EQ(edb::transform_to_root(store, occurrence.path, {}), edb::Point(0,-20000));
+    EXPECT_EQ(edb::transform_to_root(store, occurrence.path, {}, occurrence.local), edb::Point(-5000,-1010000));
+    EXPECT_EQ(edb::transform_to_root(store, wire.path, {}, wire.local), edb::Point(0,-1000000));
+    EXPECT_EQ(edb::transform_to_root(store, occurrence.path, {}), edb::Point(0,-1000000));
     EXPECT_EQ(edb::transform_to_root(store, sibling.path, {}, sibling.local), edb::Point(0,0));
 }
 
 TEST(Geometry, SurfaceFullCircleRetainsArcAndRespectsTolerance) {
     const easydrc::db::Point center{0, 0};
-    const easydrc::db::Point start{100000, 0};
+    const easydrc::db::Point start{5000000, 0};
     const easydrc::db::Arc arc{start, start, center, false};
     const easydrc::db::OutlineBlock outline({{{arc}, {}}});
     EXPECT_TRUE(std::holds_alternative<easydrc::db::Arc>(outline.islands().front().outer.front()));
-    EXPECT_EQ(outline.bbox(), easydrc::db::Box(-100000, -100000, 100000, 100000));
+    EXPECT_EQ(outline.bbox(), easydrc::db::Box(-5000000, -5000000, 5000000, 5000000));
     const auto coarse = outline.polygons(0.2);
     const auto fine = outline.polygons(0.002);
     EXPECT_GT(fine.front().hull().size(), coarse.front().hull().size());

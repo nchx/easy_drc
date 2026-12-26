@@ -27,11 +27,11 @@ const std::vector<Definition> &library() {
          "SMD 间距",
          Role::Copper,
          Coverage::Pair,
-         {1524, 2032, 2540},
+         {76200, 101600, 127000},
          {"features@1", "resolve_material@1", "select_smd@1", "unique_pairs@1", "clearance@1"}},
-        {"R2D-007", "1.0.0", "酸陷阱", Role::Copper, Coverage::Layer, {1000, 1500, 2000},
+        {"R2D-007", "1.0.0", "酸陷阱", Role::Copper, Coverage::Layer, {50000, 75000, 100000},
          {"features@1", "resolve_material@1", "merge@1", "acid_trap@1"}},
-        {"R2D-008", "1.0.0", "铜碎片", Role::Copper, Coverage::Layer, {750, 1000, 1250},
+        {"R2D-008", "1.0.0", "铜碎片", Role::Copper, Coverage::Layer, {37500, 50000, 62500},
          {"features@1", "resolve_material@1", "merge@1", "copper_sliver@1"}},
         {"R2D-012",
          "1.0.0",
@@ -53,11 +53,11 @@ const std::vector<Definition> &library() {
          {"features@1", "resolve_material@1", "npth_clearance@1"}},
         {"R2D-006", "1.0.0", "金属化孔端层铜环", Role::Copper, Coverage::Hole, {},
          {"features@1", "resolve_material@1", "terminal_ring@1"}},
-        {"R2D-020", "1.0.0", "最小阻焊桥", Role::SolderMask, Coverage::Layer, {750, 1000, 1250},
+        {"R2D-020", "1.0.0", "最小阻焊桥", Role::SolderMask, Coverage::Layer, {37500, 50000, 62500},
          {"features@1", "resolve_material@1", "merge@1", "mask_web@1"}},
         {"R2D-021", "1.0.0", "阻焊漏开窗", Role::Copper, Coverage::Feature, {},
          {"features@1", "resolve_material@1", "missing_mask@1"}},
-        {"R2D-022", "1.0.0", "丝印压窗", Role::SilkScreen, Coverage::Feature, {1, 500, 1000},
+        {"R2D-022", "1.0.0", "丝印压窗", Role::SilkScreen, Coverage::Feature, {1, 25000, 50000},
          {"features@1", "resolve_material@1", "silk_mask@1"}}};
     return defs;
 }

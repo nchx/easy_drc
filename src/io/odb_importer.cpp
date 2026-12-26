@@ -516,7 +516,9 @@ public:
             finished_diameter_mm <= 0.0 || entries_.empty())
             return match;
 
-        const double tolerance = db::kQ_MM / 2.0;
+        // Metric feature apertures can be rounded to 0.01 um while the tool
+        // table retains 0.0001 um. Never pick the nearest of competing tools.
+        const double tolerance = 0.000005 + 1e-12;
         const double lower = finished_diameter_mm - tolerance;
         const double upper = finished_diameter_mm + tolerance;
         const auto begin = std::upper_bound(
@@ -532,12 +534,20 @@ public:
         if (begin == end)
             return match;
 
+        // Require an exact decimal round-trip for sizes outside half a DBU.
+        // This fallback affects tool identification only, not the hit geometry.
+        for (auto it = begin; it != end; ++it) {
+            if (it->match_size_mm != begin->match_size_mm) return match;
+            if (std::abs(it->match_size_mm - finished_diameter_mm) < db::kQ_MM / 2) continue;
+            if (std::abs(std::floor(it->match_size_mm * 1e5 + 0.50000001) / 1e5 - finished_diameter_mm) > 1e-10)
+                return match;
+        }
+
         std::set<db::Plating> platings;
         std::set<double> cutters;
         bool cutters_complete = true;
         for (auto entry = begin; entry != end; ++entry) {
-            if (entry->plating != db::Plating::Unknown)
-                platings.insert(entry->plating);
+            platings.insert(entry->plating);
             if (entry->has_cutter)
                 cutters.insert(entry->cutter_mm);
             else

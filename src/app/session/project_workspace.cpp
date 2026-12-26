@@ -1,9 +1,18 @@
 #include "project_workspace.hpp"
+#include "fabrication.hpp"
 
 #include "board3d/board_model_controller.hpp"
 #include "dfm/files.hpp"
 
 #include "io/odb_source.hpp"
+#include "io/gerber.hpp"
+#include <QTemporaryDir>
+#include <QRegularExpression>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <fstream>
+#include <filesystem>
 
 #include <QDir>
 #include <QFutureWatcher>
@@ -36,6 +45,123 @@ void ProjectWorkspace::appendLog(const QString& level, const QString& message) {
         logEntries_.removeFirst();
     logEntries_.append(QStringLiteral("[%1] [%2] %3").arg(
         QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss")), level, message));
+}
+
+QVariantList ProjectWorkspace::gerberLayers() {
+    QVariantList rows;
+    auto session = currentSession();
+    if (session && session->hasProject()) {
+        auto view = session->exportDocument()->read();
+        const auto step = session->exportStepId();
+        const auto *def = view.find<db::StepDefinition>(step);
+        if (!def) return {};
+        for (const auto &layer : io::gerberLayers(view, step)) {
+            const auto name = layer.id.valid() ? QString::fromStdString(layer.name) : QStringLiteral("板框 (Profile)");
+            QString issue;
+            if (view.instances_of(step)) {
+                issue = QStringLiteral("请选择单板 Step");
+            } else if (!layer.id.valid()) {
+                if (!def->profile_complete) issue = QStringLiteral("板框不完整");
+            } else {
+                const auto *l = view.find<db::LayerDefinition>(layer.id);
+                const auto &missing = def->incomplete_layers;
+                const auto *refs = view.by_layer(step, layer.id);
+                if (!l->valid || std::find(missing.begin(), missing.end(), l->name) != missing.end())
+                    issue = QStringLiteral("源图层不完整");
+                else if (l->polarity == db::Polarity::Negative &&
+                         (!def->profile_complete || (l->matrix_type != db::LayerType::PowerGround &&
+                          l->matrix_type != db::LayerType::Signal && l->matrix_type != db::LayerType::Mixed)))
+                    issue = QStringLiteral("负片范围未确认");
+                else if (std::any_of(refs->begin(), refs->end(), [](auto ref) {
+                    return ref.type == db::EntityType::TextGraphic;
+                })) issue = QStringLiteral("含未转轮廓的文字");
+            }
+            rows.append(QVariantMap{{"name", name}, {"issue", issue}});
+        }
+    }
+    return rows;
+}
+
+void ProjectWorkspace::exportGerber(ProjectSession *session, const QString &stepName, const QString &revision,
+                                    const QUrl &folder, const QVariantList &selected, bool fabrication) {
+    auto log = [this](bool ok, const QString &message) {
+        appendLog(ok ? QStringLiteral("信息") : QStringLiteral("错误"), message);
+        Q_EMIT logTextChanged();
+        showOutput(LogTab);
+    };
+    if (!session || session != currentSession() || !session->hasProject() || odbExportBusy_ ||
+        stepName != session->stepName() || revision != session->revisionLabel() || (!fabrication && selected.empty()) ||
+        !folder.isLocalFile() || !QDir(folder.toLocalFile()).exists()) {
+        log(false, QStringLiteral("请确认当前工程、Step、所选图层与输出目录后重试。"));
+        return;
+    }
+    const auto parent = QDir(folder.toLocalFile()).canonicalPath();
+    if (parent.isEmpty()) return log(false, QStringLiteral("输出目录不可用。"));
+    for (int i = 0; i < projectCount(); ++i) {
+        auto source = QFileInfo(sessionAt(i)->sourcePath()).canonicalFilePath();
+        if (!source.isEmpty() && (parent + '/').startsWith(source + '/', Qt::CaseInsensitive))
+            return log(false, QStringLiteral("请在源工程目录外导出。"));
+    }
+    auto doc = session->exportDocument();
+    auto step = session->exportStepId();
+    auto expected = doc->read().revision();
+    using Result = std::pair<bool, QString>;
+    auto watcher = new QFutureWatcher<Result>(this);
+    connect(watcher, &QFutureWatcher<Result>::finished, this, [this, watcher, log] {
+        const auto result = watcher->result();
+        watcher->deleteLater();
+        odbExportBusy_ = false;
+        Q_EMIT odbExportBusyChanged();
+        log(result.first, result.second);
+    });
+    odbExportBusy_ = true;
+    Q_EMIT odbExportBusyChanged();
+    watcher->setFuture(QtConcurrent::run([doc, step, expected, parent, selected, stepName, fabrication]() -> Result {
+        QString name;
+        try {
+            auto v = doc->read();
+            if (!v.valid() || v.revision() != expected) throw std::runtime_error("文档版本已改变");
+            if (fabrication) {
+                auto path = exportFabrication(v, step, parent);
+                return {true, QStringLiteral("PCB 生产资料包已生成并校验，送厂前请复核工艺及 DFM：%1").arg(path)};
+            }
+            const auto layers = io::gerberLayers(v, step);
+            QTemporaryDir dir(QDir(parent).filePath(".gerber-XXXXXX"));
+            if (!dir.isValid()) throw std::runtime_error("无法创建输出目录");
+            QJsonArray files, unselected;
+            for (int i = 0; i < int(layers.size()); ++i)
+                if (!selected.contains(i)) unselected.append(QString::fromStdString(layers[i].name));
+            for (auto &item : selected) {
+                const int i = item.toInt();
+                const auto &layer = layers.at(i);
+                name = QString::fromStdString(layer.name);
+                auto safe = QString(name).replace(QRegularExpression("[^a-zA-Z0-9_.-]"), "_");
+                auto file = QString("%1-%2.gbr").arg(i + 1, 2, 10, QChar('0')).arg(safe.left(80));
+                std::ofstream out;
+                out.exceptions(std::ios::failbit | std::ios::badbit);
+                out.open(std::filesystem::path(dir.filePath(file).toStdWString()), std::ios::binary);
+                io::writeGerber(out, v, step, layer.id);
+                out.close();
+                files.append(QJsonObject{{"layer",name},{"file",file}});
+            }
+            QJsonDocument report(QJsonObject{{"step",stepName},{"revision",qint64(expected)},
+                {"dbu_nm",2},{"files",files},{"unselected",unselected},
+                {"drill_included",false},{"profile_width_mm",0.05}});
+            QSaveFile json(dir.filePath("export-report.json"));
+            auto data = report.toJson();
+            if (!json.open(QIODevice::WriteOnly) || json.write(data) != data.size() || !json.commit())
+                throw std::runtime_error("导出报告写入失败");
+            auto dest = QDir(parent).filePath("Gerber-" + QFileInfo(dir.path()).fileName().right(6));
+            if (!QDir().rename(dir.path(), dest)) throw std::runtime_error("无法发布导出目录");
+            dir.setAutoRemove(false);
+            return {true, QStringLiteral("Gerber 导出完成（%1 层，不含钻铣）：%2").arg(files.size()).arg(dest)};
+        } catch (const std::exception &e) {
+            if (fabrication) return {false, QStringLiteral("PCB 生产资料包未生成：%1").arg(QString::fromUtf8(e.what()))};
+            return {false, QStringLiteral("Gerber 导出失败 %1：%2").arg(name, QString::fromUtf8(e.what()))};
+        } catch (...) {
+            return {false, QStringLiteral("导出失败，请检查几何和文件权限。")};
+        }
+    }));
 }
 
 bool ProjectWorkspace::exportOdb(ProjectSession* session, const QUrl& target) {

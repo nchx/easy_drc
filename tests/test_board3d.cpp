@@ -1561,11 +1561,11 @@ TEST(Board3D, RealSamplesIfPresent) {
             EXPECT_EQ(result.stats.brep_face_count, 2891u);
             EXPECT_EQ(result.stats.brep_edge_count, 8667u);
             EXPECT_NEAR(result.brep->volume_mm3(),
-                        10663.72743653, 1e-3);
+                        10663.72915488, 1e-3);
         }
         if (name == "sailwind_nbiot-1") {
             EXPECT_NEAR(result.brep->volume_mm3(),
-                        12852.80807906, 1e-3);
+                        12852.80689823, 1e-3);
         }
         const char* real_step_export =
             std::getenv("EASYDRC_RUN_REAL_STEP_EXPORT");

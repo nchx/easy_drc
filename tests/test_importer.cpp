@@ -297,12 +297,12 @@ TEST(Importer, I01_ImportF1Directory) {
     EXPECT_EQ(top->outline->islands().size(), 2u);
 
     // G02 命中：孔内空白、铜岛、外边界两侧。
-    EXPECT_FALSE(material_at(*top, edb::Point{157500, 50000}));  // (15.75, 5)
-    EXPECT_TRUE(material_at(*top, edb::Point{154000, 50000}));   // (15.4, 5)
-    EXPECT_TRUE(material_at(*top, edb::Point{150000, 50000}));   // (15, 5)
-    EXPECT_FALSE(material_at(*top, edb::Point{125000, 50000}));  // (12.5, 5)
-    EXPECT_FALSE(material_at(*top, edb::Point{190000, 50000}));  // (19, 5)
-    const auto candidates = view.query_bbox(edb::Box{140000, 40000, 160000, 60000});
+    EXPECT_FALSE(material_at(*top, edb::Point{7875000, 2500000}));  // (15.75, 5)
+    EXPECT_TRUE(material_at(*top, edb::Point{7700000, 2500000}));   // (15.4, 5)
+    EXPECT_TRUE(material_at(*top, edb::Point{7500000, 2500000}));   // (15, 5)
+    EXPECT_FALSE(material_at(*top, edb::Point{6250000, 2500000}));  // (12.5, 5)
+    EXPECT_FALSE(material_at(*top, edb::Point{9500000, 2500000}));  // (19, 5)
+    const auto candidates = view.query_bbox(edb::Box{7000000, 2000000, 8000000, 3000000});
     bool found_surface = false;
     for (const auto& ref : candidates)
         if (ref.type == edb::EntityType::Surface && ref.id == top->header.id)
@@ -352,7 +352,7 @@ TEST(Importer, I01_ImportF1Directory) {
     EXPECT_EQ(component->part_name, "PART1");
     EXPECT_EQ(component->part_number, "PN-1");
     EXPECT_EQ(component->footprint_name, "SOT23");
-    EXPECT_EQ(component->location, (edb::Point{100000, 50000}));
+    EXPECT_EQ(component->location, (edb::Point{5000000, 2500000}));
 
     // 网络意图（cadnet）。
     const auto* nets = view.by_type(edb::EntityType::NetIntent);
@@ -425,8 +425,8 @@ TEST(Importer, RoutLayerPreservesSupportedFeaturesAndMetadata) {
             EXPECT_EQ(line->header.source.category, edb::RecordCategory::Features);
             EXPECT_EQ(line->header.source.file,
                       "steps/pcb/layers/rout/features");
-            EXPECT_EQ(line->seg.p1(), (edb::Point{10000, 10000}));
-            EXPECT_EQ(line->seg.p2(), (edb::Point{50000, 10000}));
+            EXPECT_EQ(line->seg.p1(), (edb::Point{500000, 500000}));
+            EXPECT_EQ(line->seg.p2(), (edb::Point{2500000, 500000}));
             const auto* symbol = view.find<edb::SymbolDefinition>(line->symbol_id);
             ASSERT_NE(symbol, nullptr);
             EXPECT_EQ(symbol->shape, edb::SymbolDefinition::Shape::Circle);
@@ -440,9 +440,9 @@ TEST(Importer, RoutLayerPreservesSupportedFeaturesAndMetadata) {
             EXPECT_EQ(arc->header.layer, "rout");
             EXPECT_EQ(arc->header.layer_id, rout->header.id);
             EXPECT_EQ(arc->header.polarity, edb::Polarity::Negative);
-            EXPECT_EQ(arc->arc.start, (edb::Point{60000, 20000}));
-            EXPECT_EQ(arc->arc.end, (edb::Point{80000, 20000}));
-            EXPECT_EQ(arc->arc.center, (edb::Point{70000, 30000}));
+            EXPECT_EQ(arc->arc.start, (edb::Point{3000000, 1000000}));
+            EXPECT_EQ(arc->arc.end, (edb::Point{4000000, 1000000}));
+            EXPECT_EQ(arc->arc.center, (edb::Point{3500000, 1500000}));
             EXPECT_TRUE(arc->arc.clockwise);
             EXPECT_TRUE(arc->symbol_id.valid());
             break;
@@ -454,7 +454,7 @@ TEST(Importer, RoutLayerPreservesSupportedFeaturesAndMetadata) {
             EXPECT_EQ(flash->header.layer, "rout");
             EXPECT_EQ(flash->header.layer_id, rout->header.id);
             EXPECT_EQ(flash->header.polarity, edb::Polarity::Negative);
-            EXPECT_EQ(flash->location, (edb::Point{100000, 30000}));
+            EXPECT_EQ(flash->location, (edb::Point{5000000, 1500000}));
             EXPECT_EQ(flash->symbol_name, "r1000");
             EXPECT_FALSE(flash->mirror);
             EXPECT_DOUBLE_EQ(flash->scale, 1.0);
@@ -924,9 +924,9 @@ TEST(Importer, StandardSymbolsPreserveArcsAndRejectImpossibleDimensions) {
         ASSERT_TRUE(outline);
         ASSERT_EQ(outline->islands().size(), ordinal == 2 ? 4u : 1u);
         if (ordinal == 0)
-            EXPECT_EQ(outline->bbox(), edb::Box(-2500, -7500, 2500, 7500));
+            EXPECT_EQ(outline->bbox(), edb::Box(-125000, -375000, 125000, 375000));
         if (ordinal == 6)
-            EXPECT_EQ(outline->bbox(), edb::Box(-20000, -15000, 20000, 15000));
+            EXPECT_EQ(outline->bbox(), edb::Box(-1000000, -750000, 1000000, 750000));
         const auto& ring = outline->islands().front().outer;
         const auto arcs = std::count_if(ring.begin(), ring.end(), [](const auto& part) {
             return std::holds_alternative<edb::Arc>(part);
@@ -1095,7 +1095,7 @@ TEST(Importer, I01_ImportF2PanelAndInstanceEdit) {
                                                 {edb::EntityType::Flash, flash_id}).x());
         return xs;
     };
-    const std::vector<edb::Coord> base{30000, 330000, 630000, 930000};
+    const std::vector<edb::Coord> base{1500000, 16500000, 31500000, 46500000};
     EXPECT_TRUE(world_x() == base);
 
     // 单实例移动第 2 个单元 +1 mm。
@@ -1103,17 +1103,17 @@ TEST(Importer, I01_ImportF2PanelAndInstanceEdit) {
     instance.edits.push_back(
         edb::InstanceEdit{flash_id, 1, 0, edb::round_mm_to_coord(1), 0, 0.0, edb::EntityType::Flash});
     ASSERT_TRUE(doc.modify(instance).ok);
-    EXPECT_TRUE(world_x() == (std::vector<edb::Coord>{30000, 340000, 630000, 930000}));
+    EXPECT_TRUE(world_x() == (std::vector<edb::Coord>{1500000, 17000000, 31500000, 46500000}));
 
     ASSERT_TRUE(doc.undo().ok);
     EXPECT_TRUE(world_x() == base);
     ASSERT_TRUE(doc.redo().ok);
-    EXPECT_TRUE(world_x() == (std::vector<edb::Coord>{30000, 340000, 630000, 930000}));
+    EXPECT_TRUE(world_x() == (std::vector<edb::Coord>{1500000, 17000000, 31500000, 46500000}));
 
     // 其他三个中心不变，命中路径稳定。
-    EXPECT_EQ(world_x()[0], 30000);
-    EXPECT_EQ(world_x()[2], 630000);
-    EXPECT_EQ(world_x()[3], 930000);
+    EXPECT_EQ(world_x()[0], 1500000);
+    EXPECT_EQ(world_x()[2], 31500000);
+    EXPECT_EQ(world_x()[3], 46500000);
 }
 
 // F2 嵌套：父级 90° + 镜像的矩阵逐级合成（期望由测试独立计算）。

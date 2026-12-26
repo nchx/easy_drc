@@ -13,8 +13,11 @@
 #include "board3d/board_model_manifest.hpp"
 #include "board3d/board_model_presentation.hpp"
 #include "io/odb_importer.hpp"
+#include "io/gerber.hpp"
 #include "odb_fixture.hpp"
 #include "session/project_workspace.hpp"
+#include "session/fabrication.hpp"
+#include <QDirIterator>
 #include "dfm/files.hpp"
 #include "dfm/results_model.hpp"
 #include "dfm/rule_editor.hpp"
@@ -320,7 +323,7 @@ TEST(Render, PackedLayerReuseAndEdit) {
     EXPECT_EQ(metrics.cacheHits.load(),1u);
     EXPECT_GT(metrics.poolHits.load(),0u);
     EXPECT_EQ(target.frame(),original);
-    flash.location={130000,50000};
+    flash.location={6500000,2500000};
     ASSERT_TRUE(doc->modify(flash).ok);
     ASSERT_TRUE(settle());
     const auto edited=target.frame();
@@ -333,7 +336,7 @@ TEST(Render, PackedLayerReuseAndEdit) {
     EXPECT_EQ(target.frame(),edited);
     canvas->bind(doc,step,"missing");
     ASSERT_TRUE(settle());
-    flash.location={100000,50000};
+    flash.location={5000000,2500000};
     ASSERT_TRUE(doc->modify(flash).ok);
     canvas->bind(doc,step,"top");
     ASSERT_TRUE(settle());
@@ -357,7 +360,7 @@ TEST(Render, AsyncInitialEditAndRebind) {
         for (auto ref : *view.by_layer("top")) {
             if (ref.type!=edb::EntityType::Flash) continue;
             const auto* candidate=view.find<edb::Flash>(ref.id);
-            if (candidate->location.x()==100000) flash=*candidate;
+            if (candidate->location.x()==5000000) flash=*candidate;
         }
     }
     ASSERT_TRUE(flash.symbol_id.valid());
@@ -375,7 +378,7 @@ TEST(Render, AsyncInitialEditAndRebind) {
     target.drawAndWait();
     EXPECT_TRUE(canvas->renderMetrics().collecting || canvas->renderMetrics().initialJobs.load());
     // A pending fused capture must never overwrite a more recent edit.
-    flash.location={130000,50000};
+    flash.location={6500000,2500000};
     ASSERT_TRUE(doc->modify(flash).ok);
     ASSERT_TRUE(QTest::qWaitFor([&]{target.drawAndWait();return !canvas->renderMetrics().busy();},5000));
     auto frame=target.frame();
@@ -1150,6 +1153,36 @@ TEST(Render, StandardAperturesHaveVisibleMaterialAndClearGaps) {
     EXPECT_LT(image.pixelColor(361, 79).red(), 20); // 45 degree gap
 }
 
+TEST(Render, GerberSourcePixels) {
+    auto root = fixture::make_f1("gerber-canvas");
+    auto doc = std::make_shared<edb::PcbDocument>();
+    auto result = easydrc::io::import_odb_directory(*doc, root);
+    ASSERT_TRUE(result.ok) << result.error;
+    const auto step = doc->current_root_step();
+    OffscreenBoard surface({2200, 1600});
+    ASSERT_TRUE(surface.initialize());
+    QQmlEngine engine;
+    QQmlComponent component(&engine, QUrl("qrc:/pcb/Canvas.qml"));
+    std::unique_ptr<QObject> object(component.create());
+    auto* canvas = qobject_cast<Canvas*>(object.get());
+    ASSERT_NE(canvas, nullptr);
+    canvas->setParentItem(surface.window.contentItem());
+    canvas->setSize(surface.size);
+    canvas->bind(doc, step, "top");
+    canvas->camera({7, 5}, 100);
+    surface.frame();
+    auto image = surface.frame();
+    ASSERT_TRUE(image.save(pathString(root.parent_path() / "canvas.png")));
+    auto v = doc->read();
+    for (auto &layer : easydrc::io::gerberLayers(v,step)) {
+        if (layer.name != "top") continue;
+        std::ofstream out(root.parent_path() / "canvas.gbr");
+        easydrc::io::writeGerber(out, v, step, layer.id);
+        return;
+    }
+    FAIL() << "Top copper missing";
+}
+
 TEST(Render, LayerPixelsAndInstanceUploads) {
     auto root = fixture::make_f1("render_f1");
     fixture::write_file(root/"symbols"/"ring"/"features",
@@ -1225,7 +1258,7 @@ TEST(Render, LayerPixelsAndInstanceUploads) {
     ASSERT_TRUE(doc->modify(line).ok);
     frame();
     EXPECT_EQ(canvas->uploadedBytes(), before);
-    line.seg = edb::Edge(line.seg.p1(),edb::Point(70000,20000));
+    line.seg = edb::Edge(line.seg.p1(),edb::Point(3500000,1000000));
     ASSERT_TRUE(doc->modify(line).ok);
     image = frame();
     EXPECT_GT(image.pixelColor(120,160).red(),150);
@@ -1246,7 +1279,7 @@ TEST(Render, LayerPixelsAndInstanceUploads) {
     EXPECT_LT(image.pixelColor(120,160).red(),20);
     EXPECT_EQ(canvas->uploadedBytes(),before);
     line.header.id = {};
-    line.seg = edb::Edge(edb::Point(10000,80000),edb::Point(70000,80000));
+    line.seg = edb::Edge(edb::Point(500000,4000000),edb::Point(3500000,4000000));
     ASSERT_TRUE(doc->insert(line).ok);
     image = frame();
     EXPECT_GT(image.pixelColor(120,40).red(),150);
@@ -1385,7 +1418,7 @@ TEST(Render, PanelRepeatsFlashWithTypedOccurrenceOverride) {
                 flash = ref.id;
     }
     ASSERT_TRUE(flash.valid());
-    repeat.edits.push_back({flash, 1, 0, 10000, 0, 0, edb::EntityType::Flash});
+    repeat.edits.push_back({flash, 1, 0, edb::round_mm_to_coord(1), 0, 0, edb::EntityType::Flash});
     ASSERT_TRUE(doc.modify(repeat).ok);
     input = capture();
     cache.reset(input);
@@ -1748,7 +1781,7 @@ TEST(Dfm, RuleEditorModelEditsAndSavesRules) {
     EXPECT_EQ(entry.step, std::string("pcb"));
     EXPECT_TRUE(entry.enabled);
     EXPECT_FALSE(entry.key.empty());
-    EXPECT_DOUBLE_EQ(entry.bands.red, 1400.0);
+    EXPECT_DOUBLE_EQ(entry.bands.red, 70000.0);
     EXPECT_EQ(group.revision, 1u);
     EXPECT_FALSE(editor->error());
 }
@@ -1784,7 +1817,7 @@ TEST(Dfm, RuleEditorModelImportsExportsAndConfirms) {
     ASSERT_EQ(exported.entries.size(), 1u);
     EXPECT_EQ(exported.entries.front().id, std::string("R2D-002"));
     EXPECT_EQ(exported.entries.front().layer, std::string("top"));
-    EXPECT_DOUBLE_EQ(exported.entries.front().bands.red, 1300.0);
+    EXPECT_DOUBLE_EQ(exported.entries.front().bands.red, 65000.0);
 
     editor->newGroup();
     editor->importFromUrl(QUrl::fromLocalFile(pathString(exportedPath)));
@@ -1809,7 +1842,7 @@ TEST(Dfm, RuleEditorModelImportsExportsAndConfirms) {
         notice);
     EXPECT_FALSE(notice.isEmpty());
     EXPECT_EQ(legacy.entries.at(0).version, std::string("3.0.0"));
-    EXPECT_DOUBLE_EQ(legacy.entries.at(0).bands.red, 1100.0);
+    EXPECT_DOUBLE_EQ(legacy.entries.at(0).bands.red, 55000.0);
     EXPECT_THROW(decode(QByteArray(R"({"nodes":[]})"), notice), std::runtime_error);
 }
 
@@ -1873,8 +1906,8 @@ TEST(Dfm, RuleEditorModelSupportsMultiLayerAndPairScopes) {
     ASSERT_NE(botEntry, nullptr);
     ASSERT_NE(pairEntry, nullptr);
     EXPECT_NE(topEntry->key, botEntry->key);
-    EXPECT_DOUBLE_EQ(topEntry->bands.red, 1400.0);
-    EXPECT_DOUBLE_EQ(botEntry->bands.red, 1200.0);
+    EXPECT_DOUBLE_EQ(topEntry->bands.red, 70000.0);
+    EXPECT_DOUBLE_EQ(botEntry->bands.red, 60000.0);
     EXPECT_TRUE(pairEntry->layer.empty());
     EXPECT_TRUE(pairEntry->enabled);
 
@@ -2048,6 +2081,89 @@ TEST(Dfm, ResultsModelFiltersSortsLocatesAndExports) {
     results->refresh();
     EXPECT_EQ(results->histories().size(), 2);
     EXPECT_EQ(results->historyIndex(), 0);
+}
+
+TEST(Workspace, GerberExportPublishesSelectedLayers) {
+    using easydrc::app::ProjectWorkspace;
+    ProjectWorkspace workspace;
+    const auto source = fixture::make_f1("gerber-workspace");
+    ASSERT_TRUE(workspace.openProject(pathString(source)).isEmpty());
+    auto session = workspace.currentSession();
+    QStringList names;
+    for (const auto &row : workspace.gerberLayers())
+        names << row.toMap()["name"].toString();
+    ASSERT_TRUE(names.contains("top"));
+    QTemporaryDir output;
+    ASSERT_TRUE(output.isValid());
+    workspace.exportGerber(session, session->stepName(), session->revisionLabel(),
+                           QUrl::fromLocalFile(output.path()), {int(names.indexOf("top")), int(names.size()-1)});
+    ASSERT_TRUE(QTest::qWaitFor([&]{ return !workspace.odbExportBusy(); }, 10000));
+    QDir dir(output.path());
+    auto folders = dir.entryList({"Gerber-*"}, QDir::Dirs);
+    ASSERT_EQ(folders.size(), 1);
+    ASSERT_TRUE(dir.cd(folders.front()));
+    EXPECT_EQ(dir.entryList({"*.gbr"}, QDir::Files).size(), 2);
+    EXPECT_TRUE(dir.exists("export-report.json"));
+}
+
+TEST(Workspace, FabricationBlocksIncompleteStack) {
+    easydrc::app::ProjectWorkspace workspace;
+    ASSERT_TRUE(workspace.openProject(pathString(fixture::make_f1("fab-block"))).isEmpty());
+    auto s = workspace.currentSession();
+    QTemporaryDir output;
+    ASSERT_TRUE(output.isValid());
+    workspace.exportGerber(s,s->stepName(),s->revisionLabel(),QUrl::fromLocalFile(output.path()),{},true);
+    ASSERT_TRUE(QTest::qWaitFor([&]{ return !workspace.odbExportBusy(); },10000));
+    EXPECT_TRUE(QDir(output.path()).isEmpty());
+    EXPECT_TRUE(workspace.logText().contains("生产资料包未生成"));
+}
+
+TEST(Workspace, FabricationSamples) {
+    QString base = qEnvironmentVariable("EASYDRC_FAB_INPUT");
+    const bool external = !base.isEmpty();
+    if (!external) base = pathString(fixture::repo_root() / "data");
+    QStringList sources;
+    if (external) {
+        QDirIterator scan(base, QDir::Files, QDirIterator::Subdirectories);
+        while (scan.hasNext()) {
+            auto f = scan.next();
+            if (f.endsWith("/matrix/matrix", Qt::CaseInsensitive)) sources << QFileInfo(f).dir().absoluteFilePath("..");
+            else if (f.endsWith(".tgz",Qt::CaseInsensitive)) sources << f;
+        }
+    } else {
+        for (auto board : {"rk3368_v1_0", "sailwind_nbiot-1"})
+            if (QDir(base + "/" + board).exists()) sources << base + "/" + board;
+        if (sources.empty()) GTEST_SKIP() << "No local samples";
+    }
+    ASSERT_FALSE(sources.empty());
+    sources.sort();
+    QDir output(pathString(fixture::repo_root() / "build" / (external ? "fab-external" : "fab-local")));
+    ASSERT_TRUE(QDir().mkpath(output.path()));
+    QJsonArray report;
+    for (auto path : sources) {
+        path = QDir::cleanPath(path);
+        SCOPED_TRACE(path.toStdString());
+        std::cout << "FAB " << path.toStdString() << std::endl;
+        edb::PcbDocument doc;
+        auto result = QFileInfo(path).isDir() ? easydrc::io::import_odb_directory(doc,filesystemPath(path))
+                                             : easydrc::io::import_odb_archive(doc,filesystemPath(path));
+        QJsonObject row{{"source",path},{"features",qint64(result.features)},{"drills",qint64(result.drills)}};
+        try {
+            if (!result.ok) throw std::runtime_error(result.error);
+            auto view = doc.read();
+            auto zip = easydrc::app::exportFabrication(view, view.root_step(), output.path());
+            row["package"] = zip;
+            EXPECT_GT(QFileInfo(zip).size(), 0);
+        } catch (const std::exception &e) {
+            row["blocked"] = QString::fromUtf8(e.what());
+            if (!external) ADD_FAILURE() << e.what();
+        }
+        report.append(row);
+        QFile f(output.filePath("results.json"));
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        auto bytes = QJsonDocument(report).toJson();
+        ASSERT_EQ(f.write(bytes), bytes.size());
+    }
 }
 
 TEST(Workspace, KeepsProjectsTabsAndPanelStateInSync) {

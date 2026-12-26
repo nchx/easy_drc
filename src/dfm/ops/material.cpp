@@ -281,6 +281,8 @@ std::string net_of(const ReadView &v, EntityRef ref, const FeatureHeader &h) {
     return net ? net->net_name : std::string{};
 }
 } // namespace
+const FeatureHeader &featureHeader(const ReadView &v, EntityRef r) { return header(v, r); }
+kl::Region featureShape(const ReadView &v, EntityRef r, const Job &job) { return shape(v, r, job); }
 Material resolve(const ReadView &v, EntityId step, EntityId layer, const Job &job) {
     Material m;
     auto refs = v.by_layer(step, layer);

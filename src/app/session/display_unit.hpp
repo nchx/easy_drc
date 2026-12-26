@@ -9,12 +9,12 @@
 #include <optional>
 
 namespace easydrc::app {
-static_assert(db::kUnitsPerMm == 10000.0);
+static_assert(db::kUnitsPerMm == 500000.0);
 
 struct DisplayUnit {
     static constexpr double dbuPerMillimeter = db::kUnitsPerMm;
-    static constexpr double dbuPerMil = 254.0;
-    static constexpr double dbuPerInch = 254000.0;
+    static constexpr double dbuPerMil = dbuPerMillimeter * 0.0254;
+    static constexpr double dbuPerInch = dbuPerMillimeter * 25.4;
 
     QString name = QStringLiteral("mm");
     double dbuPerUnit = dbuPerMillimeter;

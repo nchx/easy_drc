@@ -1,4 +1,5 @@
 add_executable(db_tests
+    test_gerber.cpp
     test_pool.cpp
     test_transaction.cpp
     test_geometry.cpp

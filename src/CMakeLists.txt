@@ -13,6 +13,8 @@ add_library(easydrc_scheduler STATIC dfm/runtime/scheduler.cpp)
 target_compile_features(easydrc_scheduler PRIVATE cxx_std_20)
 target_link_libraries(easydrc_scheduler PRIVATE Taskflow::Taskflow)
 add_library(easydrc_dfm STATIC
+    io/gerber.cpp
+    io/excellon.cpp
     dfm/ops/measurement.cpp
     dfm/ops/material.cpp
     dfm/ops/distance.cpp

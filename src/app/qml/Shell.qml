@@ -239,6 +239,21 @@ ApplicationWindow {
         workspace: root.workspace
         onOpenDirectoryRequested: openDirectoryDialog.open()
         onOpenArchiveRequested: openArchiveDialog.open()
+        onExportFabricationRequested: {
+            const s = root.workspace.currentSession;
+            fabFolder.session = s;
+            fabFolder.stepName = s.stepName;
+            fabFolder.revision = s.revisionLabel;
+            fabFolder.open();
+        }
+        onExportGerberRequested: {
+            const s = root.workspace.currentSession;
+            gerberDialog.session = s;
+            gerberDialog.stepName = s.stepName;
+            gerberDialog.revision = s.revisionLabel;
+            gerberRows.model = root.workspace.gerberLayers();
+            gerberDialog.open();
+        }
         onExportOdbRequested: {
             const session = root.workspace.currentSession;
             const name = root.safeStepExportName(session.jobName, "board")
@@ -292,6 +307,65 @@ ApplicationWindow {
             if (error && error.length > 0)
                 root.workspace.showOutput(ProjectWorkspace.LogTab);
         }
+    }
+
+    Dialog {
+        id: gerberDialog
+        objectName: "gerberDialog"
+        property var session
+        property string stepName
+        property string revision
+        property var selected: []
+        title: "导出 Gerber · " + stepName
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(root.width - 32, 420)
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        contentItem: ColumnLayout {
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: gerberRows.count ? "选择图层。每层生成一个 .gbr 文件，保留原点，不含钻铣。" : "当前 Step 没有可导出图层。"
+            }
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(root.height * 0.5, gerberColumn.implicitHeight)
+                clip: true
+                Column {
+                    id: gerberColumn
+                    Repeater {
+                        id: gerberRows
+                        CheckBox {
+                            required property var modelData
+                            enabled: modelData.issue.length === 0
+                            checked: enabled
+                            text: modelData.name + (enabled ? "" : " · " + modelData.issue)
+                        }
+                    }
+                }
+            }
+        }
+        onAccepted: {
+            const indices = [];
+            for (let i = 0; i < gerberRows.count; ++i)
+                if (gerberRows.itemAt(i).checked) indices.push(i);
+            selected = indices;
+            if (indices.length) gerberFolder.open();
+        }
+    }
+    FolderDialog {
+        id: fabFolder
+        property var session
+        property string stepName
+        property string revision
+        title: "选择 PCB 生产资料包目录 · " + stepName
+        onAccepted: root.workspace.exportGerber(session, stepName, revision, selectedFolder, [], true)
+    }
+    FolderDialog {
+        id: gerberFolder
+        title: "选择输出位置（自动新建 Gerber 子目录）"
+        onAccepted: root.workspace.exportGerber(gerberDialog.session, gerberDialog.stepName,
+            gerberDialog.revision, selectedFolder, gerberDialog.selected)
     }
 
     FileDialog {

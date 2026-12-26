@@ -24,6 +24,8 @@ struct Material {
     Evidence source;
     size_t unresolvedText = 0;
 };
+const FeatureHeader &featureHeader(const ReadView &, EntityRef);
+kl::Region featureShape(const ReadView &, EntityRef, const Job &);
 Material resolve(const ReadView &, EntityId, EntityId, const Job &);
 kl::Region profile(const ReadView &, EntityId, const Job &);
 kl::Region hole(const Drill &);

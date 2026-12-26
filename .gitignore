@@ -11,6 +11,7 @@ easydrc-odb-*
 *.log
 
 /data/fixtures/
+/tests/__pycache__/
 
 /vcpkg_installed/
 .vscode/

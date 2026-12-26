@@ -14,6 +14,8 @@ Rectangle {
     property bool inspectorVisible: true
     signal openDirectoryRequested()
     signal openArchiveRequested()
+    signal exportGerberRequested()
+    signal exportFabricationRequested()
     signal exportOdbRequested()
     signal aboutRequested()
     signal manageDfmRequested()
@@ -182,8 +184,20 @@ Rectangle {
                 }
                 MenuSeparator {}
                 MenuItem {
+                    objectName: "exportFabrication"
+                    text: "导出 PCB 生产资料包 (.zip)…"
+                    enabled: root.workspace.currentSession.hasProject && !root.workspace.odbExportBusy
+                    onTriggered: root.exportFabricationRequested()
+                }
+                MenuItem {
+                    objectName: "exportGerber"
+                    text: "导出 Gerber 图层…"
+                    enabled: root.workspace.currentSession.hasProject && !root.workspace.odbExportBusy
+                    onTriggered: root.exportGerberRequested()
+                }
+                MenuItem {
                     objectName: "exportOdb"
-                    text: root.workspace.odbExportBusy ? "正在导出 ODB++…" : "导出 ODB++ 归档 (.tgz)…"
+                    text: root.workspace.odbExportBusy ? "正在导出…" : "导出 ODB++ 归档 (.tgz)…"
                     enabled: root.workspace.currentSession.hasProject && !root.workspace.odbExportBusy
                     onTriggered: root.exportOdbRequested()
                     ToolTip.visible: hovered

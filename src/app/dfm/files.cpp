@@ -281,7 +281,7 @@ QJsonObject encode(const Group &g) {
     for (auto &e : g.entries)
         entries.append(entry(e));
     return {{"schema", "easydrc.rule-group/3.0"},
-            {"length_unit", "dbu"},
+            {"length_unit", "dbu"}, {"dbu_nm", 2},
             {"name", qs(g.name)},
             {"entries", entries}};
 }
@@ -329,8 +329,11 @@ Group decode(const QByteArray &bytes, QString &notice) {
         };
         if (current) {
             require(o["parameter_unit"] == "dbu" && p["unit"] == "dbu", "规则参数单位必须明确为 DBU");
-            e.bands = {number("red_dbu", e.bands.red), number("yellow_dbu", e.bands.yellow),
-                       number("green_dbu", e.bands.green)};
+            const double nm = root.value("dbu_nm").toDouble(root.contains("dbu_nm") ? 0 : 100);
+            require(nm == 2 || nm == 100, "无法识别规则组 DBU 精度");
+            const double scale = nm / 2;
+            e.bands = {number("red_dbu", e.bands.red / scale) * scale, number("yellow_dbu", e.bands.yellow / scale) * scale,
+                       number("green_dbu", e.bands.green / scale) * scale};
         } else {
             auto legacyLength = [&](QString key, double fallbackDbu) {
                 if (!p.contains(key))
@@ -451,7 +454,7 @@ QJsonObject report(const Record &r) {
             {"unmet", strings(r.unmet)},
             {"scope", "Step 定义，不展开拼板"},
             {"unit", "dbu"},
-            {"length_unit", "dbu"},
+            {"length_unit", "dbu"}, {"dbu_nm", 2},
             {"area_unit", "dbu2"},
             {"compatibility_unit", "mm"},
             {"compatibility_area_unit", "mm2"},

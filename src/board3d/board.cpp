@@ -653,15 +653,29 @@ bool make_arc_cutter(const RoutFeatureRecord& feature,
         return false;
     }
 
+    // A closed circular sweep has concentric boundaries. Buffering its chords
+    // separately creates very short edges at fine database resolutions.
+    if (feature.arc.start == feature.arc.end) {
+        const auto center = feature.arc.center;
+        const double diameter = 2 * feature.arc.radius();
+        const double width = feature.width_mm * edb::kUnitsPerMm;
+        if (!make_capsule(center, center, diameter + width, tolerance_dbu, output, error))
+            return false;
+        if (diameter - width >= 1) {
+            kdb::Region hole;
+            if (!make_capsule(center, center, diameter - width, tolerance_dbu, hole, error))
+                return false;
+            output -= hole;
+        }
+        return true;
+    }
     std::vector<kdb::Point> spine;
     if (append_arc(spine, feature.arc.center, feature.arc.radius(),
                    angle, sweep, tolerance_dbu).empty()) {
         error = "ROUT 圆弧超出分段预算或无法离散";
         return false;
     }
-    const bool full_turn = feature.arc.start == feature.arc.end;
-    if (!full_turn)
-        spine.push_back(feature.arc.end);
+    spine.push_back(feature.arc.end);
     spine.erase(std::unique(spine.begin(), spine.end()), spine.end());
     if (spine.empty()) {
         error = "ROUT 圆弧中心线为空";
@@ -677,7 +691,7 @@ bool make_arc_cutter(const RoutFeatureRecord& feature,
             return false;
         result += cap;
     } else {
-        const size_t segment_count = full_turn ? spine.size() : spine.size() - 1;
+        const size_t segment_count = spine.size() - 1;
         for (size_t index = 0; index < segment_count; ++index) {
             const size_t next = (index + 1) % spine.size();
             kdb::Region segment;
@@ -1796,6 +1810,32 @@ bool verify_closed_manifold(const BoardMesh& mesh, std::string& error) {
 }
 
 } // namespace
+
+void verify_profile_routing(const BoardBuildInput& input) {
+    if (input.unhandled_rout_features)
+        throw std::runtime_error("存在无法解析的 ROUT 记录");
+    if (input.rout_layers.empty()) return;
+    constexpr double tolerance = 0.0005;
+    kdb::Region material;
+    for (const auto& profile : input.profiles) {
+        auto part = outline_region(profile.outline, tolerance);
+        if (profile.polarity == edb::Polarity::Negative) material -= part;
+        else material += part;
+    }
+    material.merge();
+    const RoutEvidenceIndex index(material);
+    for (const auto& layer : input.rout_layers) {
+        for (const auto& feature : layer.features) {
+            kdb::Region cutter;
+            std::string error;
+            if (layer.polarity == edb::Polarity::Negative || feature.polarity == edb::Polarity::Negative ||
+                !make_rout_feature_cutter(feature, tolerance, cutter, error) ||
+                !classify_rout_feature(cutter, index, tolerance * edb::kUnitsPerMm).profile_evidence)
+                throw std::runtime_error(layer.name + " #" + feature.source_id.to_string() +
+                                         " 刀路无法由板框确认，需独立铣削资料 " + error);
+        }
+    }
+}
 
 const char* diagnostic_code_name(DiagnosticCode code) noexcept {
     switch (code) {

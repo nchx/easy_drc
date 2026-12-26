@@ -182,6 +182,17 @@ kl::Region wedge(double angleDegrees) {
     auto body = rect(-20000, -15000, int(std::llround(top.x())) - 20000, 15000);
     return merged({tip, body});
 }
+// Synthetic boards use small integer coordinates and thresholds directly in DBU.
+Entry fixtureEntry(const Definition &def, const std::string &key) {
+    auto e = makeEntry(def, key);
+    e.bands = {std::max(1., e.bands.red / 50), e.bands.yellow / 50, e.bands.green / 50};
+    return e;
+}
+Group fixtureDefaults(const ReadView &view) {
+    auto g = defaults(view);
+    for (auto &e : g.entries) e.bands = {1500, 2000, 2500};
+    return g;
+}
 TEST(Dfm, LocalGaps) {
     Board b;
     auto a = b.layer("top"), bot = b.layer("bottom");
@@ -191,7 +202,7 @@ TEST(Dfm, LocalGaps) {
     b.add(a, {41800, 0, 50000, 30000});
     b.add(bot, {0, 0, 10000, 10000});
     auto d = b.document();
-    auto g = defaults(d->read());
+    auto g = fixtureDefaults(d->read());
     ASSERT_EQ(g.entries.size(), 1);
     auto e = g.entries[0];
     e.key = "2";
@@ -228,7 +239,7 @@ TEST(Dfm, CopperMergeKissingCorners) {
     b.add(a, {0, 0, 10000, 10000});
     b.add(a, {10000, 10000, 20000, 20000});
     auto d = b.document();
-    auto out = run(d, defaults(d->read()));
+    auto out = run(d, fixtureDefaults(d->read()));
     auto stat = std::find_if(out.stats.begin(), out.stats.end(),
                              [](const Stat &s) { return s.op == "merge@1"; });
     ASSERT_NE(stat, out.stats.end());
@@ -246,7 +257,7 @@ TEST(Dfm, SameNetNotCopperSpacing) {
     b.add(a, {11000, 0, 20000, 10000}, false, "GND");
     b.add(a, {22000, 0, 32000, 10000}, false, "VCC");
     auto d = b.document();
-    auto out = run(d, defaults(d->read()));
+    auto out = run(d, fixtureDefaults(d->read()));
     EXPECT_TRUE(out.complete);
     EXPECT_TRUE(out.passed);
     auto &l = out.rules.front().layers.front();
@@ -268,7 +279,7 @@ TEST(Dfm, GroupedGapReplayAndBudget) {
         b.add(layer, {18510, y, 23000, y + 12000});
     }
     auto doc = b.document();
-    auto group = defaults(doc->read());
+    auto group = fixtureDefaults(doc->read());
     auto measure = [&](GapMerge mode, unsigned workers) {
         Job job{doc, std::make_shared<Group>(group), 1, doc->current_revision(), 1};
         job.gap = {mode, workers, mode == GapMerge::Grouped};
@@ -348,7 +359,7 @@ TEST(Dfm, SeparateGapsOnSameSourcePair) {
     b.add(layer, {-10000, -20000, 0, -10000}, false, "GND");
     b.add(layer, {1, -20000, 10000, -10000}); // unknown net, one DBU
     auto doc = b.document();
-    Job job{doc, std::make_shared<Group>(defaults(doc->read())), 1, doc->current_revision(), 1};
+    Job job{doc, std::make_shared<Group>(fixtureDefaults(doc->read())), 1, doc->current_revision(), 1};
     job.gap = {GapMerge::Grouped, 2, true};
     auto result = execute(job);
     ASSERT_TRUE(result.complete);
@@ -392,7 +403,7 @@ TEST(Dfm, ExposureConflictAndBudget) {
     b.add(a, {10000, -100, 15000, 31000}, true);
     b.add(a, {11000, 0, 14000, 30000});
     auto d = b.document();
-    auto g = defaults(d->read());
+    auto g = fixtureDefaults(d->read());
     auto out = run(d, g);
     ASSERT_EQ(out.rules.at(0).layers.at(0).findings.size(), 2);
     g.entries[0].budget = 1;
@@ -402,15 +413,15 @@ TEST(Dfm, ExposureConflictAndBudget) {
     g.entries.back().key = "other";
     g.entries.back().enabled = false;
     EXPECT_EQ(run(d, g).state, "阻塞");
-    EXPECT_EQ(classify(.149, {}), Grade::Red);
-    EXPECT_EQ(classify(1500, {}), Grade::Yellow);
-    EXPECT_EQ(classify(1501, {}), Grade::Yellow);
-    EXPECT_EQ(classify(2000, {}), Grade::Green);
-    EXPECT_EQ(classify(2500, {}), Grade::Clear);
-    EXPECT_DOUBLE_EQ(assignedLimit(1499, {}), 1500);
-    EXPECT_DOUBLE_EQ(assignedLimit(1500, {}), 2000);
-    EXPECT_DOUBLE_EQ(assignedLimit(2000, {}), 2500);
-    EXPECT_DOUBLE_EQ(assignedLimit(2500, {}), 0);
+    EXPECT_EQ(classify(.149, {1500, 2000, 2500}), Grade::Red);
+    EXPECT_EQ(classify(1500, {1500, 2000, 2500}), Grade::Yellow);
+    EXPECT_EQ(classify(1501, {1500, 2000, 2500}), Grade::Yellow);
+    EXPECT_EQ(classify(2000, {1500, 2000, 2500}), Grade::Green);
+    EXPECT_EQ(classify(2500, {1500, 2000, 2500}), Grade::Clear);
+    EXPECT_DOUBLE_EQ(assignedLimit(1499, {1500, 2000, 2500}), 1500);
+    EXPECT_DOUBLE_EQ(assignedLimit(1500, {1500, 2000, 2500}), 2000);
+    EXPECT_DOUBLE_EQ(assignedLimit(2000, {1500, 2000, 2500}), 2500);
+    EXPECT_DOUBLE_EQ(assignedLimit(2500, {1500, 2000, 2500}), 0);
 }
 TEST(Dfm, HolesAndIsolation) {
     Board b;
@@ -418,13 +429,13 @@ TEST(Dfm, HolesAndIsolation) {
     Drill d;
     d.header.definition_id = b.step;
     d.kind = DrillKind::Through;
-    d.diameter_mm = .1;
+    d.diameter_mm = .1 / 50;
     d.location = {1500, 10000};
     b.b.add(EntityPayload{d});
     auto doc = b.document();
     Group g;
     for (auto id : {"R2D-002", "R2D-012", "R2D-013"})
-        g.entries.push_back(makeEntry(*lookup(id), id));
+        g.entries.push_back(fixtureEntry(*lookup(id), id));
     auto out = run(doc, g);
     EXPECT_FALSE(out.complete);
     for (int i : {1, 2}) {
@@ -439,6 +450,11 @@ Entry rule(const std::string &id, const std::string &layer = {}) {
     e.layer = layer;
     return e;
 }
+Entry boardRule(const std::string &id, const std::string &layer = {}) {
+    auto entry = fixtureEntry(*lookup(id), id + layer);
+    entry.layer = layer;
+    return entry;
+}
 Drill roundHole(const Board &board, Point center, Plating plating) {
     Drill d;
     d.header.definition_id = board.step;
@@ -447,8 +463,8 @@ Drill roundHole(const Board &board, Point center, Plating plating) {
     d.plating = plating;
     d.start_layer = "TOP";
     d.end_layer = "BOT";
-    d.diameter_mm = .1;
-    d.drill_diameter_mm = .2;
+    d.diameter_mm = .1 / 50;
+    d.drill_diameter_mm = .2 / 50;
     return d;
 }
 TEST(Dfm, DrillSpacingSlotWidthAndBudget) {
@@ -457,14 +473,14 @@ TEST(Dfm, DrillSpacingSlotWidthAndBudget) {
     auto id = b.b.add(EntityPayload{d});
     d.kind = DrillKind::Slot;
     d.location = {4500, 0};
-    d.slot_width_mm = .1;
-    d.slot_height_mm = .5;
+    d.slot_width_mm = .1 / 50;
+    d.slot_height_mm = .5 / 50;
     d.rotation_deg = 90;
     auto slot = b.b.add(EntityPayload{d});
     d.location = {50000, 0};
     b.b.add(EntityPayload{d});
     auto doc = b.document();
-    Group g{"g", "drills", 1, {rule("R2D-014"), rule("R2D-015"), rule("R2D-012")}};
+    Group g{"g", "drills", 1, {boardRule("R2D-014"), boardRule("R2D-015"), boardRule("R2D-012")}};
     auto out = run(doc, g);
     ASSERT_TRUE(out.complete);
     auto &pairs = out.rules.at(0).layers.at(0);
@@ -489,13 +505,13 @@ TEST(Dfm, DrillSpacingSlotWidthAndBudget) {
 TEST(Dfm, InvalidHolesDoNotHideLaterDrillPairsOrDuplicates) {
     Board b;
     auto bad = roundHole(b, {20000, 0}, Plating::Plated);
-    bad.diameter_mm = 0;
+    bad.diameter_mm = 0 / 50;
     auto badId = b.b.add(EntityPayload{bad});
     b.b.add(EntityPayload{bad});
     auto valid = roundHole(b, {0, 0}, Plating::Plated);
     auto first = b.b.add(EntityPayload{valid});
     b.b.add(EntityPayload{valid});
-    auto result = run(b.document(), {"g", "drills", 1, {rule("R2D-014"), rule("R2D-016")}});
+    auto result = run(b.document(), {"g", "drills", 1, {boardRule("R2D-014"), boardRule("R2D-016")}});
     EXPECT_FALSE(result.complete);
     ASSERT_EQ(result.diagnostics.size(), 4u);
     EXPECT_EQ(result.diagnostics.front().source.ref.id, badId);
@@ -515,8 +531,8 @@ TEST(Dfm, CrossingSlotsAndSeparatedSpans) {
     Board b;
     auto d = roundHole(b, {0, 0}, Plating::Plated);
     d.kind = DrillKind::Slot;
-    d.slot_width_mm = .1;
-    d.slot_height_mm = .9;
+    d.slot_width_mm = .1 / 50;
+    d.slot_height_mm = .9 / 50;
     d.rotation_deg = 45;
     d.span_confirmed = true;
     d.z_min_mm = -0.3;
@@ -528,7 +544,7 @@ TEST(Dfm, CrossingSlotsAndSeparatedSpans) {
     b.b.add(EntityPayload{d});
     d.location = {50000, 0};
     b.b.add(EntityPayload{d});
-    auto out = run(b.document(), {"g", "drills", 1, {rule("R2D-014")}});
+    auto out = run(b.document(), {"g", "drills", 1, {boardRule("R2D-014")}});
     ASSERT_TRUE(out.complete);
     auto &pairs = out.rules.at(0).layers.at(0);
     EXPECT_EQ(pairs.units.get(Status::Empty), 4);
@@ -544,7 +560,7 @@ TEST(Dfm, CopperProfileUsesCutoutsAndMergedIslands) {
     b.add(top, box(4000, 11000, 7000, 13000));
     auto owner = b.add(top, box(6500, 11000, 9000, 13000));
     b.add(top, box(30000, -1000, 31000, 1200));
-    auto out = run(b.document(), {"g", "board", 1, {rule("R2D-004", "top")}});
+    auto out = run(b.document(), {"g", "board", 1, {boardRule("R2D-004", "top")}});
     ASSERT_TRUE(out.complete);
     auto &findings = out.rules[0].layers.at(0).findings;
     ASSERT_EQ(findings.size(), 2u);
@@ -556,7 +572,7 @@ TEST(Dfm, MissingProfileDoesNotBlockOtherOperators) {
     Board b;
     auto top = b.layer("top");
     b.add(top, box(0, 0, 10000, 10000));
-    auto out = run(b.document(), {"g", "board", 1, {rule("R2D-004", "top"), rule("R2D-002", "top")}});
+    auto out = run(b.document(), {"g", "board", 1, {boardRule("R2D-004", "top"), boardRule("R2D-002", "top")}});
     EXPECT_FALSE(out.complete);
     EXPECT_EQ(out.rules.at(0).units.get(Status::Unknown), 1);
     EXPECT_EQ(out.rules.at(1).units.get(Status::Pass), 1);
@@ -572,8 +588,8 @@ TEST(Dfm, TerminalRingAndNpthUseFinishedEdgesAndActualCopper) {
     b.b.add(EntityPayload{roundHole(b, {5000, 0}, Plating::Plated)});
     b.b.add(EntityPayload{roundHole(b, {12000, 0}, Plating::Unplated)});
     b.b.add(EntityPayload{roundHole(b, {7500, 0}, Plating::Unplated)});
-    auto out = run(b.document(), {"g", "holes", 1, {rule("R2D-005", "top"), rule("R2D-006", "top"),
-                                                    rule("R2D-006", "inner"), rule("R2D-006", "bot")}});
+    auto out = run(b.document(), {"g", "holes", 1, {boardRule("R2D-005", "top"), boardRule("R2D-006", "top"),
+                                                    boardRule("R2D-006", "inner"), boardRule("R2D-006", "bot")}});
     ASSERT_TRUE(out.complete);
     auto &npth = out.rules.at(0).layers.at(0).findings;
     auto &ring = out.rules.at(1).layers.at(0).findings;
@@ -590,8 +606,8 @@ TEST(Dfm, UnknownPlatingCannotPassAndDoesNotBlockDimensions) {
     Board b;
     b.layer("top");
     b.b.add(EntityPayload{roundHole(b, {2000, 0}, Plating::Unknown)});
-    auto out = run(b.document(), {"g", "holes", 1, {rule("R2D-005", "top"), rule("R2D-006", "top"),
-                                                    rule("R2D-012")}});
+    auto out = run(b.document(), {"g", "holes", 1, {boardRule("R2D-005", "top"), boardRule("R2D-006", "top"),
+                                                    boardRule("R2D-012")}});
     EXPECT_FALSE(out.complete);
     EXPECT_EQ(out.rules.at(0).units.get(Status::Unknown), 1);
     EXPECT_EQ(out.rules.at(1).units.get(Status::Unknown), 1);
@@ -604,13 +620,13 @@ TEST(Dfm, SlottedRingUsesExposedCopperAfterMergingAndRespectsGreenLimit) {
     b.add(top, box(-500, -3000, 5000, 3000));
     auto d = roundHole(b, {0, 0}, Plating::Plated);
     d.kind = DrillKind::Slot;
-    d.slot_width_mm = .1;
-    d.slot_height_mm = .5;
+    d.slot_width_mm = .1 / 50;
+    d.slot_height_mm = .5 / 50;
     d.rotation_deg = 90;
     b.b.add(EntityPayload{d});
     d.location = {3000, 0};
     b.b.add(EntityPayload{d});
-    auto out = run(b.document(), {"g", "holes", 1, {rule("R2D-006", "top"), rule("R2D-002", "top")}});
+    auto out = run(b.document(), {"g", "holes", 1, {boardRule("R2D-006", "top"), boardRule("R2D-002", "top")}});
     ASSERT_TRUE(out.complete);
     auto &layer = out.rules.at(0).layers.at(0);
     EXPECT_EQ(layer.units.get(Status::Pass), 1);
@@ -627,14 +643,14 @@ TEST(Dfm, MaskWebIncludesSameNetAndNotchesOnlyOnMask) {
     b.add(mask, box(20000, 0, 30000, 8000));
     b.add(mask, box(23000, 2000, 23750, 9000), true);
     auto doc = b.document();
-    auto out = run(doc, {"g", "mask", 1, {rule("R2D-020", "mask")}});
+    auto out = run(doc, {"g", "mask", 1, {boardRule("R2D-020", "mask")}});
     ASSERT_TRUE(out.complete);
     auto &webs = out.rules[0].layers.at(0).findings;
     ASSERT_EQ(webs.size(), 2u);
     EXPECT_DOUBLE_EQ(webs[0].value, 500);
     EXPECT_DOUBLE_EQ(webs[1].value, 750);
     EXPECT_EQ(webs[1].grade, Grade::Yellow);
-    EXPECT_FALSE(run(doc, {"g", "mask", 1, {rule("R2D-020", "top")}}).complete);
+    EXPECT_FALSE(run(doc, {"g", "mask", 1, {boardRule("R2D-020", "top")}}).complete);
 }
 TEST(Dfm, ManufacturingChecksOnImportedOdbStack) {
     auto path = fixture::make_f1("dfm-manufacturing");
@@ -670,7 +686,7 @@ TEST(Dfm, ManufacturingChecksOnImportedOdbStack) {
         SCOPED_TRACE(out.rules[i].entry.id);
         auto &findings = out.rules[i].layers.at(0).findings;
         ASSERT_EQ(findings.size(), 1u);
-        EXPECT_NEAR(findings.front().value, expected[i], chordDbu + 1);
+        EXPECT_NEAR(findings.front().value, expected[i] * 50, chordDbu + 1);
     }
 }
 TEST(Dfm, AcidRecessAngleOpeningAndConvexTip) {
@@ -689,7 +705,7 @@ TEST(Dfm, AcidRecessAngleOpeningAndConvexTip) {
                             {5000, 5000}, {5000, 0}}));
     add(polygon({{10000, 0}, {10400, 2000}, {10800, 0}}));
     auto doc = b.document();
-    auto acid = rule("R2D-007", "top");
+    auto acid = boardRule("R2D-007", "top");
     auto test = [&] { return run(doc, {"g", "traps", 1, {acid}}); };
     auto result = test();
     ASSERT_TRUE(result.complete);
@@ -718,7 +734,7 @@ TEST(Dfm, SliverUsesRotatedWidthOfMergedIsland) {
     b.add(top, box(8000, 0, 8700, 5000));
     b.add(top, box(8700, 0, 9400, 5000));
     b.add(top, box(11000, 0, 12250, 5000));
-    auto out = run(b.document(), {"g", "slivers", 1, {rule("R2D-008", "top")}});
+    auto out = run(b.document(), {"g", "slivers", 1, {boardRule("R2D-008", "top")}});
     ASSERT_TRUE(out.complete);
     const auto &hits = out.rules.at(0).layers.at(0).findings;
     ASSERT_EQ(hits.size(), 1u);
@@ -746,15 +762,15 @@ TEST(Dfm, DuplicateDrillKeepsFirstAndSeparatesToolsAndSpans) {
         b.b.add(EntityPayload{other});
     }
     d.kind = DrillKind::Slot;
-    d.slot_height_mm = 1;
-    d.slot_width_mm = .1;
+    d.slot_height_mm = 1.0 / 50;
+    d.slot_width_mm = .1 / 50;
     auto slot = b.b.add(EntityPayload{d});
     d.rotation_deg = 180;
     b.b.add(EntityPayload{d});
     d.rotation_deg = 90;
     b.b.add(EntityPayload{d});
     auto doc = b.document();
-    auto duplicate = rule("R2D-016");
+    auto duplicate = boardRule("R2D-016");
     auto out = run(doc, {"g", "drills", 1, {duplicate}});
     ASSERT_TRUE(out.complete);
     auto &layer = out.rules.at(0).layers.at(0);
@@ -788,7 +804,7 @@ TEST(Dfm, MissingMaskHonorsExposurePolarityAndPadScope) {
     auto &layer = out.rules.at(0).layers.at(0);
     EXPECT_EQ(layer.target, "mt");
     ASSERT_EQ(layer.findings.size(), 1u);
-    EXPECT_DOUBLE_EQ(layer.findings[0].a.point.x(), 20000);
+    EXPECT_DOUBLE_EQ(layer.findings[0].a.point.x(), 1000000);
     EXPECT_EQ(layer.units.get(Status::Empty), 1);
     e.includeNonSmd = true;
     EXPECT_EQ(test().rules.at(0).units.get(Status::Fail), 2);
@@ -835,7 +851,7 @@ TEST(Dfm, SilkMaskMatchesFaceAndKeepsPartialTextDiagnostic) {
     text.text = "U1";
     b.b.add(EntityPayload{text});
     auto doc = b.document();
-    auto out = run(doc, {"g", "silk", 1, {rule("R2D-022", "silk")}});
+    auto out = run(doc, {"g", "silk", 1, {boardRule("R2D-022", "silk")}});
     EXPECT_FALSE(out.complete);
     ASSERT_FALSE(out.diagnostics.empty());
     EXPECT_EQ(out.diagnostics.front().code, "text");
@@ -846,7 +862,7 @@ TEST(Dfm, SilkMaskMatchesFaceAndKeepsPartialTextDiagnostic) {
     EXPECT_EQ(layer.findings[0].grade, Grade::Red);
     EXPECT_DOUBLE_EQ(layer.findings[1].value, 200);
     EXPECT_EQ(layer.findings[1].grade, Grade::Yellow);
-    EXPECT_FALSE(run(doc, {"g", "inner", 1, {rule("R2D-021", "inner")}}).complete);
+    EXPECT_FALSE(run(doc, {"g", "inner", 1, {boardRule("R2D-021", "inner")}}).complete);
 }
 TEST(Dfm, AmbiguousMaskNeedsExplicitBinding) {
     Board b;
@@ -856,7 +872,7 @@ TEST(Dfm, AmbiguousMaskNeedsExplicitBinding) {
     b.add(silk, box(0, 0, 500, 500));
     b.add(mask, box(500, 0, 800, 500));
     auto doc = b.document();
-    auto e = rule("R2D-022", "silk");
+    auto e = boardRule("R2D-022", "silk");
     EXPECT_FALSE(run(doc, {"g", "silk", 1, {e}}).complete);
     e.target = "mask2";
     auto out = run(doc, {"g", "silk", 1, {e}});
@@ -872,7 +888,7 @@ TEST(Dfm, MissingAndCancellation) {
     f.header.layer = "top";
     b.b.add(EntityPayload{f});
     auto doc = b.document();
-    auto g = defaults(doc->read());
+    auto g = fixtureDefaults(doc->read());
     auto out = run(doc, g);
     EXPECT_FALSE(out.complete);
     EXPECT_FALSE(out.passed);
@@ -933,7 +949,7 @@ TEST(Dfm, WriterWaitsForCancellation) {
     auto a = b.layer("top");
     b.add(a, {0, 0, 10000, 10000});
     auto doc = b.document();
-    auto g = defaults(doc->read());
+    auto g = fixtureDefaults(doc->read());
     Job job{doc, std::make_shared<Group>(g), 1, doc->current_revision(), 1};
     std::promise<void> ready, release;
     auto wait = release.get_future().share();
@@ -1261,9 +1277,9 @@ TEST(Dfm, NotchUsesMergedIslandAndKeepsSameNet) {
     b.add(top, box(12500, 4500, 17500, 18000), false, "GND");
     b.add(top, box(18300, 0, 23500, 18000), false, "VCC");
     auto doc = b.document();
-    auto g = defaults(doc->read());
-    auto notch = makeEntry(*lookup("R2D-003"), "notch");
-    auto width = makeEntry(*lookup("R2D-008"), "width");
+    auto g = fixtureDefaults(doc->read());
+    auto notch = fixtureEntry(*lookup("R2D-003"), "notch");
+    auto width = fixtureEntry(*lookup("R2D-008"), "width");
     notch.layer = width.layer = "top";
     g.entries.push_back(width);
     g.entries.push_back(notch);
@@ -1314,7 +1330,7 @@ TEST(Dfm, NotchCutoutAndStrictThreshold) {
         b.add(top, box(0, 0, 30000, 30000), false, "GND");
         b.add(top, box(5000, 5000, 5000 + width, 25000), true);
         auto doc = b.document();
-        auto notch = makeEntry(*lookup("R2D-003"), "notch");
+        auto notch = fixtureEntry(*lookup("R2D-003"), "notch");
         notch.layer = "top";
         auto out = run(doc, Group{"slots", "slots", 1, {notch}});
         ASSERT_TRUE(out.passed);
@@ -1334,7 +1350,7 @@ TEST(Dfm, NotchIgnoresThinCopperAndSeparateIslands) {
     b.add(top, box(0, 0, 600, 10000));
     b.add(top, box(1600, 0, 2200, 10000));
     auto doc = b.document();
-    auto notch = makeEntry(*lookup("R2D-003"), "notch");
+    auto notch = fixtureEntry(*lookup("R2D-003"), "notch");
     notch.layer = "top";
     auto out = run(doc, Group{"slots", "slots", 1, {notch}});
     ASSERT_TRUE(out.passed);
@@ -1350,9 +1366,9 @@ TEST(Dfm, CopperParallelOrderBudgetAndSharing) {
         b.add(top, box(1600, y, 2200, y + 10000), false, "VCC");
     }
     auto doc = b.document();
-    auto g = defaults(doc->read());
-    auto smd = makeEntry(*lookup("R2D-011"), "smd");
-    auto width = makeEntry(*lookup("R2D-008"), "width");
+    auto g = fixtureDefaults(doc->read());
+    auto smd = fixtureEntry(*lookup("R2D-011"), "smd");
+    auto width = fixtureEntry(*lookup("R2D-008"), "width");
     smd.layer = width.layer = "top";
     g.entries.push_back(smd);
     g.entries.push_back(width);
@@ -1461,14 +1477,14 @@ TEST(Dfm, BoundedSchedulerRunsEachIndexOnceAndPropagatesErrors) {
 TEST(Dfm, MixedLayersKeepIndependentMaterialAndShareWithinLayer) {
     Board board;
     Group group;
-    auto smd = makeEntry(*lookup("R2D-011"), "smd");
+    auto smd = fixtureEntry(*lookup("R2D-011"), "smd");
     group.entries.push_back(smd); // wildcard, including the empty layer
     for (int w : {600, 1100, 0}) {
         auto name = std::to_string(w);
         auto id = board.layer(name);
         if (w)
             board.add(id, box(0, 0, 12000, w));
-        auto width = makeEntry(*lookup("R2D-008"), "width");
+        auto width = fixtureEntry(*lookup("R2D-008"), "width");
         width.bands = {1500, 1500, 1500};
         width.layer = width.key = name;
         group.entries.push_back(width);
@@ -1551,7 +1567,7 @@ TEST(Dfm, ApertureWidthLdoIncludesPlaneStrokes) {
     auto doc = std::make_shared<PcbDocument>();
     ASSERT_TRUE(easydrc::io::import_odb_archive(*doc, path).ok);
     auto top = rule("R2D-001", "top_layer");
-    top.bands = {2286, 2286, 2286}; // 9 mil
+    top.bands = {114300, 114300, 114300}; // 9 mil
     auto bottom = top;
     bottom.layer = bottom.key = "bottom_layer";
     auto result = run(doc, {"g", "LDO", 1, {top, bottom}});
@@ -1560,7 +1576,7 @@ TEST(Dfm, ApertureWidthLdoIncludesPlaneStrokes) {
     for (size_t i = 0; i < 2; ++i) {
         const auto &layer = result.rules[i].layers.at(0);
         ASSERT_TRUE(layer.minimum);
-        EXPECT_DOUBLE_EQ(layer.minimum->value, 8 * 254);
+        EXPECT_DOUBLE_EQ(layer.minimum->value, 8 * 12700);
         EXPECT_EQ(layer.findings.size(), i == 0 ? 916u : 169u);
     }
 }
@@ -1573,25 +1589,25 @@ TEST(Dfm, ApertureWidthReadsLineAndArcWithoutCopperMerge) {
     auto doc = std::make_shared<PcbDocument>();
     ASSERT_TRUE(easydrc::io::import_odb_directory(*doc, path).ok);
     auto width = rule("R2D-001", "top");
-    width.bands = {2032, 2032, 2032};
+    width.bands = {101600, 101600, 101600};
     auto result = run(doc, {"g", "width", 1, {width}});
     ASSERT_TRUE(result.complete);
     const auto &layer = result.rules.at(0).layers.at(0);
     ASSERT_TRUE(layer.minimum);
-    EXPECT_DOUBLE_EQ(layer.minimum->value, 2032);
+    EXPECT_DOUBLE_EQ(layer.minimum->value, 101600);
     EXPECT_EQ(layer.minimum->a.ref.type, EntityType::ArcStroke);
     EXPECT_EQ(layer.status, Status::Pass);
     EXPECT_TRUE(layer.findings.empty());
     for (auto &stat : result.stats)
         EXPECT_TRUE(stat.op == "features@1" || stat.op == "aperture_width@1");
-    width.bands = {2286, 2540, 3000};
+    width.bands = {114300, 127000, 150000};
     auto graded = run(doc, {"g", "width", 1, {width}});
     const auto &hits = graded.rules.at(0).layers.at(0).findings;
     ASSERT_EQ(hits.size(), 2u);
     EXPECT_EQ(hits[0].grade, Grade::Red);
     EXPECT_EQ(hits[1].grade, Grade::Green);
     EXPECT_EQ(hits[1].a.ref.type, EntityType::LineStroke);
-    EXPECT_DOUBLE_EQ(hits[1].value, 2540);
+    EXPECT_DOUBLE_EQ(hits[1].value, 127000);
     for (auto &hit : hits)
         EXPECT_NEAR((hit.b.point - hit.a.point).double_length(), hit.value, 1e-7);
 }

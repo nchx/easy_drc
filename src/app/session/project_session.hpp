@@ -93,6 +93,8 @@ public:
         return hasProject() ? displayName_ : QStringLiteral("EasyDRC");
     }
     QString sourcePath() const { return sourcePath_; }
+    std::shared_ptr<db::PcbDocument> exportDocument() const { return document_; }
+    db::EntityId exportStepId() const { return step_; }
     db::SourceRecordStore odbExportSnapshot() const {
         if (!document_ || document_->dirty())
             return {};
