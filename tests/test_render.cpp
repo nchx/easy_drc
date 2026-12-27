@@ -1427,6 +1427,68 @@ TEST(Render, PanelRepeatsFlashWithTypedOccurrenceOverride) {
 }
 
 
+TEST(Render, ComponentLayerAndSelectionRespectPlacements) {
+    const auto job = fixture::make_f2("component_panel");
+    fixture::add_component_layer(job);
+    auto doc = std::make_shared<edb::PcbDocument>();
+    const auto result = easydrc::io::import_odb_directory(*doc, job);
+    ASSERT_TRUE(result.ok) << result.error;
+    const auto root = doc->current_root_step();
+    const auto layer = easydrc::view::readLayer(doc->read(), root, "comp_+_top");
+    ASSERT_EQ(layer.components.size(), 8u);
+    EXPECT_TRUE(layer.objects.empty());
+    EXPECT_EQ(layer.components.front().shape, layer.components.back().shape);
+    EXPECT_EQ(layer.components.front().placement.map(*layer.components.front().shape->marker), QPointF(10,4));
+    easydrc::app::ProjectSession session(doc, root, "test", "", "comp_+_top");
+    session.pickObject({40,6.5}, 100, false);
+    ASSERT_EQ(session.pickedCount(), 1);
+    auto property = [&](QString name) {
+        for (const auto& row : session.objectProperties())
+            if (row.toMap().value("key") == name) return row.toMap().value("value").toString();
+        return QString();
+    };
+    EXPECT_EQ(property("位号"), "U1");
+    EXPECT_EQ(property("引脚数"), "2");
+    EXPECT_TRUE(property("位置").startsWith("40"));
+    EXPECT_TRUE(session.camSelection().contains("error"));
+    session.setPickMask(15);
+    EXPECT_FALSE(session.hasPickedObject());
+    session.setPickMask(32);
+    session.camPick({46,5}, 100, true, 0);
+    EXPECT_EQ(property("位号"), "U2");
+    session.pickObject({43,5}, 100, false);
+    EXPECT_FALSE(session.hasPickedObject());
+    session.pickObject({40,5}, 100, true);
+    ASSERT_TRUE(session.hasPickedObject());
+
+    OffscreenBoard target;
+    ASSERT_TRUE(target.initialize());
+    QQmlEngine engine;
+    QQmlComponent component(&engine, QUrl("qrc:/pcb/Canvas.qml"));
+    std::unique_ptr<QObject> object(component.create());
+    auto* canvas = qobject_cast<Canvas*>(object.get());
+    ASSERT_TRUE(canvas);
+    canvas->setParentItem(target.window.contentItem());
+    canvas->setSize(target.size);
+    canvas->camera({25,5}, 10);
+    session.updateHighlight(canvas);
+    target.frame();
+    for (bool mirrored : {false, true}) {
+        canvas->setMirrored(mirrored);
+        const auto image = target.frame();
+        auto lit = [&](double x) {
+            const auto p = canvas->screenAt({x,5}).toPoint();
+            return image.pixelColor(p).red() > 100;
+        };
+        EXPECT_TRUE(lit(39)); // clicked occurrence's rotated edge
+        EXPECT_FALSE(lit(9)); // same definition on first board
+    }
+    session.setLayerVisible(session.layers()->rowOf("comp_+_top"), false);
+    EXPECT_FALSE(session.hasPickedObject());
+    session.pickObject({40,5}, 100, false);
+    EXPECT_FALSE(session.hasPickedObject());
+}
+
 TEST(Render, ObjectPickingFiltersGeometryAndIsolatesPanelOccurrences) {
     auto doc = std::make_shared<edb::PcbDocument>();
     ASSERT_TRUE(easydrc::io::import_odb_directory(*doc, fixture::make_f2("pick_panel")).ok);
@@ -1807,6 +1869,47 @@ TEST(Cam, TransformBatchKeepsSourceAndIsAtomic) {
     EXPECT_EQ(session.pickedCount(), 2);
     for (int i = 0; i < 4; ++i) ASSERT_EQ(session.camEdit("undo", {}), QString());
     EXPECT_EQ(doc->content_fingerprint(), before);
+}
+
+TEST(Render, LdoSelectComponentInWindow) {
+    const auto job = qEnvironmentVariable("EASYDRC_LDO_DIR", QStringLiteral("D:/data/ODB++/LDO"));
+    if (!QFileInfo::exists(job + "/matrix/matrix")) GTEST_SKIP() << "Optional LDO sample";
+    easydrc::app::ProjectWorkspace workspace;
+    ASSERT_TRUE(workspace.openProject(job, "pcb", "comp_+_top").isEmpty());
+    auto* session = workspace.currentSession();
+    workspace.setActivePanel(QStringLiteral("图层"));
+    QQmlEngine engine;
+    QQmlComponent component(&engine, QUrl("qrc:/app/qml/Shell.qml"));
+    ASSERT_TRUE(QTest::qWaitFor([&] { return !component.isLoading(); }, 30000));
+    std::unique_ptr<QObject> object(component.createWithInitialProperties({{"workspace", QVariant::fromValue(&workspace)}}));
+    auto* window = qobject_cast<QQuickWindow*>(object.get());
+    ASSERT_TRUE(window) << component.errorString().toStdString();
+    window->resize(1350,800);
+    window->show();
+    ASSERT_TRUE(QTest::qWaitForWindowExposed(window, 5000));
+    auto* camera = qobject_cast<Canvas*>(visualItem(window->contentItem(), "boardCamera"));
+    ASSERT_TRUE(camera);
+    session->fitView();
+    auto click = [&](QPointF world) {
+        const auto p = camera->mapToScene(camera->screenAt(world)).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, p);
+    };
+    click({26.15336908,15.87754254});
+    ASSERT_EQ(session->pickedCount(), 1);
+    EXPECT_TRUE(session->camSelection().value("error").toString().contains("器件只读"));
+    ASSERT_TRUE(QTest::qWaitFor([&] { return visualItem(window->contentItem(), "selectionHighlight"); }, 2000));
+    EXPECT_EQ(session->objectProperties().at(1).toMap().value("value").toString(), "U1");
+    QTest::qWait(120);
+    const auto shot = window->grabWindow();
+    ASSERT_FALSE(shot.isNull());
+    if (qEnvironmentVariableIsSet("EASYDRC_COMPONENT_SCREENSHOT"))
+        EXPECT_TRUE(shot.save(qEnvironmentVariable("EASYDRC_COMPONENT_SCREENSHOT")));
+    // The selected body's white edge must align with the logical camera even at high DPI.
+    const QPointF edge = camera->mapToScene(camera->screenAt({22.45321138,15.87754254}));
+    const auto pixel = (edge * shot.devicePixelRatio()).toPoint();
+    EXPECT_GT(shot.pixelColor(pixel).blue(), 120);
+    click({26, 20});
+    EXPECT_FALSE(session->hasPickedObject());
 }
 
 TEST(Cam, CanvasToolsApplyAndUndo) {

@@ -1,4 +1,5 @@
 #include "db/content.hpp"
+#include "db/feature_bounds.hpp"
 #include "db/transform.hpp"
 #include "io/odb_importer.hpp"
 #include "io/odb_source.hpp"
@@ -223,7 +224,114 @@ void make_tgz(const fs::path& root, const fs::path& archive_path) {
 
 } // namespace
 
-// I01 F1：目录导入，比对层序、特征、板框、净铜、钻孔、器件与网络。
+TEST(Importer, ComponentPackageAssociationBoundsAndRevision) {
+    auto job = fixture::make_f1("package_bounds");
+    fixture::add_component_layer(job);
+    edb::PcbDocument doc;
+    const auto result = io::import_odb_directory(doc, job);
+    ASSERT_TRUE(result.ok) << result.error;
+    edb::FootprintDefinition package;
+    edb::EntityId first;
+    {
+        const auto v = doc.read();
+        const auto layer = v.layer_id("comp_+_top");
+        const auto* ids = v.components_by_layer(v.root_step(), layer);
+        ASSERT_TRUE(ids);
+        ASSERT_EQ(ids->size(), 2u);
+        EXPECT_FALSE(v.by_layer(v.root_step(), layer));
+        first = ids->front();
+        const auto* c = v.find<edb::Component>(first);
+        ASSERT_TRUE(c);
+        const auto* fp = v.footprint_for_component(*c);
+        ASSERT_TRUE(fp);
+        EXPECT_EQ(c->footprint_id, v.find<edb::Component>(ids->back())->footprint_id);
+        EXPECT_TRUE(fp->geometry_complete);
+        ASSERT_EQ(fp->pins.size(), 2u);
+        EXPECT_EQ(fp->pins.front().name, "5");
+        EXPECT_EQ(edb::entity_bounds(*c, v.store()), edb::Box(4500000,1500000,5500000,3500000));
+        for (auto id : v.pins_for_component(first)) {
+            const auto* pin = v.find<edb::Pin>(id);
+            const auto* local = v.footprint_pin(*pin);
+            ASSERT_TRUE(local);
+            EXPECT_EQ(local->name, pin->name);
+            EXPECT_EQ(edb::ComponentTransform(*c).map(local->center), pin->location);
+        }
+        package = *fp;
+    }
+    package.outlines.clear();
+    package.declared_bounds = edb::Box(-1500000,-500000,1500000,500000);
+    ASSERT_TRUE(doc.modify(package).ok);
+    const auto hits = doc.read().query_bbox(edb::Box(5000000,3800000,5000000,3800000));
+    EXPECT_NE(std::find(hits.begin(), hits.end(), edb::EntityRef{edb::EntityType::Component,first}), hits.end());
+}
+
+TEST(Importer, BottomPackagePlacementInInches) {
+    auto job = fixture::make_f1("bottom_placement");
+    fixture::write_file(job / "matrix/matrix", fixture::f1_matrix() +
+        "LAYER {\nROW=4\nCONTEXT=BOARD\nTYPE=COMPONENT\nNAME=COMP_+_BOT\nPOLARITY=POSITIVE\n}\n");
+    fixture::write_file(job / "steps/pcb/layers/comp_+_bot/features", "UNITS=MM\n");
+    fixture::write_file(job / "steps/pcb/layers/comp_+_bot/components",
+        "UNITS=INCH\nCMP 0 1 1 90 N U1 TEST\nTOP 0 0.8 0.9 90 N 0 0 A\n");
+    fixture::write_file(job / "steps/pcb/eda/data",
+        "HDR Pads PowerPCB file\nUNITS=INCH\nLYR top bot\nNET $NONE$ ;;ID=1\n"
+        "PKG TEST 0 -0.3 -0.3 0.3 0.3\nRC -0.3 -0.3 0.6 0.6\nPIN A S 0.1 0.2 0 U U\nCR 0.1 0.2 0.05\n");
+    edb::PcbDocument doc;
+    const auto result = io::import_odb_directory(doc, job);
+    ASSERT_TRUE(result.ok) << result.error;
+    const auto v = doc.read();
+    const auto* ids = v.components_by_layer(v.root_step(), v.layer_id("COMP_+_BOT"));
+    ASSERT_TRUE(ids);
+    ASSERT_EQ(ids->size(), 1u);
+    const auto* c = v.find<edb::Component>(ids->front());
+    ASSERT_TRUE(c->mirror);
+    EXPECT_EQ(c->mirror_text, "N");
+    EXPECT_EQ(c->location, edb::Point(12700000,12700000));
+    const auto& pins = v.pins_for_component(c->header.id);
+    ASSERT_EQ(pins.size(), 1u);
+    const auto* pin = v.find<edb::Pin>(pins.front());
+    const auto* local = v.footprint_pin(*pin);
+    ASSERT_TRUE(local);
+    EXPECT_EQ(edb::ComponentTransform(*c).map(local->center), pin->location);
+}
+
+TEST(Importer, LdoComponentGeometry) {
+    const fs::path job = "D:/data/ODB++/LDO";
+    if (!fs::exists(job / "matrix/matrix")) GTEST_SKIP() << "Optional LDO sample";
+    edb::PcbDocument doc;
+    const auto result = io::import_odb_directory(doc, job);
+    ASSERT_TRUE(result.ok) << result.error;
+    const auto v = doc.read();
+    const auto* ids = v.components_by_layer(v.root_step(), v.layer_id("comp_+_top"));
+    ASSERT_TRUE(ids);
+    ASSERT_EQ(ids->size(), 32u);
+    const auto* packages = v.by_type(edb::EntityType::FootprintDefinition);
+    ASSERT_TRUE(packages);
+    ASSERT_EQ(packages->size(), 8u);
+    size_t count = 0, definitions = 0;
+    for (auto id : *packages) {
+        const auto* fp = v.find<edb::FootprintDefinition>(id);
+        EXPECT_TRUE(fp->geometry_complete) << fp->name;
+        definitions += fp->pins.size();
+    }
+    EXPECT_EQ(definitions, 37u);
+    for (auto id : *ids) {
+        const auto* c = v.find<edb::Component>(id);
+        ASSERT_TRUE(v.footprint_for_component(*c)) << c->refdes;
+        for (auto pinId : v.pins_for_component(id)) {
+            const auto* pin = v.find<edb::Pin>(pinId);
+            const auto* local = v.footprint_pin(*pin);
+            ASSERT_TRUE(local);
+            EXPECT_EQ(local->name, pin->name);
+            EXPECT_FALSE(local->outlines.empty());
+            const auto q = edb::ComponentTransform(*c).map(local->center);
+            EXPECT_NEAR(q.x(), pin->location.x(), 1);
+            EXPECT_NEAR(q.y(), pin->location.y(), 1);
+            ++count;
+        }
+    }
+    EXPECT_EQ(count, 97u);
+}
+
 TEST(Exporter, TgzRoundTripPreservesOriginalFilesAndEmptyDirectories) {
     const auto job = fixture::make_f1("export-roundtrip");
     const auto target = job.parent_path() / "copy.tgz";
@@ -251,6 +359,7 @@ TEST(Exporter, TgzRoundTripPreservesOriginalFilesAndEmptyDirectories) {
                  std::runtime_error);
 }
 
+// I01 F1：目录导入，比对层序、特征、板框、净铜、钻孔、器件与网络。
 TEST(Importer, I01_ImportF1Directory) {
     const auto job = fixture::make_f1();
     make_two_layer_stack(job, "top", "bot");

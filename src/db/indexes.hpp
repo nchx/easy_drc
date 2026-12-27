@@ -156,6 +156,9 @@ struct Indexes {
     RelationIndex<std::string> layers;
     RelationIndex<StepLayer> step_layers;
     RelationIndex<std::pair<EntityId, LayerId>> step_layer_ids;
+    // Component projections are never manufacturing features.
+    RelationIndex<std::pair<EntityId, LayerId>, EntityId> layer_components;
+    RelationIndex<EntityId, EntityId> footprint_users;
     RelationIndex<std::string, LayerId> layer_names;
     DrawOrder max_draw_order = -1;
     RelationIndex<std::string> nets;

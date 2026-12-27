@@ -908,6 +908,7 @@ void ProjectSession::selectTreeObject(const QString& key) {
             if (!component) return;
             step = component->header.definition_id;
             addPoint(component->location);
+            bounds += db::entity_bounds(*component, snapshot.store());
             for (auto pinId : snapshot.pins_for_component(id))
                 if (const auto* pin = snapshot.find<db::Pin>(pinId))
                     bounds += db::Box(pin->location, pin->location);
@@ -1001,6 +1002,8 @@ void ProjectSession::rebuildLayers(const QString& preferred, bool countsOnly) {
                 entry.artwork = editableLayer(item.definition);
                 entry.color = layer_color(*item.definition, item.ordinal);
                 for (auto definition : visited) {
+                    if (const auto* ids = snapshot.components_by_layer(definition, item.definition->header.id))
+                        entry.featureCount += static_cast<int>(ids->size());
                     if (const auto* refs = snapshot.by_layer(definition, item.definition->header.id)) {
                         entry.featureCount += static_cast<int>(std::count_if(refs->begin(), refs->end(), drawable));
                     } else if (const auto* refs = snapshot.by_layer(definition, item.definition->name)) {
@@ -1098,6 +1101,15 @@ void ProjectSession::computeStatus() {
             ++objects;
             if (surface->bbox().empty())
                 ++missing;
+        }
+    }
+    if (const auto* ids = snapshot.by_type(EntityType::Component)) {
+        for (auto id : *ids) {
+            const auto* c = snapshot.find<db::Component>(id);
+            if (!c || !stepMatches(c->header)) continue;
+            ++objects;
+            const auto* fp = snapshot.footprint_for_component(*c);
+            if (!fp || !fp->geometry_complete) ++missing;
         }
     }
     visibleObjectCount_ = objects;

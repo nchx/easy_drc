@@ -84,6 +84,9 @@ ColumnLayout {
             Caption {
                 x: 12
                 height: parent.height
+                width: 68
+                elide: Text.ElideRight
+                textFormat: Text.PlainText
                 text: modelData.key
                 color: Theme.textSecondary
             }
@@ -127,7 +130,7 @@ ColumnLayout {
             TextButton {
                 text: "全选"
                 fontPixelSize: Theme.fontSmall
-                onClicked: panel.session.pickMask = 31
+                onClicked: panel.session.pickMask = 63
             }
             TextButton {
                 text: "全不选"
@@ -144,7 +147,7 @@ ColumnLayout {
         rowSpacing: 3
         columnSpacing: 4
         Repeater {
-            model: ["直线", "圆弧", "焊盘", "面域", "网络"]
+            model: ["直线", "圆弧", "焊盘", "面域", "网络", "器件"]
             delegate: Rectangle {
                 id: option
                 required property int index
@@ -153,7 +156,6 @@ ColumnLayout {
                 readonly property bool selected: (panel.mask & bit) !== 0
                 objectName: "pickFilter" + index
                 Layout.fillWidth: true
-                Layout.columnSpan: bit === 16 ? 2 : 1
                 implicitHeight: 32
                 radius: Theme.radius
                 color: mouse.containsMouse ? Theme.hoverBg : Theme.panelBg
@@ -168,23 +170,14 @@ ColumnLayout {
                     text: option.modelData
                     color: option.selected ? Theme.textPrimary : Theme.textMuted
                 }
-                Caption {
-                    visible: option.bit === 16
-                    anchors.right: parent.right
-                    anchors.rightMargin: 6
-                    height: parent.height
-                    text: panel.mask === 31 ? "单选此项可选整网" : "跨可见图层"
-                    font.pixelSize: Theme.fontSmall
-                    color: Theme.textMuted
-                }
                 MouseArea {
                     id: mouse
                     anchors.fill: parent
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
                     // Enabling Net from the default four geometry types should
-                    // enter net picking. The Select All button keeps mask 31.
-                    onClicked: panel.session.pickMask = option.bit === 16 && panel.mask === 15
+                    // enter net picking, including when components are enabled.
+                    onClicked: panel.session.pickMask = option.bit === 16 && (panel.mask & 31) === 15
                                ? 16 : (panel.mask ^ option.bit)
                 }
             }

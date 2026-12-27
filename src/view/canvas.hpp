@@ -52,6 +52,7 @@ private:
     bool negative_ = false, rebuild_ = true;
     std::set<db::EntityRef> changed_, pendingChanges_;
     std::shared_ptr<LayerInput> source_;
+    ComponentOverlay* componentOverlay_ = nullptr;
     LayerInput pending_;
     uint64_t sourceEpoch_ = 0, syncedEpoch_ = 0;
     QPointF center_;

@@ -91,6 +91,20 @@ class ReadView {
     const std::vector<EntityRef>* by_layer(EntityId step, LayerId layer) const {
         return state_ ? state_->indexes->step_layer_ids.find({step, layer}) : nullptr;
     }
+    const std::vector<EntityId>* components_by_layer(EntityId step, LayerId layer) const {
+        return state_ ? state_->indexes->layer_components.find({step, layer}) : nullptr;
+    }
+    const FootprintDefinition* footprint_for_component(const Component& component) const {
+        const auto* fp = find<FootprintDefinition>(component.footprint_id);
+        return fp && fp->header.definition_id == component.header.definition_id ? fp : nullptr;
+    }
+    const FootprintPin* footprint_pin(const Pin& pin) const {
+        const auto* component = find<Component>(pin.component_id);
+        if (!component || component->header.definition_id != pin.header.definition_id) return nullptr;
+        const auto* fp = footprint_for_component(*component);
+        return fp && pin.package_pin_index && *pin.package_pin_index < fp->pins.size()
+            ? &fp->pins[*pin.package_pin_index] : nullptr;
+    }
     LayerId layer_id(const std::string& name) const {
         const auto* ids = state_ ? state_->indexes->layer_names.find(name) : nullptr;
         return ids && ids->size() == 1 ? ids->front() : LayerId{};

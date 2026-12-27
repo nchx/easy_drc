@@ -158,7 +158,8 @@ DocumentChanged PcbDocument::make_event(const ChangeSet& cs) const {
             else {
                 const auto& a = std::get<Component>(*e.before);
                 const auto& b = std::get<Component>(*e.after);
-                if (a.location != b.location || a.rotation_deg != b.rotation_deg || a.mirror != b.mirror)
+                if (a.location != b.location || a.rotation_deg != b.rotation_deg || a.mirror != b.mirror ||
+                    a.mirror_text != b.mirror_text || a.footprint_id != b.footprint_id || a.layer_id != b.layer_id)
                     impact = impact | ChangeImpact::Placement;
                 if (a.part_name != b.part_name || a.part_number != b.part_number ||
                     a.bom_internal_part_number != b.bom_internal_part_number ||
@@ -208,6 +209,8 @@ DocumentChanged PcbDocument::make_event(const ChangeSet& cs) const {
                 result.step = header_of(*value).definition_id;
                 if (const auto* header = feature_header(*value))
                     result.layer = header->layer_id;
+                else if (const auto* c = std::get_if<Component>(&*value))
+                    result.layer = c->layer_id;
                 result.bounds = bounds;
             }
             return result;

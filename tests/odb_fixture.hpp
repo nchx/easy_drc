@@ -168,6 +168,19 @@ inline fs::path make_f2(const std::string& name = "f2") {
     return job;
 }
 
+// Component layer deliberately has no feature records. PIN numbers differ from ordinals.
+inline void add_component_layer(const fs::path& job) {
+    write_file(job / "matrix/matrix", f1_matrix() +
+        "LAYER {\nNAME=comp_+_top\nROW=4\nCONTEXT=BOARD\nTYPE=COMPONENT\nPOLARITY=POSITIVE\n}\n");
+    write_file(job / "steps/pcb/layers/comp_+_top/components",
+        "UNITS=MM\nCMP 0 10 5 90 N U1 IC\nTOP 0 10 4 90 N 0 0 5\nTOP 1 10 6 90 N 0 1 1\n"
+        "CMP 0 16 5 0 N U2 IC\nTOP 0 17 5 0 N 0 0 5\nTOP 1 15 5 0 N 0 1 1\n");
+    write_file(job / "steps/pcb/eda/data",
+        "HDR Pads PowerPCB file\nUNITS=MM\nLYR top bot drill\nNET $NONE$ ;;ID=1\n"
+        "PKG IC 2 -2 -1 2 1\nRC -2 -1 4 2\nPIN 5 S 1 0 0 U U\nCR 1 0 0.3\n"
+        "PIN 1 S -1 0 0 U U\nSQ -1 0 0.3\n");
+}
+
 // 嵌套样例：nested 以 90° + 镜像放置 panel（逐级矩阵合成，期望表由测试独立计算）。
 inline fs::path make_f2_nested(const std::string& name = "f2-nested") {
     const auto job = make_f2(name);

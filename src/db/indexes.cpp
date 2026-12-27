@@ -41,6 +41,12 @@ struct Indexer {
     void operator()(const Drill& v) const {
         idx.step_drills.add(v.header.definition_id, v.header.id);
     }
+    void operator()(const Component& v) const {
+        if (v.layer_id.valid())
+            idx.layer_components.add({v.header.definition_id, v.layer_id}, v.header.id);
+        if (v.footprint_id.valid())
+            idx.footprint_users.add(v.footprint_id, v.header.id);
+    }
     void operator()(const Pin& v) const {
         const auto* component = store.find<Component>(v.component_id);
         if (component && component->header.definition_id == v.header.definition_id)
@@ -191,7 +197,7 @@ std::shared_ptr<Indexes> build_indexes(const Store& store) {
 
 void build_connectivity(Indexes& idx, const Store& store) {
     Indexer indexer{idx, store};
-    for (auto type : {EntityType::Pin, EntityType::NetIntent})
+    for (auto type : {EntityType::Component, EntityType::Pin, EntityType::NetIntent})
         store.pool(type).for_each_ref([&](EntityPayloadRef payload) {
             std::visit([&](auto value) { indexer(value.get()); }, payload);
         });
@@ -214,6 +220,8 @@ void replace_connectivity(Indexes& current, Indexes& prepared) noexcept {
     current.net_objects.swap(prepared.net_objects);
     current.object_nets.swap(prepared.object_nets);
     current.component_pins.swap(prepared.component_pins);
+    std::swap(current.layer_components, prepared.layer_components);
+    std::swap(current.footprint_users, prepared.footprint_users);
     current.net_conflicts.swap(prepared.net_conflicts);
 }
 

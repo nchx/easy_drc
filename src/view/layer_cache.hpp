@@ -1,6 +1,7 @@
 #pragma once
 
 #include "db/transform.hpp"
+#include "component_drawing.hpp"
 #include <array>
 #include <atomic>
 #include <functional>
@@ -82,6 +83,7 @@ struct LayerInput {
     std::map<db::EntityId, db::StepInstance> steps;
     std::map<db::EntityId, std::vector<db::EntityId>> children;
     std::map<db::EntityRef, db::EntityPayload> objects;
+    std::vector<ComponentDrawing> components;
     std::map<db::EntityId, db::SymbolDefinition> symbols;
     std::vector<db::Surface> profiles;
     bool profileComplete = false;

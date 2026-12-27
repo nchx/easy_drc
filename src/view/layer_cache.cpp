@@ -174,6 +174,7 @@ LayerInput readLayer(const db::ReadView& view, db::EntityId step, const std::str
                 }
             }
         }
+        collectComponents(view, layerId, input);
         if (input.negative) {
             const auto* def = view.find<db::StepDefinition>(step);
             if (def) {

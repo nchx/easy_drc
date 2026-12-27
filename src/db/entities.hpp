@@ -187,6 +187,8 @@ struct Component {
     bool mirror = false;                       // 面别（mirror=底面）
     Point location;                  // db unit
     double rotation_deg = 0.0;
+    LayerId layer_id;
+    EntityId footprint_id; // Step-local PKG reference resolved during import
 };
 
 // 空值和纯空白使用同一判据；有效值比较保留原字段内容。
@@ -210,6 +212,9 @@ struct Pin {
     std::string net;       // 网络意图（未知用空 + completeness 表达）
     Point location; // db unit
     bool net_known = false;
+    std::optional<uint32_t> package_pin_index; // TOP ordinal, not the pin name
+    double rotation_deg = 0;
+    bool mirror = false;
 };
 
 // ── SpatialConstraint（区域/实体、有效高度、适用对象、关系、来源）──────
@@ -282,12 +287,23 @@ struct SymbolDefinition {
     bool zero_aperture() const { return decode_ok && shape == Shape::Circle && width_mm == 0; }
 };
 
-// FootprintDefinition：封装（引脚/焊盘关联的源依据）。
+// PIN outlines, like the package body, are expressed in package coordinates.
+struct FootprintPin {
+    std::string name;
+    Point center;
+    std::vector<Outline> outlines;
+};
+
 struct FootprintDefinition {
     EntityHeader header;
     std::string name;
     std::string units;
     std::vector<EntityId> pads; // Flash 实体（焊盘）
+    double pitch_mm = 0;
+    Box declared_bounds;
+    std::vector<Outline> outlines;
+    std::vector<FootprintPin> pins; // source order must be preserved
+    bool geometry_complete = true;
 };
 
 // 单实例稀疏覆盖：只影响该阵列单元内目标图元的增量（技术方案 §4“仅此实例”）。

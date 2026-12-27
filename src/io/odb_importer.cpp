@@ -621,7 +621,8 @@ bool degenerate_ring(const db::Contour& ring) {
     return first || previous != initial || box.left() == box.right() || box.bottom() == box.top();
 }
 
-db::Outline read_contours(const odb::FeaturesFile::FeatureRecord& feature, double factor) {
+template<class Record>
+db::Outline read_contours(const Record& feature, double factor) {
     std::vector<db::SurfaceIsland> islands;
     bool have_outer = false;
     bool current_island_valid = false;
@@ -642,6 +643,69 @@ db::Outline read_contours(const odb::FeaturesFile::FeatureRecord& feature, doubl
         }
     }
     return islands.empty() ? nullptr : std::make_shared<const db::OutlineBlock>(std::move(islands));
+}
+
+using Package = odb::EdaDataFile::PackageRecord;
+
+db::Outline package_outline(const Package::OutlineRecord& record, double factor) {
+    using Type = Package::OutlineRecord::Type;
+    if (record.type == Type::Contour) return read_contours(record, factor);
+    db::Contour ring;
+    if (record.type == Type::Circle) {
+        if (!(record.radius > 0)) return {};
+        const auto center = to_point(record.xCenter, record.yCenter, factor);
+        const auto start = to_point(record.xCenter + record.radius, record.yCenter, factor);
+        ring.emplace_back(db::Arc{start, start, center, true});
+    } else {
+        const bool square = record.type == Type::Square;
+        const double x = square ? record.xCenter - record.halfSide : record.lowerLeftX;
+        const double y = square ? record.yCenter - record.halfSide : record.lowerLeftY;
+        const double w = square ? 2 * record.halfSide : record.width;
+        const double h = square ? 2 * record.halfSide : record.height;
+        if (!(w > 0 && h > 0)) return {};
+        const auto a = to_point(x, y, factor), b = to_point(x+w, y+h, factor);
+        const db::Point c(a.x(), b.y()), d(b.x(), a.y());
+        ring = {db::Edge(a,c), db::Edge(c,b), db::Edge(b,d), db::Edge(d,a)};
+    }
+    if (degenerate_ring(ring)) return {};
+    std::vector<db::SurfaceIsland> islands;
+    islands.push_back({std::move(ring), {}});
+    return std::make_shared<const db::OutlineBlock>(std::move(islands));
+}
+
+db::FootprintDefinition read_package(const Package& record, const std::string& units) {
+    db::FootprintDefinition fp;
+    fp.header.type = db::EntityType::FootprintDefinition;
+    fp.name = record.name;
+    fp.units = units;
+    const auto factor = unit_factor(units);
+    fp.pitch_mm = record.pitch * factor;
+    fp.declared_bounds = db::Box(to_point(record.xMin, record.yMin, factor),
+                                 to_point(record.xMax, record.yMax, factor));
+    const auto outlines = [&](const Package::OutlineRecord::Vector& records, std::vector<db::Outline>& out) {
+        for (const auto& item : records) {
+            db::Outline shape;
+            try {
+                if (item) shape = package_outline(*item, factor);
+            } catch (const std::logic_error&) {
+                // Bad optional contours must not suppress unrelated pins or copper.
+            }
+            if (shape) out.push_back(std::move(shape));
+            else fp.geometry_complete = false;
+        }
+        if (out.empty()) fp.geometry_complete = false;
+    };
+    outlines(record.m_outlineRecords, fp.outlines);
+    fp.pins.resize(record.m_pinRecords.size());
+    for (size_t i = 0; i < fp.pins.size(); ++i) {
+        const auto& src = record.m_pinRecords[i];
+        if (!src) { fp.geometry_complete = false; continue; }
+        auto& pin = fp.pins[i];
+        pin.name = src->name;
+        pin.center = to_point(src->xCenter, src->yCenter, factor);
+        outlines(src->m_outlineRecords, pin.outlines);
+    }
+    return fp;
 }
 
 template <class Iterator>
@@ -1065,6 +1129,20 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
             if (repeat)
                 build.repeats.emplace_back(step_id, repeat);
 
+        // CMP references are ordinals in this Step's EDA package list.
+        const auto& eda = step_ptr->GetEdaDataFile();
+        const auto& packages = eda.GetPackageRecords();
+        std::vector<db::EntityId> package_ids(packages.size());
+        for (size_t i = 0; i < packages.size(); ++i) {
+            if (stop()) return res;
+            if (!packages[i]) continue;
+            auto fp = read_package(*packages[i], eda.GetUnits().empty() ? manifest.source_units : eda.GetUnits());
+            fp.header.definition_id = step_id;
+            fp.header.source = {fingerprint, source_file(const_cast<odb::EdaDataFile&>(eda).GetPath()),
+                                db::RecordCategory::EdaData, static_cast<int64_t>(i), -1, -1};
+            package_ids[i] = builder.add(db::EntityPayload{std::move(fp)});
+        }
+
         // 层 + 特征 + 器件
         std::unordered_map<std::string, std::vector<db::EntityRef>> features_by_layer;
         bool machining_complete = true;
@@ -1338,6 +1416,8 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
             // components
             const auto& component_file = layer_ptr->GetComponentsFile();
             const auto component_records = component_file.GetComponentRecords();
+            const auto component_units = component_file.GetUnits();
+            const auto component_factor = component_units.empty() ? factor : unit_factor(component_units);
             const bool bottom = lower_ascii(component_file.GetLayerName()).find("bot") != std::string::npos;
             for (size_t component_index = 0; component_index < component_records.size(); ++component_index) {
                 const auto& record = component_records[component_index];
@@ -1352,8 +1432,11 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                 component.refdes = record->compName;
                 component.part_name = record->partName;
                 component.package_ref = std::to_string(record->pkgRef);
+                component.layer_id = layer_id;
+                if (record->pkgRef < package_ids.size())
+                    component.footprint_id = package_ids[record->pkgRef];
                 component.footprint_name = component.part_name;
-                component.location = to_point(record->locationX, record->locationY, factor);
+                component.location = to_point(record->locationX, record->locationY, component_factor);
                 component.rotation_deg = record->rotation;
                 component.mirror = bottom;
                 component.mirror_text = record->mirror ? "M" : "N";
@@ -1393,7 +1476,10 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
                                          static_cast<int64_t>(component_index), -1, -1};
                     pin.component_id = component_id;
                     pin.name = toeprint->name;
-                    pin.location = to_point(toeprint->locationX, toeprint->locationY, factor);
+                    pin.location = to_point(toeprint->locationX, toeprint->locationY, component_factor);
+                    pin.package_pin_index = toeprint->pinNumber;
+                    pin.rotation_deg = toeprint->rotation;
+                    pin.mirror = toeprint->mirror;
                     const auto pin_id = builder.add(db::EntityPayload{std::move(pin)});
                     if (!pin_id.valid())
                         continue;
@@ -1484,7 +1570,6 @@ ImportResult import_odb_directory(db::PcbDocument& doc,
         }
 
         // EDA networks
-        const auto& eda = step_ptr->GetEdaDataFile();
         const auto eda_layers = eda.GetLayerNames();
         for (const auto& record : eda.GetNetRecords()) {
             if (!record)

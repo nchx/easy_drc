@@ -294,7 +294,7 @@ Q_SIGNALS:
     QString activeLayer_;
     QString unit_ = QStringLiteral("mm");
     bool linked_ = true;
-    int pickMask_ = 15;
+    int pickMask_ = 15 | 32; // CAM geometry and read-only component placements
     int pickedPolarity_ = -1; // 0 positive, 1 negative, -1 mixed or not applicable
     int pickedKind_ = 0;
     QString pickedLayer_;

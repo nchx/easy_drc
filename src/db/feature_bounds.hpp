@@ -1,6 +1,7 @@
 #pragma once
 
 #include "store.hpp"
+#include "component_geometry.hpp"
 #include <algorithm>
 
 namespace easydrc::db {
@@ -113,7 +114,9 @@ Box entity_bounds(const T& value, const Store& store) {
         return value.region.box();
     else if constexpr (std::is_same_v<T, Drill>)
         return drill_bounds(value);
-    else if constexpr (std::is_same_v<T, TextGraphic> || std::is_same_v<T, Component> || std::is_same_v<T, Pin>)
+    else if constexpr (std::is_same_v<T, Component>)
+        return component_bounds(value, store.find<FootprintDefinition>(value.footprint_id));
+    else if constexpr (std::is_same_v<T, TextGraphic> || std::is_same_v<T, Pin>)
         return Box(value.location, value.location);
     else
         return {};
@@ -129,6 +132,13 @@ Box board_feature_bounds(const View& snapshot, EntityId step) {
         if (!candidate.empty())
             box += candidate;
     };
+    if (const auto* ids = snapshot.by_type(EntityType::Component)) {
+        for (auto id : *ids) {
+            const auto* c = snapshot.template find<Component>(id);
+            if (c && c->header.definition_id == step)
+                add(component_bounds(*c, snapshot.template find<FootprintDefinition>(c->footprint_id)));
+        }
+    }
     if (const auto* refs = snapshot.by_type(EntityType::LineStroke)) {
         for (auto id : *refs) {
             const auto* line = snapshot.template find<LineStroke>(id);

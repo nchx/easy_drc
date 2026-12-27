@@ -441,6 +441,16 @@ CommitResult TransactionStore::apply(RevisionId expected, const OperationKey& ke
                         }
                     }
                 }
+                if (e.type == EntityType::FootprintDefinition) {
+                    if (const auto* users = state.indexes->footprint_users.find(e.id)) {
+                        for (auto id : *users) {
+                            const EntityRef ref{EntityType::Component, id};
+                            if (!direct.count(ref))
+                                if (auto user = store.copy_payload(id, ref.type))
+                                    indirect.emplace(ref, payload_bbox(*user, store));
+                        }
+                    }
+                }
                 if (e.type == EntityType::SymbolDefinition) {
                     if (const auto* users = state.indexes->symbol_users.find(e.id))
                         for (auto ref : *users)
@@ -489,6 +499,11 @@ CommitResult TransactionStore::apply(RevisionId expected, const OperationKey& ke
                 if (auto user = store.copy_payload(ref.id, ref.type)) {
                     const auto after = payload_bbox(*user, store);
                     index_changes.spatial(state.indexes->spatial, before, after, ref);
+                    if (const auto* c = std::get_if<Component>(&*user)) {
+                        changes.dependent_geometry.push_back({ref, c->header.definition_id, c->layer_id, before, after});
+                        changes.affected_definitions.push_back(c->header.definition_id);
+                        continue;
+                    }
                     const auto* header = feature_header(*user);
                     changes.dependent_geometry.push_back({ref, header->definition_id, header->layer_id, before, after});
                     changes.affected_definitions.push_back(header->definition_id);

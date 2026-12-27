@@ -47,6 +47,7 @@ void Canvas::bind(std::shared_ptr<db::PcbDocument> doc, db::EntityId step, std::
     if (source_ && source_->objects.size() >= 512)
         QThreadPool::globalInstance()->start([retired=std::move(source_)] {});
     source_ = {};
+    componentOverlay_ = updateComponentOverlay(*this, componentOverlay_, nullptr, false);
     pending_ = {};
     rebuild_ = true;
     boardCenter_ = {};
@@ -68,6 +69,9 @@ void Canvas::bind(std::shared_ptr<db::PcbDocument> doc, db::EntityId step, std::
                             db::has_impact(change.impact, db::ChangeImpact::Board))
                             self->changed_.insert(change.ref);
                         self->rebuild_ |= change.ref.type == db::EntityType::StepDefinition ||
+                                          change.ref.type == db::EntityType::Component ||
+                                          change.ref.type == db::EntityType::Pin ||
+                                          change.ref.type == db::EntityType::FootprintDefinition ||
                                           change.ref.type == db::EntityType::StepInstance ||
                                           change.ref.type == db::EntityType::LayerDefinition ||
                                           (change.ref.type == db::EntityType::Surface &&
@@ -164,9 +168,10 @@ void Canvas::collect() {
             const auto* named = view.by_layer(step_,layer_);
             const auto id = view.layer_id(layer_);
             const auto* indexed = view.by_layer(step_,id);
+            const auto* components = view.components_by_layer(step_,id);
             const auto* children = view.instances_of(step_);
             if ((named && named->size()>=512) || (indexed && indexed->size()>=512) ||
-                (children && !children->empty())) {
+                (components && components->size()>=512) || (children && !children->empty())) {
                 rebuild_ = true;
                 if (const auto* definition=view.find<db::LayerDefinition>(id))
                     refreshFilm(definition->polarity==db::Polarity::Negative);
@@ -194,6 +199,7 @@ void Canvas::publish(LayerInput input, db::Box box, bool full) {
     prepared_.reset();
     if (full) {
         source_ = std::make_shared<LayerInput>(std::move(input));
+        componentOverlay_ = updateComponentOverlay(*this, componentOverlay_, source_.get(), false);
         pending_ = {};
         pendingChanges_.clear();
         ++sourceEpoch_;
@@ -266,6 +272,7 @@ void Canvas::zoomCentered(double factor) {
 void Canvas::showSelection(std::shared_ptr<LayerInput> input) {
     if (source_ == input) return;
     source_ = std::move(input);
+    componentOverlay_ = updateComponentOverlay(*this, componentOverlay_, source_.get(), true);
     ++sourceEpoch_;
     update();
 }

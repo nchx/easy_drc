@@ -67,6 +67,8 @@ QVariantMap ProjectSession::camCenterArc(QPointF center, QPointF start, QPointF 
 
 QVariantMap ProjectSession::camSelection() const {
     if (!documentOpen() || !picked_ || pickedNet_.valid()) return {{"error", "请先选择可编辑的图形。"}};
+    // Component overlays deliberately have no editable CAM objects.
+    if (!picked_->components.empty()) return {{"error", "器件只读，可查看放置和封装信息。"}};
     if (!picked_->selectedPath.empty()) return {{"error", "请切换到子板 Step 后编辑，修改会应用到它的所有实例。"}};
     const auto& [ref, value] = *picked_->objects.begin();
     const auto snapshot = view();

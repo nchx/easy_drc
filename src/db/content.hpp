@@ -131,10 +131,11 @@ struct Content {
     void put(const Component& v) {
         fields(v.header, v.refdes, v.package_ref, v.part_name, v.part_number, v.bom_internal_part_number,
                v.footprint_name, v.device_name, v.legacy_footprint_name, v.mirror_text, v.properties, v.mirror,
-               v.location, v.rotation_deg);
+               v.location, v.rotation_deg, v.layer_id, v.footprint_id);
     }
     void put(const Pin& v) {
-        fields(v.header, v.component_id, v.name, v.net, v.location, v.net_known);
+        fields(v.header, v.component_id, v.name, v.net, v.location, v.net_known,
+               v.package_pin_index, v.rotation_deg, v.mirror);
     }
     void put(const SpatialConstraint& v) {
         fields(v.header, v.kind, v.region, v.height_mm, v.applies_to, v.z_min_mm, v.z_max_mm, v.model_asset_id, v.provenance);
@@ -156,8 +157,10 @@ struct Content {
         fields(v.header, v.name, v.units, v.exposures, v.decode_ok, v.diagnostic,
                v.shape, v.width_mm, v.height_mm);
     }
+    void put(const FootprintPin& v) { fields(v.name, v.center, v.outlines); }
     void put(const FootprintDefinition& v) {
-        fields(v.header, v.name, v.units, v.pads);
+        fields(v.header, v.name, v.units, v.pads, v.pitch_mm, v.declared_bounds,
+               v.outlines, v.pins, v.geometry_complete);
     }
     void put(const PlacementRef& v) {
         fields(v.instance, v.ix, v.iy);

@@ -14,6 +14,7 @@ using db::EntityType;
 using view::Kind;
 constexpr int allGeometry = 15;
 constexpr int netMask = 16;
+constexpr int componentMask = 32;
 
 int camKind(EntityType type) {
     switch (type) {
@@ -121,7 +122,7 @@ double distanceTo(const view::LayerInput& input, QPointF world) {
 } // namespace
 
 void ProjectSession::setPickMask(int mask) {
-    mask &= allGeometry | netMask;
+    mask &= allGeometry | netMask | componentMask;
     if (mask == pickMask_) return;
     pickMask_ = mask;
     if ((mask & pickedKind_) != pickedKind_) clearPicked();
@@ -220,12 +221,17 @@ void ProjectSession::pickImpl(QPointF world, double zoom, bool mirrored, bool ed
     if (!documentOpen() || !pickMask_ || !(zoom > 0)) return clearPicked();
     const auto snapshot = view();
     const double tolerance = 3. / zoom;
-    std::map<std::string, int> visible;
-    for (int n = 0; n < layers_.rowCount(); ++n)
-        if (editing ? layers_.editable(n) : layers_.data(layers_.index(n), LayerListModel::VisibleRole).toBool())
-            visible[layers_.nameAt(n).toStdString()] = mirrored ? -n : n;
+    std::map<std::string, int> visible, componentLayers;
+    for (int n = 0; n < layers_.rowCount(); ++n) {
+        if (!layers_.data(layers_.index(n), LayerListModel::VisibleRole).toBool()) continue;
+        const auto name = layers_.nameAt(n).toStdString();
+        if (!editing || layers_.editable(n)) visible[name] = mirrored ? -n : n;
+        if ((pickMask_ & componentMask) &&
+            layers_.data(layers_.index(n), LayerListModel::TypeRole).toString() == QStringLiteral("COMPONENT"))
+            componentLayers[name] = mirrored ? -n : n;
+    }
 
-    if (visible.empty()) return clearPicked();
+    if (visible.empty() && componentLayers.empty()) return clearPicked();
     const int geometryMask = pickMask_ & allGeometry;
     const bool smallestFirst = geometryMask == allGeometry;
     const bool expandNet = !editing && !smallestFirst && (pickMask_ & netMask);
@@ -246,9 +252,34 @@ void ProjectSession::pickImpl(QPointF world, double zoom, bool mirrored, bool ed
                     candidates.push_back({edit.target_type, edit.target});
 
         for (auto ref : candidates) {
+            if (ref.type == EntityType::Component && !componentLayers.empty()) {
+                const auto* c = snapshot.find<db::Component>(ref.id);
+                if (!c || c->header.definition_id != step) continue;
+                const auto* layer = snapshot.find<db::LayerDefinition>(c->layer_id);
+                if (!layer || layer->matrix_type != db::LayerType::Component) continue;
+                const auto it = componentLayers.find(layer->name);
+                if (it == componentLayers.end()) continue;
+                auto drawing = view::componentDrawing(snapshot, *c, path);
+                const double distance = drawing.distance(world, tolerance);
+                if (distance > tolerance) continue;
+                const auto bounds = db::entity_bounds(*c, snapshot.store());
+                const double area = double(bounds.width()) * bounds.height();
+                const auto rank = std::make_tuple(distance, expandNet ? 2 : 0, smallestFirst ? area : 0.,
+                                                  it->second, area, -double(ref.id.slot));
+                if (winner && rank >= best) continue;
+                best = rank;
+                winnerNet = {};
+                winner = std::make_shared<view::LayerInput>();
+                winner->root = step_;
+                winner->selectedPath = path;
+                for (const auto& cell : path)
+                    winner->steps.emplace(cell.instance, *snapshot.find<db::StepInstance>(cell.instance));
+                winner->components.push_back(std::move(drawing));
+                continue;
+            }
             const int kind = camKind(ref.type);
             visitArtwork(snapshot, ref, [&](const auto* feature) {
-                if (!feature || (!expandNet && !(geometryMask & kind))) return;
+                if ((editing && !path.empty()) || !feature || (!expandNet && !(geometryMask & kind))) return;
                 if constexpr (std::is_same_v<std::decay_t<decltype(*feature)>, db::Surface>)
                     if (editing && feature->role != db::SurfaceRole::Artwork) return;
                 const auto& h = feature->header;
@@ -311,7 +342,7 @@ void ProjectSession::pickImpl(QPointF world, double zoom, bool mirrored, bool ed
                 }
             });
         }
-        if (editing) return;
+        if (editing && componentLayers.empty()) return;
         if (const auto* children = snapshot.instances_of(step)) {
             for (auto id : *children) {
                 const auto* s = snapshot.find<db::StepInstance>(id);
@@ -330,6 +361,20 @@ void ProjectSession::pickImpl(QPointF world, double zoom, bool mirrored, bool ed
         }
     };
     visit(step_, world);
+    if (winner && !winner->components.empty()) {
+        const auto id = winner->components.front().id;
+        if (mode == 1 && picked_ && !picked_->components.empty() && picked_->components.front().id == id &&
+            picked_->selectedPath == winner->selectedPath) return clearPicked();
+        const auto* component = snapshot.find<db::Component>(id);
+        pickedLayer_ = QString::fromStdString(snapshot.find<db::LayerDefinition>(component->layer_id)->name);
+        pickedKind_ = componentMask;
+        pickedPolarity_ = -1;
+        pickedNet_ = {};
+        pickedNetProperties_.clear();
+        picked_ = std::move(winner);
+        Q_EMIT pickedChanged();
+        return;
+    }
     if (editing && winner) return selectCamRefs(snapshot, {winner->objects.begin()->first}, mode);
     if (!winner && mode) return;
     if (!winner) return clearPicked();
@@ -347,7 +392,7 @@ void ProjectSession::pickImpl(QPointF world, double zoom, bool mirrored, bool ed
 }
 
 int ProjectSession::pickedCount() const {
-    return !picked_ ? 0 : pickedNet_.valid() ? 1 : int(picked_->objects.size());
+    return !picked_ ? 0 : pickedNet_.valid() ? 1 : int(picked_->objects.size() + picked_->components.size());
 }
 
 namespace {
@@ -481,19 +526,49 @@ QVariantList ProjectSession::objectProperties() const {
         }
         return rows;
     }
-    const auto& [ref, value] = *picked_->objects.begin();
-    const auto* header = db::feature_header(value);
     const auto unit = DisplayUnit::fromName(unit_);
     auto add = [&](QString key, QString text) {
         rows.append(QVariantMap{{"key", key}, {"value", text}});
     };
     auto number = [](double v) { return QString::number(v, 'g', 13); };
     auto length = [&](double mm) { return unit.camLengthText(unit.fromMillimeters(mm)) + " " + unit.name; };
+    const auto ref = picked_->components.empty() ? picked_->objects.begin()->first
+        : db::EntityRef{EntityType::Component, picked_->components.front().id};
     auto point = [&](db::Point local) {
         const auto p = db::transform_path(picked_->selectedPath, local, ref,
             [&](db::EntityId id) { return &picked_->steps.at(id); });
         return unit.camLengthText(unit.length(p.x())) + ", " + unit.camLengthText(unit.length(p.y())) + " " + unit.name;
     };
+    if (ref.type == EntityType::Component) {
+        if (!documentOpen()) return rows;
+        const auto snapshot = view();
+        const auto* c = snapshot.find<db::Component>(ref.id);
+        if (!c) return rows;
+        const auto* fp = snapshot.footprint_for_component(*c);
+        add("类型", "器件");
+        add("位号", QString::fromStdString(c->refdes));
+        add("图层", pickedLayer_);
+        add("放置面", c->mirror ? "底面" : "顶面");
+        add("位置", point(c->location));
+        add("局部旋转", number(c->rotation_deg) + "°");
+        add("镜像", QString::fromStdString(c->mirror_text));
+        add("器件名", QString::fromStdString(c->part_name));
+        add("封装", QString::fromStdString(fp ? fp->name : c->footprint_name));
+        add("封装引用", QString::fromStdString(c->package_ref));
+        add("引脚数", QString::number(snapshot.pins_for_component(ref.id).size()));
+        if (!fp || !fp->geometry_complete) add("封装几何", fp ? "轮廓不完整" : "未匹配");
+        for (const auto& prop : c->properties) {
+            const auto key = QString::fromStdString(prop.name);
+            const auto lower = key.toLower();
+            if (prop.value.empty() || (lower == "footprint" && prop.value == (fp ? fp->name : c->footprint_name)) ||
+                (lower == "designator" && prop.value == c->refdes) || (lower == "device" && prop.value == c->part_name))
+                continue;
+            add(key, QString::fromStdString(prop.value));
+        }
+        return rows;
+    }
+    const auto& value = picked_->objects.begin()->second;
+    const auto* header = db::feature_header(value);
     add("类型", pickedKind_ == 1 ? "直线" : pickedKind_ == 2 ? "圆弧" : pickedKind_ == 4 ? "焊盘" : "面域");
     add("图层", pickedLayer_);
     if (header->net) add("网络", QString::fromStdString(*header->net));

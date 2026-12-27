@@ -6,6 +6,8 @@ add_library(pcb_render STATIC
     board_surface.hpp
     canvas.cpp
     canvas.hpp
+    component_drawing.cpp
+    component_drawing.hpp
     layer_cache.cpp
     surface_compiler.cpp
     mesh_blocks.cpp
