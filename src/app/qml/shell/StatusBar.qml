@@ -5,6 +5,7 @@ Rectangle {
     id: root
 
     required property ProjectWorkspace workspace
+    property var cam: null
     readonly property ProjectSession session: workspace.currentSession
     readonly property string activeViewKind: workspace.activeDocumentViewKind
     readonly property var activeView: {
@@ -39,7 +40,7 @@ Rectangle {
         objectName: "documentStatus"
         anchors.left: parent.left
         anchors.leftMargin: 8
-        anchors.right: zoomLabel.left
+        anchors.right: pointerPosition.left
         anchors.rightMargin: 12
         anchors.verticalCenter: parent.verticalCenter
         text: {
@@ -85,17 +86,30 @@ Rectangle {
                 }
                 return text;
             }
+            if (root.cam && root.cam.visible && (root.cam.message || root.cam.tool !== "browse"))
+                return (root.session.pickedCount ? "已选 " + root.session.pickedCount + " 项    " : "") + root.cam.hint;
             let text = root.session.stepName + "  ·  " + root.session.visibleObjectCount + " 个对象";
             if (root.session.missingObjectCount > 0)
                 text += "  ·  " + root.session.missingObjectCount + " 个显示缺失";
             return text;
         }
-        color: Theme.statusText
+        color: root.cam && root.cam.message ? Theme.dfmRed : Theme.statusText
         font.family: Theme.fontFamily
         font.pixelSize: Theme.fontSmall
         elide: Text.ElideRight
     }
 
+    Text {
+        id: pointerPosition
+        objectName: "camCoordinates"
+        anchors.right: zoomLabel.left
+        anchors.rightMargin: 20
+        anchors.verticalCenter: parent.verticalCenter
+        text: root.cam && root.cam.visible ? root.cam.coordinates : ""
+        color: Theme.accent
+        font.family: Theme.numberFont
+        font.pixelSize: Theme.fontCaption
+    }
     Text {
         id: zoomLabel
         objectName: "documentZoom"

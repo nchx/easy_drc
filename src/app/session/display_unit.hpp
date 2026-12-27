@@ -42,6 +42,21 @@ struct DisplayUnit {
     double fromMillimeters(double value) const { return length(value * dbuPerMillimeter); }
     double scaleFromMillimeters(double value) const { return value * dbuPerUnit / dbuPerMillimeter; }
 
+    // Short fixed-point display, with enough places to round-trip a 2 nm grid point.
+    int camLengthDecimals() const {
+        return name == "inch" ? 8 : name == "mil" ? 5 : name == "dbu" ? 0 : 6;
+    }
+
+    QString camLengthText(double displayed) const {
+        const int places = camLengthDecimals();
+        auto result = QString::number(displayed, 'f', places);
+        if (places) {
+            while (result.endsWith('0')) result.chop(1);
+            if (result.endsWith('.')) result.chop(1);
+        }
+        return result == "-0" ? QStringLiteral("0") : result;
+    }
+
     std::optional<double> numericToDbu(double value) const {
         if (!std::isfinite(value))
             return {};

@@ -1,6 +1,7 @@
 #include "project_session.hpp"
 #include "canvas.hpp"
 #include "db/feature_bounds.hpp"
+#include "dfm/ops/geometry.hpp"
 
 #include <dbPolygonTools.h>
 #include <QTransform>
@@ -14,15 +15,32 @@ using view::Kind;
 constexpr int allGeometry = 15;
 constexpr int netMask = 16;
 
-const db::FeatureHeader* artworkHeader(const db::ReadView& snapshot, db::EntityRef ref) {
-    auto header = [](const auto* item) { return item ? &item->header : nullptr; };
-    switch (ref.type) {
-    case EntityType::LineStroke: return header(snapshot.find<db::LineStroke>(ref.id));
-    case EntityType::ArcStroke: return header(snapshot.find<db::ArcStroke>(ref.id));
-    case EntityType::Flash: return header(snapshot.find<db::Flash>(ref.id));
-    case EntityType::Surface: return header(snapshot.find<db::Surface>(ref.id));
-    default: return nullptr;
+int camKind(EntityType type) {
+    switch (type) {
+    case EntityType::LineStroke: return 1;
+    case EntityType::ArcStroke: return 2;
+    case EntityType::Flash: return 4;
+    case EntityType::Surface: return 8;
+    default: return 0;
     }
+}
+
+// Read directly from the snapshot. Box selection only needs the bounds of each candidate.
+template<class Visitor>
+void visitArtwork(const db::ReadView& snapshot, db::EntityRef ref, Visitor visit) {
+    switch (ref.type) {
+    case EntityType::LineStroke: visit(snapshot.find<db::LineStroke>(ref.id)); break;
+    case EntityType::ArcStroke: visit(snapshot.find<db::ArcStroke>(ref.id)); break;
+    case EntityType::Flash: visit(snapshot.find<db::Flash>(ref.id)); break;
+    case EntityType::Surface: visit(snapshot.find<db::Surface>(ref.id)); break;
+    default: break;
+    }
+}
+
+const db::FeatureHeader* artworkHeader(const db::ReadView& snapshot, db::EntityRef ref) {
+    const db::FeatureHeader* header = nullptr;
+    visitArtwork(snapshot, ref, [&](const auto* item) { if (item) header = &item->header; });
+    return header;
 }
 
 const db::NetIntent* namedNet(const db::ReadView& snapshot, db::EntityId step, const std::string& name) {
@@ -106,7 +124,7 @@ void ProjectSession::setPickMask(int mask) {
     mask &= allGeometry | netMask;
     if (mask == pickMask_) return;
     pickMask_ = mask;
-    if (!(mask & pickedKind_)) clearPicked();
+    if ((mask & pickedKind_) != pickedKind_) clearPicked();
     Q_EMIT pickMaskChanged();
 }
 
@@ -186,23 +204,31 @@ void ProjectSession::refreshPickedNet(const db::ReadView& snapshot) {
 
 void ProjectSession::updateHighlight(QObject* canvas) {
     if (auto* overlay = qobject_cast<view::Canvas*>(canvas))
-        overlay->showSelection(picked_);
+        overlay->showSelection(camPreview_ ? camPreview_ : picked_);
 }
 
 void ProjectSession::pickObject(QPointF world, double zoom, bool mirrored) {
-    if (!document_ || !pickMask_ || !(zoom > 0)) return clearPicked();
-    if (document_->state() != db::DocumentAccess::State::Open) return clearPicked();
+    pickImpl(world, zoom, mirrored, false, 0);
+}
+
+void ProjectSession::camPick(QPointF world, double zoom, bool mirrored, int mode) {
+    if (pickMask_ == netMask) return pickObject(world, zoom, mirrored);
+    pickImpl(world, zoom, mirrored, true, mode);
+}
+
+void ProjectSession::pickImpl(QPointF world, double zoom, bool mirrored, bool editing, int mode) {
+    if (!documentOpen() || !pickMask_ || !(zoom > 0)) return clearPicked();
     const auto snapshot = view();
     const double tolerance = 3. / zoom;
     std::map<std::string, int> visible;
     for (int n = 0; n < layers_.rowCount(); ++n)
-        if (layers_.data(layers_.index(n), LayerListModel::VisibleRole).toBool())
+        if (editing ? layers_.editable(n) : layers_.data(layers_.index(n), LayerListModel::VisibleRole).toBool())
             visible[layers_.nameAt(n).toStdString()] = mirrored ? -n : n;
 
     if (visible.empty()) return clearPicked();
     const int geometryMask = pickMask_ & allGeometry;
     const bool smallestFirst = geometryMask == allGeometry;
-    const bool expandNet = !smallestFirst && (pickMask_ & netMask);
+    const bool expandNet = !editing && !smallestFirst && (pickMask_ & netMask);
     db::EntityId winnerNet;
     std::shared_ptr<view::LayerInput> winner;
     std::tuple<double, int, double, int, double, double> best;
@@ -220,8 +246,11 @@ void ProjectSession::pickObject(QPointF world, double zoom, bool mirrored) {
                     candidates.push_back({edit.target_type, edit.target});
 
         for (auto ref : candidates) {
-            auto test = [&](const auto* feature, int kind) {
+            const int kind = camKind(ref.type);
+            visitArtwork(snapshot, ref, [&](const auto* feature) {
                 if (!feature || (!expandNet && !(geometryMask & kind))) return;
+                if constexpr (std::is_same_v<std::decay_t<decltype(*feature)>, db::Surface>)
+                    if (editing && feature->role != db::SurfaceRole::Artwork) return;
                 const auto& h = feature->header;
                 if (h.definition_id != step) return;
                 const auto* layer = snapshot.find<db::LayerDefinition>(h.layer_id);
@@ -276,17 +305,13 @@ void ProjectSession::pickObject(QPointF world, double zoom, bool mirrored) {
                 if (net) header->net = net->net_name;
                 winnerNet = expandNet && net ? net->header.id : db::EntityId{};
                 winner = std::make_shared<view::LayerInput>(std::move(input));
-                pickedLayer_ = QString::fromStdString(name);
-                pickedKind_ = kind;
-            };
-            switch (ref.type) {
-            case EntityType::LineStroke: test(snapshot.find<db::LineStroke>(ref.id), 1); break;
-            case EntityType::ArcStroke: test(snapshot.find<db::ArcStroke>(ref.id), 2); break;
-            case EntityType::Flash: test(snapshot.find<db::Flash>(ref.id), 4); break;
-            case EntityType::Surface: test(snapshot.find<db::Surface>(ref.id), 8); break;
-            default: break;
-            }
+                if (!editing) {
+                    pickedLayer_ = QString::fromStdString(name);
+                    pickedKind_ = kind;
+                }
+            });
         }
+        if (editing) return;
         if (const auto* children = snapshot.instances_of(step)) {
             for (auto id : *children) {
                 const auto* s = snapshot.find<db::StepInstance>(id);
@@ -305,6 +330,8 @@ void ProjectSession::pickObject(QPointF world, double zoom, bool mirrored) {
         }
     };
     visit(step_, world);
+    if (editing && winner) return selectCamRefs(snapshot, {winner->objects.begin()->first}, mode);
+    if (!winner && mode) return;
     if (!winner) return clearPicked();
     pickedNet_ = winnerNet;
     pickedNetProperties_.clear();
@@ -313,9 +340,130 @@ void ProjectSession::pickObject(QPointF world, double zoom, bool mirrored) {
         picked_ = std::move(winner);
         return refreshPickedNet(snapshot);
     }
-    pickedNegative_ = db::feature_header(winner->objects.begin()->second)->polarity == db::Polarity::Negative;
+    pickedPolarity_ = db::feature_header(winner->objects.begin()->second)->polarity == db::Polarity::Negative;
     db::feature_header(winner->objects.begin()->second)->polarity = db::Polarity::Positive;
     picked_ = std::move(winner);
+    Q_EMIT pickedChanged();
+}
+
+int ProjectSession::pickedCount() const {
+    return !picked_ ? 0 : pickedNet_.valid() ? 1 : int(picked_->objects.size());
+}
+
+namespace {
+bool drawable(const db::ReadView& v, db::EntityRef ref) {
+    if (ref.type == EntityType::Surface) {
+        const auto* s = v.find<db::Surface>(ref.id);
+        return s && s->role == db::SurfaceRole::Artwork && !s->bbox().empty();
+    }
+    if (ref.type == EntityType::Flash) {
+        const auto* p = v.find<db::Flash>(ref.id);
+        const auto* s = p ? v.find<db::SymbolDefinition>(p->symbol_id) : nullptr;
+        return s && s->decode_ok && !s->zero_aperture() && p->scale > 0;
+    }
+    auto stroke = [&](const auto* item) {
+        if (!item) return false;
+        const auto* s = v.find<db::SymbolDefinition>(item->symbol_id);
+        return db::circular_width(item->width_mm, s) > 0 ||
+               (s && s->decode_ok && s->shape != db::SymbolDefinition::Shape::Circle);
+    };
+    if (ref.type == EntityType::LineStroke) return stroke(v.find<db::LineStroke>(ref.id));
+    return ref.type == EntityType::ArcStroke && stroke(v.find<db::ArcStroke>(ref.id));
+}
+}
+
+void ProjectSession::camSelectAll() {
+    if (!documentOpen()) return;
+    const auto snapshot = view();
+    std::set<db::EntityRef> refs;
+    for (int row = 0; row < layers_.rowCount(); ++row) {
+        if (!layers_.editable(row)) continue;
+        const auto id = snapshot.layer_id(layers_.nameAt(row).toStdString());
+        if (const auto* objects = snapshot.by_layer(step_, id))
+            for (auto ref : *objects) if (camKind(ref.type) & pickMask_) refs.insert(ref);
+    }
+    selectCamRefs(snapshot, std::move(refs), 0);
+}
+
+void ProjectSession::camBox(QPointF first, QPointF last, int mode, bool crossing) {
+    if (!documentOpen()) return;
+    const auto snapshot = view();
+    auto point = [](QPointF p) {
+        return db::Point(db::rounded_coord(p.x() * db::kUnitsPerMm), db::rounded_coord(p.y() * db::kUnitsPerMm));
+    };
+    const db::Box box(point(first), point(last));
+    std::set<db::LayerId> allowed;
+    for (int i = 0; i < layers_.rowCount(); ++i)
+        if (layers_.editable(i)) allowed.insert(snapshot.layer_id(layers_.nameAt(i).toStdString()));
+    const ::db::Region window(box);
+    std::set<db::EntityRef> refs;
+    for (auto ref : snapshot.query_bbox(box)) {
+        if (!(camKind(ref.type) & pickMask_)) continue;
+        db::Box bounds;
+        visitArtwork(snapshot, ref, [&](const auto* feature) {
+            if (feature && feature->header.definition_id == step_ && allowed.count(feature->header.layer_id))
+                bounds = db::entity_bounds(*feature, snapshot.store());
+        });
+        if (bounds.empty() || !bounds.touches(box)) continue;
+        if (bounds.left() >= box.left() && bounds.right() <= box.right() &&
+            bounds.bottom() >= box.bottom() && bounds.top() <= box.top()) {
+            refs.insert(ref);
+        } else if (crossing) {
+            // A window inside a copper cutout must not select the pour.
+            try {
+                auto shape = dfm::featureShape(snapshot, ref, dfm::Job{});
+                if (!shape.select_interacting(window).empty()) refs.insert(ref);
+            } catch (const std::exception&) {
+                // Incomplete source apertures cannot establish an intersection.
+            }
+        }
+    }
+    selectCamRefs(snapshot, std::move(refs), mode);
+}
+
+void ProjectSession::selectCamRefs(const db::ReadView& snapshot, std::set<db::EntityRef> refs, int mode) {
+    // 0 replaces, 1 toggles (Ctrl), 2 extends (Shift).
+    if (mode && picked_ && !pickedNet_.valid() && picked_->selectedPath.empty()) {
+        for (const auto& [ref, value] : picked_->objects)
+            if (!refs.insert(ref).second && mode == 1) refs.erase(ref);
+    }
+    std::map<db::LayerId, std::string> editable;
+    for (int row = 0; row < layers_.rowCount(); ++row) {
+        if (!layers_.editable(row)) continue;
+        const auto name = layers_.nameAt(row).toStdString();
+        editable.emplace(snapshot.layer_id(name), name);
+    }
+    std::map<std::string, std::set<db::EntityRef>> groups;
+    for (auto ref : refs) {
+        const auto* h = artworkHeader(snapshot, ref);
+        if (!h || h->definition_id != step_) continue;
+        const auto layer = editable.find(h->layer_id);
+        if (layer != editable.end() && drawable(snapshot, ref)) groups[layer->second].insert(ref);
+    }
+    auto overlay = std::make_shared<view::LayerInput>();
+    overlay->root = step_;
+    for (const auto& [name, subset] : groups) {
+        auto film = view::readLayer(snapshot, step_, name, &subset);
+        overlay->objects.merge(film.objects);
+        overlay->symbols.merge(film.symbols);
+    }
+    if (overlay->objects.empty()) return clearPicked();
+    pickedLayer_ = QString::fromStdString(groups.begin()->first);
+    pickedNet_ = {};
+    pickedNetProperties_.clear();
+    pickedKind_ = 0;
+    pickedPolarity_ = db::feature_header(overlay->objects.begin()->second)->polarity == db::Polarity::Negative;
+    for (auto& [ref, value] : overlay->objects) {
+        auto* h = db::feature_header(value);
+        pickedKind_ |= camKind(ref.type);
+        if (pickedPolarity_ != int(h->polarity == db::Polarity::Negative)) pickedPolarity_ = -1;
+        if (overlay->objects.size() == 1) {
+            *h = *artworkHeader(snapshot, ref);
+            if (const auto* net = netFor(snapshot, ref, *h)) h->net = net->net_name;
+        }
+        h->polarity = db::Polarity::Positive;
+    }
+    picked_ = std::move(overlay);
     Q_EMIT pickedChanged();
 }
 
@@ -323,18 +471,28 @@ QVariantList ProjectSession::objectProperties() const {
     QVariantList rows;
     if (!picked_) return rows;
     if (pickedNet_.valid()) return pickedNetProperties_;
+    if (pickedCount() > 1) {
+        const QStringList labels{"直线", "圆弧", "焊盘", "面域"};
+        int counts[allGeometry + 1]{};
+        for (const auto& [ref, value] : picked_->objects) ++counts[camKind(ref.type)];
+        for (int i = 0; i < labels.size(); ++i) {
+            const auto count = counts[std::size_t{1} << i];
+            if (count) rows.append(QVariantMap{{"key", labels[i]}, {"value", QString::number(count)}});
+        }
+        return rows;
+    }
     const auto& [ref, value] = *picked_->objects.begin();
     const auto* header = db::feature_header(value);
     const auto unit = DisplayUnit::fromName(unit_);
     auto add = [&](QString key, QString text) {
         rows.append(QVariantMap{{"key", key}, {"value", text}});
     };
-    auto number = [](double v) { return QString::number(v, 'g', 9); };
-    auto length = [&](double mm) { return number(unit.fromMillimeters(mm)) + " " + unit.name; };
+    auto number = [](double v) { return QString::number(v, 'g', 13); };
+    auto length = [&](double mm) { return unit.camLengthText(unit.fromMillimeters(mm)) + " " + unit.name; };
     auto point = [&](db::Point local) {
         const auto p = db::transform_path(picked_->selectedPath, local, ref,
             [&](db::EntityId id) { return &picked_->steps.at(id); });
-        return number(unit.length(p.x())) + ", " + number(unit.length(p.y())) + " " + unit.name;
+        return unit.camLengthText(unit.length(p.x())) + ", " + unit.camLengthText(unit.length(p.y())) + " " + unit.name;
     };
     add("类型", pickedKind_ == 1 ? "直线" : pickedKind_ == 2 ? "圆弧" : pickedKind_ == 4 ? "焊盘" : "面域");
     add("图层", pickedLayer_);
@@ -380,7 +538,7 @@ QVariantList ProjectSession::objectProperties() const {
         add("岛屿数", QString::number(surface->outline->islands().size()));
     }
     if (symbol) add("符号", QString::fromStdString(symbol->name));
-    add("极性", pickedNegative_ ? "负" : "正");
+    add("极性", pickedPolarity_ == 1 ? "负" : "正");
     add("对象 ID", QString::fromStdString(ref.id.to_string()));
     return rows;
 }

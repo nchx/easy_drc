@@ -3,11 +3,13 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import EasyDRC 1.0
 import "../components"
+import "../features/cam"
 
 ColumnLayout {
     id: panel
     required property ProjectSession session
     signal closeRequested()
+    signal focusCanvas()
     readonly property int mask: session ? session.pickMask : 0
     spacing: 0
 
@@ -34,7 +36,7 @@ ColumnLayout {
             anchors.fill: parent
             anchors.leftMargin: 12
             anchors.rightMargin: 8
-            Caption { text: "对象参数"; font.bold: true; Layout.fillWidth: true }
+            Caption { text: panel.session && panel.session.pickedCount > 1 ? "已选 " + panel.session.pickedCount + " 项" : "对象参数"; font.bold: true; Layout.fillWidth: true }
             TextButton {
                 visible: properties.count > 0
                 text: "清除"
@@ -56,6 +58,21 @@ ColumnLayout {
         Layout.fillHeight: true
         clip: true
         model: panel.session ? panel.session.objectProperties : []
+        header: Item {
+            width: properties.width
+            height: panel.session && panel.session.hasPickedObject ? form.implicitHeight + 8 : 0
+            CamPropertyEditor {
+                id: form
+                onFocusCanvas: panel.focusCanvas()
+                x: 12
+                width: parent.width - 24
+                session: panel.session
+            }
+        }
+        Connections {
+            target: panel.session
+            function onPickedChanged() { properties.positionViewAtBeginning(); }
+        }
         boundsBehavior: Flickable.StopAtBounds
         ScrollBar.vertical: PanelScrollBar { flickable: properties }
         delegate: Rectangle {

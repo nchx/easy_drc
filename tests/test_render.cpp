@@ -63,6 +63,7 @@
 #include <fstream>
 #include <iterator>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -1444,6 +1445,8 @@ TEST(Render, ObjectPickingFiltersGeometryAndIsolatesPanelOccurrences) {
     EXPECT_TRUE(pick(8, {15, 5})); // island
     EXPECT_FALSE(pick(4, {33.45, 2.45})); // bbox corner outside round flash
     ASSERT_TRUE(pick(4, {33, 2}));
+    EXPECT_TRUE(session.camSelection().contains("error"));
+    EXPECT_FALSE(session.camEdit("delete", session.camSelection()).isEmpty());
     const auto mm = session.objectProperties();
     session.setUnit("mil");
     EXPECT_NE(mm, session.objectProperties());
@@ -1454,6 +1457,691 @@ TEST(Render, ObjectPickingFiltersGeometryAndIsolatesPanelOccurrences) {
     EXPECT_TRUE(session.objectProperties().isEmpty());
     EXPECT_FALSE(pick(15, {33, 2}));
     EXPECT_EQ(revision, doc->current_revision());
+}
+
+TEST(Cam, EditGeometryHistoryAndGerber) {
+    auto doc = std::make_shared<edb::PcbDocument>();
+    ASSERT_TRUE(easydrc::io::import_odb_directory(*doc, fixture::make_f1("cam_geometry")).ok);
+    easydrc::app::ProjectSession session(doc, doc->current_root_step(), "test", "", "top");
+    const auto before = session.visibleObjectCount();
+    auto count = [&] {
+        auto* layers = session.layers();
+        return layers->data(layers->index(layers->rowOf("top")), easydrc::app::LayerListModel::CountRole).toInt();
+    };
+    auto gerber = [&] {
+        auto snapshot = doc->read();
+        std::ostringstream out;
+        easydrc::io::writeGerber(out, snapshot, snapshot.root_step(), snapshot.layer_id("top"));
+        return out.str();
+    };
+    const auto initial = count();
+    const auto fingerprint = doc->content_fingerprint();
+    QVariantMap line{{"kind", "line"}, {"x", 11}, {"y", 2}, {"x2", 13}, {"y2", 2}, {"width", 0.3}};
+    ASSERT_EQ(session.camEdit("add", line), QString());
+    EXPECT_TRUE(session.dirty());
+    EXPECT_TRUE(session.odbExportSnapshot().files().empty());
+    EXPECT_EQ(count(), initial + 1);
+    EXPECT_EQ(session.visibleObjectCount(), before + 1);
+    session.setPickMask(1);
+    session.pickObject({12, 2}, 100, true);
+    auto edit = session.camSelection();
+    ASSERT_EQ(edit.value("kind"), "line");
+    edit["width"] = 0.42;
+    edit["negative"] = true;
+    edit["y"] = edit["y2"] = 1;
+    ASSERT_EQ(session.camEdit("modify", edit), QString());
+    EXPECT_FALSE(session.hasPickedObject());
+    session.pickObject({12, 2}, 100, false);
+    EXPECT_FALSE(session.hasPickedObject());
+    session.pickObject({12, 1}, 100, false);
+    EXPECT_TRUE(session.camSelection().value("negative").toBool());
+    EXPECT_FALSE(session.camEdit("delete", edit).isEmpty()); // stale selection
+    const auto output = gerber();
+    EXPECT_NE(output.find("C,0.420000"), std::string::npos);
+    EXPECT_NE(output.find("%LPC*%"), std::string::npos);
+    EXPECT_NE(output.find("X11000000Y1000000D02"), std::string::npos);
+    ASSERT_EQ(session.camEdit("delete", session.camSelection()), QString());
+    EXPECT_EQ(count(), initial);
+    EXPECT_EQ(gerber().find("C,0.420000"), std::string::npos);
+    ASSERT_EQ(session.camEdit("undo", {}), QString());
+    EXPECT_EQ(gerber(), output);
+    EXPECT_TRUE(session.canRedo());
+    ASSERT_EQ(session.camEdit("redo", {}), QString());
+    for (int i = 0; i < 3; ++i) ASSERT_EQ(session.camEdit("undo", {}), QString());
+    EXPECT_FALSE(session.canUndo());
+    EXPECT_FALSE(session.dirty());
+    EXPECT_EQ(doc->content_fingerprint(), fingerprint);
+    session.setUnit("mil");
+    QVariantMap pad{{"kind", "pad"}, {"x", 400}, {"y", 100}, {"rotation", 0}, {"width", 40}, {"height", 20}};
+    ASSERT_EQ(session.camEdit("add", pad), QString());
+    EXPECT_FALSE(session.canRedo());
+    EXPECT_NE(gerber().find("R,1.016000X0.508000"), std::string::npos);
+    ASSERT_EQ(session.camEdit("undo", {}), QString());
+    EXPECT_EQ(doc->content_fingerprint(), fingerprint); // includes the new aperture
+}
+
+TEST(Cam, ArcApertureSurfaceAndInvalidInput) {
+    auto doc = std::make_shared<edb::PcbDocument>();
+    ASSERT_TRUE(easydrc::io::import_odb_directory(*doc, fixture::make_f1("cam_shapes")).ok);
+    easydrc::app::ProjectSession session(doc, doc->current_root_step(), "test", "", "top");
+    const auto revision = doc->current_revision();
+    QVariantMap arc{{"kind", "arc"}, {"x", 8}, {"y", 3}, {"start", 0}, {"sweep", 0}, {"radius", 1}, {"width", 0.3}};
+    EXPECT_FALSE(session.camEdit("add", arc).isEmpty());
+    arc["sweep"] = -90;
+    session.hideAllLayers();
+    EXPECT_FALSE(session.camEdit("add", arc).isEmpty());
+    session.showAllLayers();
+    EXPECT_EQ(doc->current_revision(), revision);
+    ASSERT_EQ(session.camEdit("add", arc), QString());
+    session.setPickMask(2);
+    session.pickObject({9, 3}, 100, false);
+    auto edit = session.camSelection();
+    EXPECT_DOUBLE_EQ(edit.value("sweep").toDouble(), -90);
+    edit["sweep"] = 360;
+    ASSERT_EQ(session.camEdit("modify", edit), QString());
+    session.setPickMask(4);
+    session.pickObject({3, 2}, 100, false);
+    edit = session.camSelection();
+    ASSERT_EQ(edit.value("kind"), "circle");
+    edit["width"] = 1.8;
+    ASSERT_EQ(session.camEdit("modify", edit), QString());
+    session.setPickMask(1);
+    session.pickObject({5, 5}, 100, false);
+    EXPECT_DOUBLE_EQ(session.camSelection().value("width").toDouble(), 1.0);
+    session.setPickMask(8);
+    session.pickObject({13.5, 5}, 100, false);
+    edit = session.camSelection();
+    ASSERT_EQ(edit.value("kind"), "surface");
+    edit["dx"] = -2;
+    ASSERT_EQ(session.camEdit("modify", edit), QString());
+    session.pickObject({12.25, 5}, 100, false);
+    EXPECT_FALSE(session.hasPickedObject()); // translated hole
+    session.pickObject({13, 5}, 100, false);
+    EXPECT_TRUE(session.hasPickedObject()); // translated island
+    QVariantMap rect{{"kind", "rect"}, {"x", 19}, {"y", 2}, {"x2", 17}, {"y2", 1}};
+    ASSERT_EQ(session.camEdit("add", rect), QString());
+    session.pickObject({18, 1.5}, 100, false);
+    edit = session.camSelection();
+    ASSERT_EQ(edit.value("kind"), "rect");
+    edit["x"] = "nan";
+    EXPECT_FALSE(session.camEdit("modify", edit).isEmpty());
+    edit["x"] = 9000;
+    EXPECT_FALSE(session.camEdit("modify", edit).isEmpty());
+    edit["x"] = 16;
+    EXPECT_EQ(session.camEdit("modify", edit), QString());
+}
+
+TEST(Cam, ParticipatingLayersCrossingSelectionAndBatchHistory) {
+    auto doc = std::make_shared<edb::PcbDocument>();
+    const auto root = fixture::make_f1("cam_multiple");
+    fixture::write_file(root / "steps/pcb/layers/bot/features", R"(UNITS=MM
+$2 r2000
+P 5 5 2 P 0 0;
+)");
+    ASSERT_TRUE(easydrc::io::import_odb_directory(*doc, root).ok);
+    easydrc::app::ProjectSession session(doc, doc->current_root_step(), "test", "", "top");
+    auto* model = session.layers();
+    const int bot = model->rowOf("bot");
+    session.setPickMask(4);
+    session.setLayerVisible(bot, true);
+    session.camPick({5, 5}, 200, false, 0);
+    EXPECT_EQ(session.pickedCount(), 0);
+    session.affectLayer(bot, true);
+    session.camPick({5, 5}, 200, false, 0);
+    EXPECT_EQ(session.pickedCount(), 1);
+    session.camPick({3, 2}, 200, false, 2);
+    session.camPick({3, 2}, 200, false, 2);
+    EXPECT_EQ(session.pickedCount(), 2);
+    session.camPick({5, 5}, 200, true, 1);
+    EXPECT_EQ(session.pickedCount(), 1);
+    session.camBox({1, 1}, {7, 7}, 0);
+    ASSERT_EQ(session.pickedCount(), 2);
+    const auto before = doc->content_fingerprint();
+    auto fields = session.camSelection();
+    fields["dx"] = 1.25;
+    fields["negative"] = true;
+    ASSERT_EQ(session.applyCamFields(fields), QString());
+    EXPECT_EQ(session.pickedCount(), 2);
+    ASSERT_EQ(session.camEdit("delete", session.camSelection()), QString());
+    session.camSelectAll();
+    EXPECT_EQ(session.pickedCount(), 0);
+    ASSERT_EQ(session.camEdit("undo", {}), QString());
+    session.camPick({4.25, 2}, 200, true, 0);
+    EXPECT_TRUE(session.camSelection().value("negative").toBool());
+    ASSERT_EQ(session.camEdit("undo", {}), QString());
+    EXPECT_EQ(doc->content_fingerprint(), before);
+    session.isolateLayer(model->rowOf("top"));
+    EXPECT_FALSE(model->editable(bot));
+    session.camSelectAll();
+    EXPECT_EQ(session.pickedCount(), 1);
+    session.camBox({3.1, 2.1}, {2.9, 1.9}, 0);
+    EXPECT_EQ(session.pickedCount(), 0);
+    session.camBox({3.1, 2.1}, {2.9, 1.9}, 0, true);
+    EXPECT_EQ(session.pickedCount(), 1);
+    session.setPickMask(8);
+    session.camBox({14.4, 5.1}, {14.1, 4.9}, 0, true);
+    EXPECT_EQ(session.pickedCount(), 0); // window entirely inside a cutout
+    session.camBox({14.4, 5.1}, {13.9, 4.9}, 0, true);
+    EXPECT_EQ(session.pickedCount(), 1);
+    session.activateLayer(bot);
+    EXPECT_TRUE(model->editable(bot));
+    EXPECT_EQ(session.pickedCount(), 0);
+}
+
+TEST(Cam, TrueArcsContourUnitsAndSnaps) {
+    auto doc = std::make_shared<edb::PcbDocument>();
+    ASSERT_TRUE(easydrc::io::import_odb_directory(*doc, fixture::make_f1("cam_arcs")).ok);
+    easydrc::app::ProjectSession session(doc, doc->current_root_step(), "test", "", "top");
+    EXPECT_EQ(session.camPoint({0.000003, -0.000003}), QPointF(0.000004, -0.000004));
+    EXPECT_EQ(session.camSnap({3.02, 2}, 200, 3, 0, {}, 0).value("point").toPointF(), QPointF(3, 2));
+    EXPECT_EQ(session.camSnap({10.01, 5}, 200, 1, 0, {}, 0).value("point").toPointF(), QPointF(10, 5));
+    EXPECT_EQ(session.camSnap({2.13, -2.13}, 100, 4, 0.1, {}, 0).value("point").toPointF(), QPointF(2.1, -2.1));
+    EXPECT_EQ(session.camSnap({2, 0.4}, 100, 0, 0, {}, 90).value("point").toPointF(), QPointF(2, 0));
+    const auto major = session.camArc({1,0}, {-1,0}, {0,1});
+    EXPECT_NEAR(major.value("sweep").toDouble(), -1.5 * edb::kPi, 1e-9);
+    EXPECT_TRUE(session.camArc({0,0}, {1,1}, {2,2}).contains("error"));
+    const QVariantMap center{{"kind", "centerArc"}, {"first", QPointF(22,3)}, {"via", QPointF(23,3)},
+                             {"end", QPointF(22,5)}, {"width", 0.2}, {"clockwise", false}};
+    ASSERT_EQ(session.camEdit("add", center), QString());
+    session.camPick({23,3}, 100, false, 0);
+    auto fields = session.camSelection();
+    EXPECT_NEAR(fields.value("sweep").toDouble(), 90., 1e-9);
+    auto endpoints = fields;
+    endpoints["x2"] = 21.;
+    endpoints["y2"] = 3.;
+    ASSERT_EQ(session.applyCamFields(endpoints), QString());
+    fields = session.camSelection();
+    EXPECT_NEAR(fields.value("sweep").toDouble(), 180., 1e-9);
+    endpoints = fields;
+    endpoints["x2"] = 20.;
+    EXPECT_FALSE(session.applyCamFields(endpoints).isEmpty());
+    const auto fingerprint = doc->content_fingerprint();
+    session.setUnit("inch");
+    EXPECT_NEAR(session.camSelection().value("radius").toDouble(), 1./25.4, 1e-12);
+    EXPECT_FALSE(session.applyCamFields(fields).isEmpty());
+    session.setUnit("mil");
+    EXPECT_EQ(session.applyCamFields(session.camSelection()), QString());
+    EXPECT_EQ(doc->content_fingerprint(), fingerprint);
+    const QVariantList parts{QVariantMap{{"end", QPointF(26,1)}},
+                             QVariantMap{{"via", QPointF(27,2)}, {"end", QPointF(26,3)}}};
+    ASSERT_EQ(session.camEdit("add", {{"kind", "contour"}, {"first", QPointF(24,1)}, {"segments", parts}}), QString());
+    {
+        auto v = doc->read();
+        bool found = false;
+        for (auto ref : *v.by_layer(v.root_step(), "top")) {
+            if (ref.type != edb::EntityType::Surface) continue;
+            auto* s = v.find<edb::Surface>(ref.id);
+            if (s->bbox().left() != edb::round_mm_to_coord(24)) continue;
+            auto& ring = s->outline->islands().front().outer;
+            ASSERT_EQ(ring.size(), 3u);
+            EXPECT_TRUE(std::holds_alternative<edb::Arc>(ring[1]));
+            found = true;
+        }
+        EXPECT_TRUE(found);
+        std::ostringstream out;
+        easydrc::io::writeGerber(out, v, v.root_step(), v.layer_id("top"));
+        EXPECT_NE(out.str().find("G03*"), std::string::npos);
+    }
+    const QVariantList crossing{QVariantMap{{"end", QPointF(2,2)}}, QVariantMap{{"end", QPointF(2,0)}},
+                                QVariantMap{{"end", QPointF(0,2)}}};
+    EXPECT_FALSE(session.camEdit("add", {{"kind", "contour"}, {"first", QPointF(0,0)}, {"segments", crossing}}).isEmpty());
+}
+
+TEST(Cam, PresetUnitsAndBrushCapabilities) {
+    const auto root = fixture::make_f1("cam_brush");
+    fixture::write_file(root / "steps/pcb/layers/top/features", R"(UNITS=MM
+$1 r1000
+$2 rect1200x600
+L 0 5 10 5 1 P 0;
+L 0 3 10 3 2 P 0;
+)");
+    auto doc = std::make_shared<edb::PcbDocument>();
+    ASSERT_TRUE(easydrc::io::import_odb_directory(*doc, root).ok);
+    easydrc::app::ProjectSession session(doc, doc->current_root_step(), "test", "", "top");
+    EXPECT_EQ(session.camLengthDecimals(), 6);
+    EXPECT_DOUBLE_EQ(session.camPresetMm(edb::kQ_MM), edb::kQ_MM);
+    EXPECT_EQ(session.camPresetMm(edb::kQ_MM / 2), 0);
+    EXPECT_EQ(session.camPresetMm(5000), 0);
+    session.setUnit("mil");
+    EXPECT_EQ(session.camLengthDecimals(), 5);
+    EXPECT_DOUBLE_EQ(session.camPresetMm(39.37008), 1.);
+    session.setUnit("inch");
+    EXPECT_EQ(session.camLengthDecimals(), 8);
+    EXPECT_DOUBLE_EQ(session.camPresetMm(0.03937008), 1.);
+    session.setPickMask(1);
+    session.camSelectAll();
+    ASSERT_EQ(session.pickedCount(), 2);
+    auto fields = session.camSelection();
+    EXPECT_FALSE(fields.contains("width"));
+    fields["negative"] = true;
+    ASSERT_EQ(session.applyCamFields(fields), QString());
+    EXPECT_EQ(session.pickedPolarity(), 1);
+    EXPECT_EQ(session.pickedCount(), 2);
+}
+
+TEST(Cam, CenterEditPreservesRoundedArcAndSelection) {
+    auto doc = std::make_shared<edb::PcbDocument>();
+    ASSERT_TRUE(easydrc::io::import_odb_directory(*doc, fixture::make_f1("cam_center_edit")).ok);
+    easydrc::app::ProjectSession session(doc, doc->current_root_step(), "test", "", "top");
+    ASSERT_EQ(session.camEdit("add", {{"kind", "arc"}, {"x", 22}, {"y", 3}, {"radius", 1},
+                                     {"start", 0}, {"sweep", 180}, {"width", 0.2}}), QString());
+    session.camPick({23, 3}, 100, false, 0);
+    auto fields = session.camSelection();
+    ASSERT_EQ(fields.value("kind"), "arc");
+    // Rounded endpoints may differ by a DBU in radius. A translation must preserve that difference.
+    fields["x2"] = 21 - edb::kQ_MM;
+    ASSERT_EQ(session.applyCamFields(fields), QString());
+    const auto before = doc->content_fingerprint();
+    QSignalSpy selection(&session, &easydrc::app::ProjectSession::pickedChanged);
+    fields = session.camSelection();
+    fields["x"] = 23;
+    session.previewCamFields(fields);
+    EXPECT_TRUE(selection.isEmpty());
+    EXPECT_EQ(doc->content_fingerprint(), before);
+    ASSERT_EQ(session.applyCamFields(fields), QString());
+    EXPECT_EQ(selection.size(), 1);
+    EXPECT_EQ(session.pickedCount(), 1);
+    EXPECT_DOUBLE_EQ(session.camSelection().value("x2").toDouble(), 22 - edb::kQ_MM);
+    const auto moved = doc->content_fingerprint();
+    ASSERT_EQ(session.camEdit("undo", {}), QString());
+    EXPECT_EQ(doc->content_fingerprint(), before);
+    session.camPick({23, 3}, 100, false, 0);
+    selection.clear();
+    ASSERT_EQ(session.camTransform("move", {}, {1, 0}, 0), QString());
+    EXPECT_EQ(selection.size(), 1);
+    EXPECT_EQ(doc->content_fingerprint(), moved);
+}
+
+TEST(Cam, BatchTranslationMatchesDragAndRejectsMixedWidth) {
+    auto doc = std::make_shared<edb::PcbDocument>();
+    ASSERT_TRUE(easydrc::io::import_odb_directory(*doc, fixture::make_f1("cam_batch_move")).ok);
+    easydrc::app::ProjectSession session(doc, doc->current_root_step(), "test", "", "top");
+    session.camSelectAll();
+    ASSERT_EQ(session.pickedCount(), 4);
+    const auto before = doc->content_fingerprint();
+    auto fields = session.camSelection();
+    ASSERT_FALSE(fields.contains("width"));
+    fields["width"] = 0.2;
+    EXPECT_FALSE(session.applyCamFields(fields).isEmpty());
+    EXPECT_EQ(doc->content_fingerprint(), before);
+    fields.remove("width");
+    fields["dx"] = 1.25;
+    fields["dy"] = -edb::kQ_MM;
+    ASSERT_EQ(session.applyCamFields(fields), QString());
+    EXPECT_EQ(session.pickedCount(), 4);
+    const auto moved = doc->content_fingerprint();
+    EXPECT_NE(moved, before);
+    ASSERT_EQ(session.camEdit("undo", {}), QString());
+    session.camSelectAll();
+    ASSERT_EQ(session.camTransform("move", {}, {1.25, -edb::kQ_MM}, 0), QString());
+    EXPECT_EQ(doc->content_fingerprint(), moved);
+    session.closeDocument();
+    session.camSelectAll();
+    session.camBox({0, 0}, {10, 10}, 0);
+    EXPECT_FALSE(session.hasPickedObject());
+    EXPECT_EQ(session.camSnap({3.02, 2}, 200, 3, 0, {}, 0).value("kind").toInt(), 0);
+    EXPECT_FALSE(session.applyCamFields(fields).isEmpty());
+}
+
+TEST(Cam, TransformBatchKeepsSourceAndIsAtomic) {
+    auto doc = std::make_shared<edb::PcbDocument>();
+    ASSERT_TRUE(easydrc::io::import_odb_directory(*doc, fixture::make_f1("cam_transform")).ok);
+    easydrc::app::ProjectSession session(doc, doc->current_root_step(), "test", "", "top");
+    const auto before = doc->content_fingerprint();
+    auto count = session.visibleObjectCount();
+    session.camSelectAll();
+    ASSERT_EQ(session.pickedCount(), 4);
+    ASSERT_EQ(session.camTransform("copy", {0,0}, {30,0}, 0), QString());
+    EXPECT_EQ(session.visibleObjectCount(), count + 4);
+    EXPECT_EQ(session.pickedCount(), 4);
+    ASSERT_EQ(session.camTransform("move", {0,0}, {1,0}, 0), QString());
+    ASSERT_EQ(session.camTransform("mirrorX", {}, {}, 0), QString());
+    ASSERT_EQ(session.camTransform("rotate", {}, {}, 90), QString());
+    const auto moved = doc->content_fingerprint();
+    EXPECT_FALSE(session.camTransform("move", {}, {0,4290}, 0).isEmpty());
+    EXPECT_EQ(doc->content_fingerprint(), moved);
+    session.setPickMask(4);
+    session.camPick({2,34}, 200, false, 0);
+    EXPECT_EQ(session.pickedCount(), 1);
+    session.camPick({3,2}, 200, false, 2);
+    EXPECT_EQ(session.pickedCount(), 2);
+    for (int i = 0; i < 4; ++i) ASSERT_EQ(session.camEdit("undo", {}), QString());
+    EXPECT_EQ(doc->content_fingerprint(), before);
+}
+
+TEST(Cam, CanvasToolsApplyAndUndo) {
+    easydrc::app::ProjectWorkspace workspace;
+    ASSERT_TRUE(workspace.openProject(pathString(fixture::make_f1("cam_canvas"))).isEmpty());
+    auto* session = workspace.currentSession();
+    const auto initial = session->visibleObjectCount();
+    QQmlEngine engine;
+    QQmlComponent component(&engine, QUrl("qrc:/app/qml/Shell.qml"));
+    ASSERT_TRUE(QTest::qWaitFor([&] { return !component.isLoading(); }, 30000));
+    std::unique_ptr<QObject> object(component.createWithInitialProperties({{"workspace", QVariant::fromValue(&workspace)}}));
+    auto* window = qobject_cast<QQuickWindow*>(object.get());
+    ASSERT_NE(window, nullptr) << component.errorString().toStdString();
+    window->show();
+    ASSERT_TRUE(QTest::qWaitForWindowExposed(window, 5000));
+    auto click = [&](const QString& name) {
+        QQuickItem* item = nullptr;
+        if (!QTest::qWaitFor([&] {
+                item = visualItem(window->contentItem(), name);
+                return item && item->isVisible() && item->isEnabled() && item->width() > 0;
+            }, 3000)) return false;
+        // Visibility changes precede Flow layout. Click the rendered position, not the old slot.
+        item->parentItem()->ensurePolished();
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, item->mapToScene(item->boundingRect().center()).toPoint());
+        QCoreApplication::processEvents();
+        return true;
+    };
+    auto* toolbar = visualItem(window->contentItem(), "camToolbar");
+    ASSERT_TRUE(toolbar);
+    EXPECT_EQ(toolbar->property("tool").toString(), "select");
+    EXPECT_FALSE(window->findChild<QObject*>("camDialog"));
+    ASSERT_TRUE(click("camTool_circle"));
+    auto* diameter = visualItem(window->contentItem(), "camPreset_diameterMm");
+    ASSERT_NE(diameter, nullptr);
+    session->setUnit("mil");
+    QCoreApplication::processEvents();
+    EXPECT_EQ(diameter->property("text").toString(), "39.37008");
+    EXPECT_LE(diameter->property("contentWidth").toDouble() + diameter->property("leftPadding").toDouble()
+              + diameter->property("rightPadding").toDouble(), diameter->width());
+    if (qEnvironmentVariableIsSet("EASYDRC_CAM_SCREENSHOT")) {
+        QTest::qWait(150);
+        ASSERT_TRUE(window->grabWindow().save(qEnvironmentVariable("EASYDRC_CAM_SCREENSHOT") + ".mil.png"));
+    }
+    session->setUnit("inch");
+    EXPECT_EQ(diameter->property("text").toString(), "0.03937008");
+    session->setUnit("mm");
+    EXPECT_EQ(diameter->property("text").toString(), "1");
+    EXPECT_DOUBLE_EQ(toolbar->property("diameterMm").toDouble(), 1.0);
+    auto* camera = visualItem(window->contentItem(), "boardCamera");
+    ASSERT_TRUE(camera);
+    const auto center = camera->mapToScene(camera->boundingRect().center()).toPoint();
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center);
+    ASSERT_EQ(session->visibleObjectCount(), initial + 1);
+    ASSERT_TRUE(click("camTool_select"));
+    session->setPickMask(4);
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center);
+    ASSERT_TRUE(QTest::qWaitFor([&]{ return visualItem(window->contentItem(), "camField_width") != nullptr; }, 2000));
+    auto* width = visualItem(window->contentItem(), "camField_width");
+    ASSERT_TRUE(width);
+    EXPECT_FALSE(visualItem(window->contentItem(), "camApply"));
+    const auto history = session->exportDocument()->history_size();
+    QSignalSpy previews(session, &easydrc::app::ProjectSession::camPreviewChanged);
+    width->forceActiveFocus();
+    QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+    QTest::keyClick(window, Qt::Key_2);
+    ASSERT_TRUE(QTest::qWaitFor([&] { return !previews.empty(); }, 2000));
+    EXPECT_EQ(session->exportDocument()->history_size(), history);
+    EXPECT_DOUBLE_EQ(session->camSelection().value("width").toDouble(), 1.0);
+    QTest::keyClick(window, Qt::Key_Escape);
+    EXPECT_EQ(width->property("text").toString(), "1");
+    EXPECT_EQ(session->exportDocument()->history_size(), history);
+    QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+    for (auto key : {Qt::Key_1, Qt::Key_Period, Qt::Key_2, Qt::Key_5}) QTest::keyClick(window, key);
+    ASSERT_TRUE(click("camField_x"));
+    EXPECT_DOUBLE_EQ(session->camSelection().value("width").toDouble(), 1.25);
+    EXPECT_EQ(session->exportDocument()->history_size(), history + 1);
+    // Changing polarity must update the inspector and the film under the selection
+    // without an extra canvas click, even while a numeric editor has focus.
+    auto pixelAtPad = [&] {
+        auto frame = window->grabWindow();
+        return frame.pixelColor(qRound(center.x() * frame.devicePixelRatio()),
+                                qRound(center.y() * frame.devicePixelRatio()));
+    };
+    QTest::qWait(100);
+    const auto positivePixel = pixelAtPad();
+    ASSERT_TRUE(click("camNegative"));
+    EXPECT_TRUE(session->camSelection().value("negative").toBool());
+    EXPECT_TRUE(visualItem(window->contentItem(), "documentView_2d_0")->hasActiveFocus());
+    EXPECT_TRUE(visualItem(window->contentItem(), "camNegative")->property("checked").toBool());
+    EXPECT_FALSE(visualItem(window->contentItem(), "camPositive")->property("checked").toBool());
+    QTest::qWait(100);
+    EXPECT_NE(pixelAtPad(), positivePixel);
+    if (qEnvironmentVariableIsSet("EASYDRC_CAM_SCREENSHOT"))
+        ASSERT_TRUE(window->grabWindow().save(qEnvironmentVariable("EASYDRC_CAM_SCREENSHOT") + ".negative.png"));
+    ASSERT_TRUE(click("camPositive"));
+    EXPECT_FALSE(session->camSelection().value("negative").toBool());
+    QTest::qWait(100);
+    EXPECT_EQ(pixelAtPad(), positivePixel);
+    if (qEnvironmentVariableIsSet("EASYDRC_CAM_SCREENSHOT")) {
+        workspace.setActivePanel(QStringLiteral("图层"));
+        QTest::qWait(180);
+        ASSERT_TRUE(window->grabWindow().save(qEnvironmentVariable("EASYDRC_CAM_SCREENSHOT") + ".properties.png"));
+    }
+    ASSERT_TRUE(click("cam_delete"));
+    EXPECT_EQ(session->visibleObjectCount(), initial);
+    ASSERT_TRUE(click("cam_undo"));
+    EXPECT_EQ(session->visibleObjectCount(), initial + 1);
+    QTest::keyClick(window, Qt::Key_Y, Qt::ControlModifier);
+    EXPECT_EQ(session->visibleObjectCount(), initial);
+    QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+    EXPECT_EQ(session->visibleObjectCount(), initial + 1);
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center);
+    ASSERT_EQ(session->pickedCount(), 1);
+    const auto beforeMove = session->exportDocument()->content_fingerprint();
+    const auto moveHistory = session->exportDocument()->history_size();
+    const auto destination = center + QPoint(100, 30);
+    // The same gesture from the selected pad is a containment box in Select.
+    QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, center);
+    QTest::mouseMove(window, destination, 10);
+    QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, destination);
+    EXPECT_EQ(session->pickedCount(), 0);
+    EXPECT_EQ(session->exportDocument()->content_fingerprint(), beforeMove);
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center);
+    ASSERT_TRUE(click("camTool_move"));
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center);
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, destination);
+    const auto outside = camera->mapToScene(QPointF(-10, -10)).toPoint();
+    for (const auto& end : {destination + QPoint(2, 1), outside}) {
+        QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, destination);
+        QTest::mouseMove(window, end, 10);
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, end);
+        EXPECT_EQ(toolbar->property("tool").toString(), "move");
+        EXPECT_EQ(session->pickedCount(), 1);
+    }
+    EXPECT_EQ(session->exportDocument()->history_size(), moveHistory);
+    QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, center);
+    QTest::mouseMove(window, destination, 10);
+    EXPECT_TRUE(toolbar->property("coordinates").toString().contains("ΔX"));
+    EXPECT_EQ(session->exportDocument()->content_fingerprint(), beforeMove);
+    if (qEnvironmentVariableIsSet("EASYDRC_CAM_SCREENSHOT")) {
+        QTest::qWait(150);
+        ASSERT_TRUE(window->grabWindow().save(qEnvironmentVariable("EASYDRC_CAM_SCREENSHOT") + ".move.png"));
+    }
+    QTest::keyClick(window, Qt::Key_Escape);
+    QTest::mouseMove(window, destination + QPoint(20, 20), 10);
+    QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, destination + QPoint(20, 20));
+    EXPECT_EQ(toolbar->property("tool").toString(), "select");
+    ASSERT_EQ(session->pickedCount(), 1);
+    EXPECT_EQ(session->exportDocument()->content_fingerprint(), beforeMove);
+    QTest::keyClick(window, Qt::Key_M);
+    ASSERT_EQ(toolbar->property("tool").toString(), "move");
+    QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, center);
+    QTest::mouseMove(window, destination, 10);
+    QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, destination);
+    ASSERT_EQ(session->pickedCount(), 1);
+    EXPECT_GT(session->camSelection().value("x").toDouble(), 10.);
+    EXPECT_EQ(session->exportDocument()->history_size(), moveHistory + 1);
+    ASSERT_EQ(toolbar->property("tool").toString(), "move");
+    QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, destination);
+    QTest::mouseMove(window, center, 10);
+    QTest::mouseClick(window, Qt::RightButton, Qt::NoModifier, center);
+    QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, center);
+    EXPECT_EQ(toolbar->property("tool").toString(), "select");
+    EXPECT_EQ(session->exportDocument()->history_size(), moveHistory + 1);
+    QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+    EXPECT_EQ(session->exportDocument()->content_fingerprint(), beforeMove);
+    QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+    const auto padCount = session->pickedCount();
+    ASSERT_GT(padCount, 1);
+    ASSERT_TRUE(click("camTool_move"));
+    // A drag starting off the selection still moves the group in Move mode.
+    QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, destination);
+    QTest::mouseMove(window, center, 10);
+    QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, center);
+    EXPECT_EQ(session->pickedCount(), padCount);
+    EXPECT_NE(session->exportDocument()->content_fingerprint(), beforeMove);
+    QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+    EXPECT_EQ(session->exportDocument()->content_fingerprint(), beforeMove);
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center);
+    ASSERT_TRUE(click("camTool_copy"));
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center);
+    EXPECT_EQ(session->visibleObjectCount(), initial + 1);
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, destination);
+    EXPECT_EQ(session->visibleObjectCount(), initial + 2);
+    QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+    EXPECT_EQ(session->exportDocument()->content_fingerprint(), beforeMove);
+    session->setPickMask(8);
+    session->camPick({13.5, 5}, 200, false, 0);
+    ASSERT_EQ(session->camSelection().value("kind"), "surface");
+    ASSERT_TRUE(QTest::qWaitFor([&] { return visualItem(window->contentItem(), "camField_dx") != nullptr; }, 2000));
+    QTest::qWait(50);
+    ASSERT_TRUE(click("camField_dx"));
+    ASSERT_TRUE(visualItem(window->contentItem(), "camField_dx")->hasActiveFocus());
+    const auto beforeOffset = session->exportDocument()->history_size();
+    QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+    QTest::keyClick(window, Qt::Key_2);
+    EXPECT_EQ(visualItem(window->contentItem(), "camField_dx")->property("text").toString(), "2");
+    if (qEnvironmentVariableIsSet("EASYDRC_CAM_SCREENSHOT")) {
+        QTest::qWait(230);
+        ASSERT_TRUE(window->grabWindow().save(qEnvironmentVariable("EASYDRC_CAM_SCREENSHOT") + ".offset.png"));
+    }
+    QTest::keyClick(window, Qt::Key_Tab);
+    EXPECT_EQ(session->exportDocument()->history_size(), beforeOffset + 1);
+    auto* dy = visualItem(window->contentItem(), "camField_dy");
+    ASSERT_TRUE(dy);
+    EXPECT_TRUE(dy->hasActiveFocus()) << (window->activeFocusItem() ? window->activeFocusItem()->objectName().toStdString() : "none");
+    EXPECT_EQ(visualItem(window->contentItem(), "camField_dx")->property("text").toString(), "0");
+    QTest::keyClick(window, Qt::Key_Return);
+    EXPECT_EQ(session->exportDocument()->history_size(), beforeOffset + 1);
+    session->camPick({13.5, 5}, 200, false, 0);
+    EXPECT_FALSE(session->hasPickedObject());
+    ASSERT_TRUE(click("cam_undo"));
+    ASSERT_TRUE(click("camTool_line"));
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center - QPoint(60, 50));
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center + QPoint(60, 50));
+    EXPECT_EQ(session->visibleObjectCount(), initial + 2);
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center + QPoint(100, 0));
+    EXPECT_EQ(session->visibleObjectCount(), initial + 3);
+    QTest::mouseClick(window, Qt::RightButton, Qt::NoModifier, center);
+    EXPECT_EQ(toolbar->property("tool").toString(), "select");
+    ASSERT_TRUE(click("camTool_contour"));
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center + QPoint(-100, 40));
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center + QPoint(-50, 40));
+    QTest::keyClick(window, Qt::Key_A);
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center + QPoint(-20, 10));
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center + QPoint(-50, -20));
+    if (qEnvironmentVariableIsSet("EASYDRC_CAM_SCREENSHOT")) {
+        QTest::qWait(150);
+        ASSERT_TRUE(window->grabWindow().save(qEnvironmentVariable("EASYDRC_CAM_SCREENSHOT")));
+    }
+    QTest::keyClick(window, Qt::Key_Return);
+    EXPECT_EQ(session->visibleObjectCount(), initial + 4) << toolbar->property("message").toString().toStdString();
+    ASSERT_TRUE(click("camTool_arc"));
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center + QPoint(20, -100));
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center + QPoint(70, -120));
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center + QPoint(100, -80));
+    EXPECT_EQ(session->visibleObjectCount(), initial + 5);
+    ASSERT_TRUE(click("camTool_centerArc"));
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center + QPoint(50, 110));
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center + QPoint(20, 110));
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center + QPoint(50, 80));
+    EXPECT_EQ(session->visibleObjectCount(), initial + 6);
+    QTest::keyClick(window, Qt::Key_Escape);
+    ASSERT_EQ(toolbar->property("tool").toString(), "select");
+    session->setPickMask(15);
+    QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, center - QPoint(170, 170));
+    QTest::mouseMove(window, center + QPoint(170, 170), 10);
+    QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, center + QPoint(170, 170));
+    EXPECT_EQ(session->pickedCount(), 6);
+    QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+    EXPECT_EQ(session->pickedCount(), 10);
+    QTest::keyClick(window, Qt::Key_Escape);
+    EXPECT_FALSE(session->hasPickedObject());
+    session->setPickMask(3);
+    QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+    ASSERT_EQ(session->pickedCount(), 6);
+    ASSERT_TRUE(QTest::qWaitFor([&] { return visualItem(window->contentItem(), "camField_width") != nullptr; }, 2000));
+    ASSERT_TRUE(click("camNegative"));
+    EXPECT_TRUE(visualItem(window->contentItem(), "camNegative")->property("checked").toBool());
+    ASSERT_TRUE(click("camPositive"));
+    EXPECT_TRUE(visualItem(window->contentItem(), "camPositive")->property("checked").toBool());
+    auto* batchWidth = visualItem(window->contentItem(), "camField_width");
+    batchWidth->forceActiveFocus();
+    batchWidth->setProperty("text", "0.35");
+    QTest::keyClick(window, Qt::Key_Return);
+    ASSERT_EQ(session->pickedCount(), 6);
+    {
+        auto v = session->exportDocument()->read();
+        for (auto ref : *v.by_layer(v.root_step(), "top")) {
+            if (ref.type == edb::EntityType::LineStroke)
+                EXPECT_NEAR(v.find<edb::LineStroke>(ref.id)->width_mm, 0.35, 1e-12);
+            if (ref.type == edb::EntityType::ArcStroke)
+                EXPECT_NEAR(v.find<edb::ArcStroke>(ref.id)->width_mm, 0.35, 1e-12);
+        }
+    }
+    session->setPickMask(8);
+    ASSERT_EQ(session->camEdit("add", {{"kind", "rect"}, {"x", 15}, {"y", 4}, {"x2", 18}, {"y2", 6},
+                                       {"negative", true}}), QString());
+    session->camBox({12.5, 2.5}, {18.5, 7.5}, 0);
+    ASSERT_EQ(session->pickedCount(), 2);
+    EXPECT_EQ(session->pickedPolarity(), -1);
+    EXPECT_FALSE(session->camSelection().contains("negative"));
+    EXPECT_FALSE(window->close());
+    auto* warning = window->findChild<QObject*>("discardCamChanges");
+    ASSERT_NE(warning, nullptr);
+    EXPECT_TRUE(warning->property("visible").toBool());
+    EXPECT_TRUE(QMetaObject::invokeMethod(warning, "reject"));
+    EXPECT_TRUE(window->isVisible());
+    ASSERT_TRUE(session->hasPickedObject());
+    auto* closeProject = window->findChild<QObject*>("closeProject");
+    ASSERT_NE(closeProject, nullptr);
+    ASSERT_TRUE(QMetaObject::invokeMethod(closeProject, "trigger"));
+    ASSERT_TRUE(warning->property("visible").toBool());
+    EXPECT_EQ(workspace.projectCount(), 1);
+    ASSERT_TRUE(QMetaObject::invokeMethod(warning, "accept"));
+    EXPECT_EQ(workspace.projectCount(), 0);
+    EXPECT_FALSE(toolbar->isVisible());
+}
+
+TEST(Cam, DeleteAndUndoRestoreNetMembers) {
+    const auto root = fixture::make_f1("cam_net");
+    fixture::write_file(root / "steps/pcb/eda/data", R"(HDR cam
+UNITS=MM
+LYR top bot drill
+NET GND ;0=3,1;ID=42
+SNT TRC
+FID C 0 0
+FID C 0 2
+)");
+    auto doc = std::make_shared<edb::PcbDocument>();
+    ASSERT_TRUE(easydrc::io::import_odb_directory(*doc, root).ok);
+    easydrc::app::ProjectSession session(doc, doc->current_root_step(), "test", "", "top");
+    session.setPickMask(16);
+    session.pickObject({3, 2}, 100, false);
+    ASSERT_TRUE(session.hasPickedObject());
+    ASSERT_TRUE(session.camSelection().contains("error"));
+    session.setPickMask(4);
+    session.pickObject({3, 2}, 100, false);
+    edb::EntityRef pad;
+    edb::EntityId net;
+    {
+        auto v = doc->read();
+        for (auto ref : *v.by_layer(v.root_step(), "top"))
+            if (ref.type == edb::EntityType::Flash) pad = ref;
+        ASSERT_EQ(v.nets_for_object(pad).size(), 1u);
+        net = v.nets_for_object(pad).front().id;
+    }
+    const auto initial = doc->read().objects_for_net(net).size();
+    ASSERT_EQ(session.camEdit("delete", session.camSelection()), QString());
+    EXPECT_TRUE(doc->read().nets_for_object(pad).empty());
+    EXPECT_EQ(doc->read().objects_for_net(net).size(), initial - 1);
+    ASSERT_EQ(session.camEdit("undo", {}), QString());
+    EXPECT_EQ(doc->read().objects_for_net(net).size(), initial);
+    EXPECT_EQ(doc->read().nets_for_object(pad).size(), 1u);
+    EXPECT_FALSE(doc->dirty());
 }
 
 TEST(Render, NetworkFilterLdoCc1TraceAndPads) {

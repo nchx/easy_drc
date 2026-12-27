@@ -44,6 +44,7 @@ class TransactionStore {
         return receipts_.count(key) != 0;
     }
     size_t history_bytes() const { return history_bytes_; }
+    bool can_redo() const { return !redo_.empty(); }
     size_t history_size() const {
         return undo_.size();
     }

@@ -199,6 +199,7 @@ class PcbDocument : public std::enable_shared_from_this<PcbDocument> {
     uint64_t content_fingerprint() const { return read().content_fingerprint(); }
     size_t history_entries() const { auto guard = read(); return txn_->history_entries(); }
     size_t history_size() const { auto guard = read(); return txn_->history_size(); }
+    bool can_redo() const { auto guard = read(); return txn_->can_redo(); }
     size_t history_bytes() const { auto guard = read(); return txn_->history_bytes(); }
     EntityId current_root_step() const { return read().root_step(); }
 

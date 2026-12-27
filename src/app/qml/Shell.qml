@@ -8,6 +8,7 @@ import "shell"
 import "panels"
 import "components"
 import "features/dfm"
+import "features/cam"
 
 // EasyDRC 的纯 QML 应用根窗口。业务状态由 ProjectWorkspace/ProjectSession 提供。
 ApplicationWindow {
@@ -34,6 +35,7 @@ ApplicationWindow {
                          ? activeDocumentView.stepName
                          : workspace.currentSession.stepName;
         return workspace.currentSession.jobName
+               + (workspace.currentSession.dirty ? " *" : "")
                + (kind.length > 0 ? " / " + kind.toUpperCase() : " / 未打开视图")
                + " · " + stepName + " - EasyDRC";
     }
@@ -237,6 +239,12 @@ ApplicationWindow {
     menuBar: MainMenuBar {
         id: mainMenuBar
         workspace: root.workspace
+        cam: camBar
+        onCloseProjectRequested: {
+            if (root.workspace.currentSession.dirty)
+                discardChanges.ask(root.workspace.currentSession);
+            else root.workspace.closeActiveProject();
+        }
         onOpenDirectoryRequested: openDirectoryDialog.open()
         onOpenArchiveRequested: openArchiveDialog.open()
         onExportFabricationRequested: {
@@ -274,13 +282,69 @@ ApplicationWindow {
         }
     }
 
+    header: CamToolBar {
+        id: camBar
+        visible: root.workspace.activeDocumentViewKind === "2d" && session.hasProject
+        session: root.workspace.currentSession
+        onPropertiesRequested: mainMenuBar.inspectorVisible = true
+    }
+
     footer: StatusBar {
+        cam: camBar
         workspace: root.workspace
+    }
+
+    property bool confirmedExit: false
+    onClosing: function(event) {
+        if (confirmedExit) return;
+        for (let i = 0; i < workspace.projectCount; ++i) {
+            if (workspace.sessionAt(i).dirty) {
+                event.accepted = false;
+                discardChanges.ask(null);
+                return;
+            }
+        }
+    }
+    Dialog {
+        id: discardChanges
+        objectName: "discardCamChanges"
+        anchors.centerIn: parent
+        modal: true
+        title: "放弃 CAM 修改？"
+        property ProjectSession project: null
+        property bool exiting: false
+        function ask(session) {
+            project = session;
+            exiting = !session;
+            open();
+        }
+        contentItem: ColumnLayout {
+            Label {
+                Layout.preferredWidth: 360
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+                text: (discardChanges.project ? discardChanges.project.jobName : "已打开的工程中")
+                      + " 有 CAM 修改。关闭后修改将丢失。要保留加工图形，请先从文件菜单导出 Gerber。"
+            }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight
+                Button { text: "继续编辑"; onClicked: discardChanges.reject() }
+                Button { text: "放弃并关闭"; onClicked: discardChanges.accept() }
+            }
+        }
+        onAccepted: {
+            if (exiting) {
+                root.confirmedExit = true;
+                root.close();
+            } else if (project && project === root.workspace.currentSession) {
+                root.workspace.closeActiveProject();
+            }
+        }
     }
 
     Shortcut {
         sequence: "Esc"
-        enabled: root.workspace.currentSession.hasMarker
+        enabled: root.workspace.currentSession.hasMarker && !camBar.drawing
         onActivated: root.workspace.currentSession.clearMarker()
     }
 
@@ -753,6 +817,7 @@ ApplicationWindow {
                                             id: canvasComponent
 
                                             CanvasView {
+                                                editor: camBar
                                                 objectName: "documentView_2d_" + viewHost.projectIndex
                                                 session: viewHost.session
                                                 viewActive: viewHost.viewActive
@@ -869,6 +934,7 @@ ApplicationWindow {
             SplitView.fillHeight: true
             contentData: SelectionPanel {
                 anchors.fill: parent
+                onFocusCanvas: camBar.focusCanvas()
                 session: root.workspace.currentSession
                 onCloseRequested: mainMenuBar.inspectorVisible = false
             }

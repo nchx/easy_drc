@@ -10,9 +10,11 @@ Rectangle {
     id: root
 
     required property ProjectWorkspace workspace
+    property var cam: null
 
     property bool inspectorVisible: true
     signal openDirectoryRequested()
+    signal closeProjectRequested()
     signal openArchiveRequested()
     signal exportGerberRequested()
     signal exportFabricationRequested()
@@ -31,6 +33,10 @@ Rectangle {
             return true;
         case "view":
             viewMenu.open();
+            return true;
+        case "edit":
+            if (!editMenu.enabled) return false;
+            editMenu.open();
             return true;
         case "tools":
             toolsMenu.open();
@@ -66,7 +72,7 @@ Rectangle {
         text: "关闭工程"
         enabled: root.workspace.currentSession.hasProject
         shortcut: StandardKey.Close
-        onTriggered: root.workspace.closeActiveProject()
+        onTriggered: root.closeProjectRequested()
     }
 
     Action {
@@ -199,9 +205,11 @@ Rectangle {
                     objectName: "exportOdb"
                     text: root.workspace.odbExportBusy ? "正在导出…" : "导出 ODB++ 归档 (.tgz)…"
                     enabled: root.workspace.currentSession.hasProject && !root.workspace.odbExportBusy
+                             && !root.workspace.currentSession.dirty
                     onTriggered: root.exportOdbRequested()
                     ToolTip.visible: hovered
-                    ToolTip.text: "导出导入时的完整工程，包含所有 Step 及附加文件。"
+                    ToolTip.text: root.workspace.currentSession.dirty ? "工程已修改，请导出 Gerber 图层。"
+                                  : "导出导入时的完整工程，包含所有 Step 及附加文件。"
                     ToolTip.delay: 400
                 }
                 MenuItem {
@@ -218,6 +226,39 @@ Rectangle {
                 }
             }
 
+            AppMenu {
+                id: editMenu
+                objectName: "editMenu"
+                title: "编辑"
+                enabled: !!root.cam && root.cam.visible
+                MenuItem { text: "撤销    Ctrl+Z"; enabled: root.workspace.currentSession.canUndo; onTriggered: root.cam.action("undo") }
+                MenuItem { text: "重做    Ctrl+Y"; enabled: root.workspace.currentSession.canRedo; onTriggered: root.cam.action("redo") }
+                MenuSeparator {}
+                AppMenu {
+                    title: "添加"
+                    MenuItem { text: "直线"; onTriggered: root.cam.choose("line") }
+                    MenuItem { text: "三点弧"; onTriggered: root.cam.choose("arc") }
+                    MenuItem { text: "圆心弧"; onTriggered: root.cam.choose("centerArc") }
+                    MenuItem { text: "轮廓面"; onTriggered: root.cam.choose("contour") }
+                    MenuItem { text: "矩形面"; onTriggered: root.cam.choose("rect") }
+                    MenuItem { text: "圆焊盘"; onTriggered: root.cam.choose("circle") }
+                    MenuItem { text: "矩形焊盘"; onTriggered: root.cam.choose("pad") }
+                }
+                AppMenu {
+                    title: "修改"
+                    enabled: !!root.cam && root.cam.editable
+                    MenuItem { text: "属性"; onTriggered: root.cam.propertiesRequested() }
+                    MenuItem { text: "移动"; onTriggered: root.cam.choose("move") }
+                    MenuItem { text: "复制"; onTriggered: root.cam.choose("copy") }
+                    MenuItem { text: "旋转"; onTriggered: root.cam.choose("rotate") }
+                    MenuItem { text: "水平轴镜像"; onTriggered: root.cam.choose("mirrorX") }
+                    MenuItem { text: "垂直轴镜像"; onTriggered: root.cam.choose("mirrorY") }
+                }
+                MenuItem { text: "删除    Delete"; enabled: !!root.cam && root.cam.editable; onTriggered: root.cam.action("delete") }
+                MenuSeparator {}
+                MenuItem { text: "全选参与层    Ctrl+A"; onTriggered: { root.cam.choose("select"); root.cam.session.camSelectAll(); } }
+                MenuItem { text: "取消选择    Esc"; onTriggered: { root.cam.choose("select"); root.cam.session.clearPicked(); } }
+            }
             AppMenu {
                 id: viewMenu
                 objectName: "viewMenu"

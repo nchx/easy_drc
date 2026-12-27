@@ -20,6 +20,8 @@ QVariant LayerListModel::data(const QModelIndex& index, int role) const {
     case ActiveRole: return entry.name == active_;
     case CountRole: return entry.featureCount;
     case KeyRole: return entry.name;
+    case AffectedRole: return entry.affected;
+    case ArtworkRole: return entry.artwork;
     default: return {};
     }
 }
@@ -33,6 +35,8 @@ QHash<int, QByteArray> LayerListModel::roleNames() const {
         {ActiveRole, "active"},
         {CountRole, "count"},
         {KeyRole, "key"},
+        {AffectedRole, "affected"},
+        {ArtworkRole, "artwork"},
     };
 }
 
@@ -49,6 +53,16 @@ void LayerListModel::reset(QVector<LayerEntry> entries, const QString& active) {
     if (rowOf(active_) < 0)
         active_.clear();
     endResetModel();
+}
+
+void LayerListModel::updateCounts(const QVector<LayerEntry>& entries) {
+    for (const auto& item : entries) {
+        const int row = rowOf(item.name);
+        if (row < 0 || entries_[row].featureCount == item.featureCount)
+            continue;
+        entries_[row].featureCount = item.featureCount;
+        Q_EMIT dataChanged(index(row), index(row), {CountRole});
+    }
 }
 
 void LayerListModel::setVisible(int row, bool visible) {
@@ -82,6 +96,20 @@ void LayerListModel::invertVisibility() {
         entry.visible = !entry.visible;
     if (!entries_.isEmpty())
         Q_EMIT dataChanged(index(0), index(entries_.size() - 1), {VisibleRole});
+}
+
+bool LayerListModel::editable(int row) const {
+    if (row < 0 || row >= entries_.size()) return false;
+    const auto& e = entries_[row];
+    return e.artwork && e.visible && (e.affected || e.name == active_);
+}
+
+void LayerListModel::setAffected(int row, bool affected) {
+    if (row < 0 || row >= entries_.size() || !entries_[row].artwork) return;
+    if (affected) setVisible(row, true);
+    if (entries_[row].affected == affected) return;
+    entries_[row].affected = affected;
+    Q_EMIT dataChanged(index(row), index(row), {AffectedRole});
 }
 
 void LayerListModel::setActive(const QString& name) {

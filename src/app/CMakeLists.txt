@@ -31,6 +31,11 @@ add_library(pcb_app_session STATIC
     session/project_tree_model.cpp
     session/project_tree_model.hpp
     session/object_selection.cpp
+    cam/cam_commands.cpp
+    cam/cam_fields.cpp
+    cam/cam_geometry.hpp
+    cam/cam_snap.cpp
+    cam/cam_transform.cpp
     session/project_session.cpp
     session/project_session.hpp
     session/project_workspace.cpp

@@ -1,4 +1,7 @@
 import QtQuick
+import QtQuick.Controls
+import "../features/cam"
+import "../shell"
 import EasyDRC 1.0
 import "qrc:/pcb" as Pcb
 import "../components"
@@ -7,6 +10,7 @@ import "../components"
 // 视图操作（适配）通过 Session，拖动/缩放仍留在渲染项上。
 Item {
     id: view
+    enum Gesture { Idle, Move, Box, Pan, Consumed }
     required property ProjectSession session
     clip: true
     signal activated()
@@ -14,6 +18,10 @@ Item {
     readonly property alias board: boardItem
     property bool showBoardFrame: false
     property bool measureMode: false
+    property var editor: null
+    readonly property var cam: editor && viewActive && editor.session === session ? editor : null
+    readonly property bool drawing: !!cam && cam.drawing
+    readonly property bool selecting: !!cam && cam.tool === "select"
     property bool viewActive: false
     property int focusRequest: 0
     property ProjectSession attachedSession: null
@@ -53,7 +61,10 @@ Item {
         session.fitView();
     }
 
-    onMeasureModeChanged: cancelMeasurement()
+    onMeasureModeChanged: {
+        cancelMeasurement();
+        if (measureMode && cam) cam.choose("browse");
+    }
     onViewActiveChanged: {
         if (viewActive)
             forceActiveFocus();
@@ -62,7 +73,31 @@ Item {
         if (viewActive)
             forceActiveFocus();
     }
-    Keys.onEscapePressed: { cancelMeasurement(); session.clearMarker(); session.clearPicked() }
+    Connections {
+        target: view.cam
+        function onFocusCanvas() {
+            if (view.cam.tool !== "browse") view.measureMode = false;
+            view.forceActiveFocus();
+        }
+    }
+    Keys.onEscapePressed: {
+        if (cam) cam.cancel();
+        else session.clearPicked();
+        cancelMeasurement(); session.clearMarker();
+    }
+    Keys.onPressed: function(event) {
+        if (!cam) return;
+        if (event.matches(StandardKey.SelectAll)) { cam.choose("select"); session.camSelectAll(); }
+        else if (event.matches(StandardKey.Undo)) cam.action("undo");
+        else if (event.matches(StandardKey.Redo)) cam.action("redo");
+        else if (event.key === Qt.Key_Delete && session.hasPickedObject) cam.action("delete");
+        else if (event.key === Qt.Key_Backspace && drawing) cam.back();
+        else if (event.key === Qt.Key_M && !event.modifiers && selecting && cam.editable && !input.pressed) cam.choose("move");
+        else if (event.key === Qt.Key_A && !event.modifiers && cam.tool === "contour") cam.switchSegment();
+        else if ((event.key === Qt.Key_Enter || event.key === Qt.Key_Return) && cam.tool === "contour") cam.closeContour();
+        else return;
+        event.accepted = true;
+    }
     Connections {
         target: view.session
         function onStepChanged() { view.cancelMeasurement(); }
@@ -145,6 +180,24 @@ Item {
     Loader {
         id: highlight
         anchors.fill: parent
+        readonly property bool transforming: view.drawing && view.cam.transformTool && view.cam.tracking
+        readonly property point pivot: transforming ? view.screenAt(view.cam.cursor) : Qt.point(0, 0)
+        readonly property point originPoint: transforming && view.cam.first ? view.screenAt(view.cam.first) : pivot
+        transform: [
+            Translate {
+                x: highlight.pivot.x - highlight.originPoint.x
+                y: highlight.pivot.y - highlight.originPoint.y
+            },
+            Rotation {
+                origin.x: highlight.pivot.x; origin.y: highlight.pivot.y
+                angle: highlight.transforming && view.cam.tool === "rotate" ? (boardItem.mirrored ? 1 : -1) * view.cam.rotateBy : 0
+            },
+            Scale {
+                origin.x: highlight.pivot.x; origin.y: highlight.pivot.y
+                xScale: highlight.transforming && view.cam.tool === "mirrorY" ? -1 : 1
+                yScale: highlight.transforming && view.cam.tool === "mirrorX" ? -1 : 1
+            }
+        ]
         active: view.session.hasPickedObject
         sourceComponent: Pcb.FilmLayer {
             id: overlay
@@ -152,13 +205,17 @@ Item {
             center: boardItem.center
             zoom: boardItem.zoom
             mirrored: boardItem.mirrored
-            filmColor: "white"
+            // Keep the underlying exposure visible after a polarity change.
+            readonly property bool negativeSelection: !!view.editor && view.session.pickedPolarity === 1
+            filmColor: negativeSelection ? Theme.dfmRed : "white"
+            opacity: !view.editor ? 1 : negativeSelection ? 0.46 : 0.65
             readonly property ProjectSession ownerSession: view.session
             onOwnerSessionChanged: if (ownerSession) ownerSession.updateHighlight(overlay)
             Component.onCompleted: view.session.updateHighlight(overlay)
             Connections {
                 target: view.session
                 function onPickedChanged() { view.session.updateHighlight(overlay); }
+                function onCamPreviewChanged() { view.session.updateHighlight(overlay); }
             }
         }
     }
@@ -261,36 +318,108 @@ Item {
         id: input
         anchors.fill: parent
         acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
-        hoverEnabled: view.measureMode
-        cursorShape: view.measureMode ? Qt.CrossCursor : Qt.ArrowCursor
+        hoverEnabled: true
+        // Exactly one gesture owns the press. Keep it consumed through the trailing click.
+        property int gesture: CanvasView.Idle
+        readonly property bool movePressed: gesture === CanvasView.Move
+        readonly property bool moveMode: !!view.cam && view.cam.tool === "move"
+        property point grabOffset
+        property int mode: 0
+        function pastDragThreshold(pixel) {
+            return Math.hypot(pixel.x - pressPoint.x, pixel.y - pressPoint.y) >= 4;
+        }
+        function track(pixel) {
+            if (!view.cam) return;
+            const raw = boardItem.worldAt(pixel);
+            const point = movePressed && moveMode && view.cam.first
+                    ? Qt.point(raw.x + grabOffset.x, raw.y + grabOffset.y) : raw;
+            view.cam.track(point, boardItem.zoom);
+        }
+        onExited: if (view.cam) view.cam.tracking = false
+        onCanceled: {
+            if (movePressed && moveMode) view.cam.resetDraft();
+            gesture = CanvasView.Idle;
+        }
+        cursorShape: moveMode ? (movePressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor)
+                              : view.measureMode || view.drawing || view.selecting ? Qt.CrossCursor : Qt.ArrowCursor
         property point pressPoint
-        property bool dragging: false
         property point last
         onPressed: function(mouse) {
+            if (movePressed) {
+                if (mouse.button === Qt.RightButton && moveMode) view.cam.cancel();
+                return;
+            }
             view.activated();
             view.forceActiveFocus();
             pressPoint = last = Qt.point(mouse.x, mouse.y);
-            dragging = false;
+            gesture = CanvasView.Idle;
+            mode = mouse.modifiers & Qt.ControlModifier ? 1 : mouse.modifiers & Qt.ShiftModifier ? 2 : 0;
+            track(last);
+            if (moveMode && mouse.button === Qt.LeftButton) {
+                view.cam.beginMove();
+                // Preserve the distance between the pointer and the snapped grab point.
+                const raw = boardItem.worldAt(pressPoint);
+                grabOffset = Qt.point(view.cam.cursor.x - raw.x, view.cam.cursor.y - raw.y);
+                gesture = CanvasView.Move;
+            }
+        }
+        onReleased: function(mouse) {
+            if (movePressed && mouse.button === Qt.LeftButton) {
+                if (moveMode && view.cam.first) {
+                    const pixel = Qt.point(mouse.x, mouse.y);
+                    if (contains(pixel) && pastDragThreshold(pixel)) {
+                        track(pixel);
+                        view.cam.finishMove();
+                    } else view.cam.resetDraft();
+                }
+                gesture = CanvasView.Consumed;
+                return;
+            }
+            if (gesture === CanvasView.Box && mouse.button === Qt.LeftButton) {
+                gesture = CanvasView.Consumed;
+                if (!view.selecting) return;
+                view.session.camBox(boardItem.worldAt(pressPoint), boardItem.worldAt(Qt.point(mouse.x, mouse.y)), mode, mouse.x < pressPoint.x);
+            }
         }
         onPositionChanged: function(mouse) {
-            if ((pressedButtons & Qt.MiddleButton) || (!view.measureMode && (pressedButtons & Qt.LeftButton))) {
-                if (!dragging && !(pressedButtons & Qt.MiddleButton)
-                        && Math.hypot(mouse.x - pressPoint.x, mouse.y - pressPoint.y) < 4)
+            const current = Qt.point(mouse.x, mouse.y);
+            if (movePressed) {
+                if (!moveMode || !view.cam.first) return;
+                track(pastDragThreshold(current) ? current : pressPoint);
+                return;
+            }
+            track(current);
+            if (view.selecting && (pressedButtons & Qt.LeftButton) && !(pressedButtons & Qt.MiddleButton)) {
+                if (pastDragThreshold(current)) gesture = CanvasView.Box;
+            } else if ((pressedButtons & Qt.MiddleButton) || (!view.measureMode && !view.drawing && (pressedButtons & Qt.LeftButton))) {
+                if (gesture !== CanvasView.Pan && !(pressedButtons & Qt.MiddleButton) && !pastDragThreshold(current))
                     return;
-                dragging = true;
+                gesture = CanvasView.Pan;
                 view.followingFit = false;
                 boardItem.pan(mouse.x - last.x, mouse.y - last.y);
+                track(current);
             } else if (view.measureMode && view.measurePoints === 1) {
-                view.measureEnd = boardItem.worldAt(Qt.point(mouse.x, mouse.y));
+                view.measureEnd = boardItem.worldAt(current);
             }
-            last = Qt.point(mouse.x, mouse.y);
+            last = current;
         }
         onClicked: function(mouse) {
-            if (dragging) return;
+            if (gesture !== CanvasView.Idle) return;
+            const p = boardItem.worldAt(Qt.point(mouse.x, mouse.y));
+            if (view.drawing || view.selecting) {
+                if (mouse.button === Qt.RightButton) {
+                    if (view.drawing) view.cam.cancel();
+                    else selectionMenu.popup();
+                }
+                else if (mouse.button === Qt.LeftButton) {
+                    if (view.drawing) view.cam.place(p, boardItem.zoom);
+                    else view.session.camPick(p, boardItem.zoom, boardItem.mirrored, mode);
+                }
+                return;
+            }
             if (!view.measureMode) {
                 if (mouse.button === Qt.LeftButton)
-                    view.session.pickObject(boardItem.worldAt(Qt.point(mouse.x, mouse.y)),
-                                            boardItem.zoom, boardItem.mirrored);
+                    view.session.pickObject(p, boardItem.zoom, boardItem.mirrored);
                 return;
             }
             if (mouse.button === Qt.LeftButton)
@@ -301,11 +430,16 @@ Item {
         onWheel: function(wheel) {
             view.activated();
             view.followingFit = false;
-            boardItem.zoomCentered(Math.pow(1.2, wheel.angleDelta.y / 120));
+            const pixel = Qt.point(wheel.x, wheel.y);
+            const fixed = boardItem.worldAt(pixel);
+            boardItem.zoom *= Math.pow(1.2, wheel.angleDelta.y / 120);
+            const projected = boardItem.screenAt(fixed);
+            boardItem.pan(pixel.x - projected.x, pixel.y - projected.y);
+            track(pixel);
             wheel.accepted = true;
         }
         onDoubleClicked: function(mouse) {
-            if (!view.measureMode && mouse.button === Qt.LeftButton)
+            if (!view.measureMode && !view.drawing && !view.selecting && mouse.button === Qt.LeftButton)
                 view.fitToBoard();
             else
                 mouse.accepted = false;
@@ -391,6 +525,32 @@ Item {
                     + (issue.dataPoint.value-issue.dataPoint.limit).toFixed(4)
             }
         }
+    }
+    AppMenu {
+        id: selectionMenu
+        objectName: "camContextMenu"
+        MenuItem { text: "对象属性"; onTriggered: view.cam.propertiesRequested() }
+        MenuItem { text: "全选参与层"; onTriggered: view.session.camSelectAll() }
+        MenuItem { text: "清空选择"; onTriggered: view.session.clearPicked() }
+        MenuSeparator {}
+        MenuItem { text: "移动"; enabled: !!view.cam && view.cam.editable; onTriggered: view.cam.choose("move") }
+        MenuItem { text: "复制"; enabled: !!view.cam && view.cam.editable; onTriggered: view.cam.choose("copy") }
+        MenuItem { text: "删除"; enabled: !!view.cam && view.cam.editable; onTriggered: view.cam.action("delete") }
+        MenuItem { text: "撤销"; enabled: view.session.canUndo; onTriggered: view.cam.action("undo") }
+    }
+    Rectangle {
+        visible: input.gesture === CanvasView.Box
+        x: Math.min(input.pressPoint.x, input.last.x)
+        y: Math.min(input.pressPoint.y, input.last.y)
+        width: Math.abs(input.pressPoint.x - input.last.x)
+        height: Math.abs(input.pressPoint.y - input.last.y)
+        color: input.last.x < input.pressPoint.x ? "#256cc7a8" : "#235ac8da"
+        border.color: input.last.x < input.pressPoint.x ? Theme.success : Theme.accent
+    }
+    Loader {
+        anchors.fill: parent
+        active: view.drawing
+        sourceComponent: CamPreview { host: view }
     }
     Flow {
         id: toolbar

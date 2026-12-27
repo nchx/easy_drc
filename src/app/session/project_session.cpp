@@ -115,18 +115,26 @@ ProjectSession::ProjectSession(std::shared_ptr<db::PcbDocument> document, db::En
     connect(&layers_, &LayerListModel::modelReset, this, &ProjectSession::clearPicked);
     connect(&layers_, &LayerListModel::dataChanged, this,
             [this](const QModelIndex&, const QModelIndex&, const QList<int>& roles) {
-        if (!picked_ || (!roles.isEmpty() && !roles.contains(LayerListModel::VisibleRole))) return;
+        if (!picked_) return;
+        if (roles.contains(LayerListModel::AffectedRole) || roles.contains(LayerListModel::ActiveRole))
+            return clearPicked();
+        if (!roles.isEmpty() && !roles.contains(LayerListModel::VisibleRole)) return;
         if (pickedNet_.valid()) {
             refreshPickedNet(view());
             return;
         }
+        if (pickedCount() > 1) return clearPicked();
         const int row = layers_.rowOf(pickedLayer_);
         if (row < 0 || !layers_.data(layers_.index(row), LayerListModel::VisibleRole).toBool())
             clearPicked();
     });
-    connect(this, &ProjectSession::revisionChanged, this, &ProjectSession::clearPicked);
+    connect(this, &ProjectSession::pickedChanged, this, [this] {
+        camPreview_.reset();
+        ++selectionEpoch_;
+    });
     connect(this, &ProjectSession::pickedChanged, this, &ProjectSession::objectPropertiesChanged);
     connect(this, &ProjectSession::unitChanged, this, [this] {
+        previewCamFields({});
         if (picked_) Q_EMIT objectPropertiesChanged();
     });
     results_ = std::make_unique<DfmResultsModel>(this);
@@ -198,6 +206,7 @@ void ProjectSession::setProject(std::shared_ptr<db::PcbDocument> document, db::E
         disconnect(controller_.get(), nullptr, this, nullptr);
     controller_.reset();
     document_ = std::move(document);
+    snapCache_.reset();
     controller_ = std::make_unique<DfmController>(document_);
     connect(controller_.get(), &DfmController::changed, this, &ProjectSession::ruleChanged);
     connect(controller_.get(), &DfmController::progressChanged, this, &ProjectSession::ruleChanged);
@@ -262,13 +271,7 @@ void ProjectSession::setProject(std::shared_ptr<db::PcbDocument> document, db::E
                 [guard, source, revision] {
                     if (!guard || source.lock() != guard->document_)
                         return;
-                    if (guard->revision_ == revision)
-                        return;
-                    guard->revision_ = revision;
-                    guard->clearMarker();
-                    guard->tree_.setBadge(QStringLiteral("job"), guard->revisionLabel());
-                    guard->boardModels_->documentChanged(revision);
-                    Q_EMIT guard->revisionChanged();
+                    guard->refreshRevision(revision);
                 },
                 Qt::QueuedConnection);
         });
@@ -278,6 +281,23 @@ void ProjectSession::setProject(std::shared_ptr<db::PcbDocument> document, db::E
     Q_EMIT revisionChanged();
     Q_EMIT ruleChanged();
     Q_EMIT board3DChanged();
+}
+
+void ProjectSession::refreshRevision(db::RevisionId revision, std::set<db::EntityRef> selection) {
+    if (revision <= revision_ || !documentOpen())
+        return;
+    revision_ = revision;
+    clearMarker();
+    // Keep the film loaders and camera alive for incremental canvas updates.
+    rebuildLayers({}, true);
+    computeStatus();
+    computeBounds();
+    tree_.setBadge(QStringLiteral("job"), revisionLabel());
+    boardModels_->documentChanged(revision);
+    // Publish the final selection once. Property editors and active tools observe pickedChanged.
+    if (selection.empty()) clearPicked();
+    else selectCamRefs(view(), std::move(selection), 0);
+    Q_EMIT revisionChanged();
 }
 
 ProjectSession::~ProjectSession() {
@@ -292,7 +312,7 @@ ProjectSession::~ProjectSession() {
 }
 
 db::ReadView ProjectSession::view() const {
-    return document_ ? document_->read() : db::ReadView{};
+    return documentOpen() ? document_->read() : db::ReadView{};
 }
 
 QString ProjectSession::stepName() const {
@@ -652,6 +672,8 @@ void ProjectSession::setRuleGroup(const QString& name) {
 }
 
 void ProjectSession::closeDocument() {
+    clearPicked();
+    snapCache_.reset();
     if (controller_)
         controller_->cancel();
     if (boardModels_)
@@ -775,11 +797,26 @@ void ProjectSession::fitView() {
 
 void ProjectSession::activateLayer(int row) {
     const QString name = layers_.nameAt(row);
-    if (name.isEmpty() || name == activeLayer_)
+    if (name.isEmpty()) return;
+    layers_.setVisible(row, true);
+    if (name == activeLayer_)
         return;
     layers_.setActive(name);
     activeLayer_ = name;
+    Q_EMIT activeLayerChanged();
     Q_EMIT ruleChanged();
+}
+
+void ProjectSession::affectAllLayers(bool enabled) {
+    for (int row = 0; row < layers_.rowCount(); ++row)
+        layers_.setAffected(row, enabled);
+}
+
+void ProjectSession::isolateLayer(int row) {
+    if (layers_.nameAt(row).isEmpty()) return;
+    activateLayer(row);
+    for (int i = 0; i < layers_.rowCount(); ++i)
+        layers_.setVisible(i, i == row);
 }
 
 void ProjectSession::setLayerVisible(int row, bool visible) {
@@ -920,7 +957,7 @@ void ProjectSession::focusSelection() {
     canvas_->camera(selectionBounds_.center(), zoom);
 }
 
-void ProjectSession::rebuildLayers(const QString& preferred) {
+void ProjectSession::rebuildLayers(const QString& preferred, bool countsOnly) {
     QVector<LayerEntry> entries;
     {
         const auto snapshot = view();
@@ -961,6 +998,7 @@ void ProjectSession::rebuildLayers(const QString& preferred) {
                 LayerEntry entry;
                 entry.name = QString::fromStdString(item.definition->name);
                 entry.type = QString::fromLatin1(db::layer_type_name(item.definition->matrix_type));
+                entry.artwork = editableLayer(item.definition);
                 entry.color = layer_color(*item.definition, item.ordinal);
                 for (auto definition : visited) {
                     if (const auto* refs = snapshot.by_layer(definition, item.definition->header.id)) {
@@ -974,6 +1012,10 @@ void ProjectSession::rebuildLayers(const QString& preferred) {
         }
     }
 
+    if (countsOnly) {
+        layers_.updateCounts(entries);
+        return;
+    }
     const auto hasEntry = [&entries](const QString& name) {
         for (const auto& entry : entries)
             if (entry.name == name)
@@ -1001,6 +1043,7 @@ void ProjectSession::rebuildLayers(const QString& preferred) {
     }
     layers_.reset(std::move(entries), active);
     activeLayer_ = layers_.activeName();
+    Q_EMIT activeLayerChanged();
     Q_EMIT ruleChanged();
 }
 
@@ -1063,6 +1106,7 @@ void ProjectSession::computeStatus() {
 }
 
 void ProjectSession::computeBounds() {
+    const auto previous = boardBounds_;
     const auto snapshot = view();
     boardBounds_ = QRectF();
     const auto box = db::board_feature_bounds(snapshot, step_);
@@ -1071,6 +1115,8 @@ void ProjectSession::computeBounds() {
                               db::coord_to_mm(box.right()) - db::coord_to_mm(box.left()),
                               db::coord_to_mm(box.top()) - db::coord_to_mm(box.bottom()));
     }
+    if (previous != boardBounds_)
+        Q_EMIT boundsChanged();
 }
 
 void ProjectSession::toggleDfm() {

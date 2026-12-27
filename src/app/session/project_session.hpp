@@ -28,6 +28,7 @@
 #include <QVariantMap>
 
 #include <functional>
+#include <set>
 
 namespace easydrc::view {
 class Canvas;
@@ -47,14 +48,21 @@ class ProjectSession : public QObject {
     Q_PROPERTY(bool hasProject READ hasProject NOTIFY projectChanged)
     Q_PROPERTY(QString stepName READ stepName NOTIFY stepChanged)
     Q_PROPERTY(QString revisionLabel READ revisionLabel NOTIFY revisionChanged)
+    Q_PROPERTY(bool dirty READ dirty NOTIFY revisionChanged)
+    Q_PROPERTY(bool canUndo READ canUndo NOTIFY revisionChanged)
+    Q_PROPERTY(bool canRedo READ canRedo NOTIFY revisionChanged)
+    Q_PROPERTY(QString activeLayer READ activeLayer NOTIFY activeLayerChanged)
     Q_PROPERTY(LayerListModel* layers READ layers CONSTANT)
-    Q_PROPERTY(QRectF boardBoundsMm READ boardBoundsMm NOTIFY stepChanged)
+    Q_PROPERTY(QRectF boardBoundsMm READ boardBoundsMm NOTIFY boundsChanged)
     Q_PROPERTY(int visibleObjectCount READ visibleObjectCount NOTIFY statusChanged)
     Q_PROPERTY(int missingObjectCount READ missingObjectCount NOTIFY statusChanged)
     Q_PROPERTY(QString unit READ unit WRITE setUnit NOTIFY unitChanged)
+    Q_PROPERTY(int camLengthDecimals READ camLengthDecimals NOTIFY unitChanged)
     Q_PROPERTY(bool linked READ linked WRITE setLinked NOTIFY linkedChanged)
     Q_PROPERTY(int pickMask READ pickMask WRITE setPickMask NOTIFY pickMaskChanged)
     Q_PROPERTY(bool hasPickedObject READ hasPickedObject NOTIFY pickedChanged)
+    Q_PROPERTY(int pickedCount READ pickedCount NOTIFY pickedChanged)
+    Q_PROPERTY(int pickedPolarity READ pickedPolarity NOTIFY pickedChanged)
     Q_PROPERTY(QVariantList objectProperties READ objectProperties NOTIFY objectPropertiesChanged)
     Q_PROPERTY(QVariantList selectionPoints READ selectionPoints NOTIFY selectionChanged)
     Q_PROPERTY(QVariantMap marker READ marker NOTIFY markerChanged)
@@ -96,7 +104,7 @@ public:
     std::shared_ptr<db::PcbDocument> exportDocument() const { return document_; }
     db::EntityId exportStepId() const { return step_; }
     db::SourceRecordStore odbExportSnapshot() const {
-        if (!document_ || document_->dirty())
+        if (!documentOpen() || document_->dirty())
             return {};
         return document_->read().sources();
     }
@@ -104,6 +112,30 @@ public:
     QString stepName() const;
     QString revisionLabel() const { return hasProject() ? QStringLiteral("r%1").arg(revision_) : QString(); }
     QString activeLayer() const { return activeLayer_; }
+    bool dirty() const { return documentOpen() && document_->dirty(); }
+    bool canUndo() const { return documentOpen() && document_->history_size() > 0; }
+    bool canRedo() const { return documentOpen() && document_->can_redo(); }
+    Q_INVOKABLE QVariantMap camSelection() const;
+    Q_INVOKABLE QString camEdit(const QString& action, const QVariantMap& fields);
+    Q_INVOKABLE QString applyCamFields(const QVariantMap& fields);
+    Q_INVOKABLE void previewCamFields(const QVariantMap& fields);
+    int camLengthDecimals() const { return displayUnit().camLengthDecimals(); }
+    Q_INVOKABLE double camPresetMm(double displayed) const;
+    Q_INVOKABLE QString camLengthText(double displayed) const { return displayUnit().camLengthText(displayed); }
+    Q_INVOKABLE QVariantMap camArc(QPointF start, QPointF via, QPointF end) const;
+    Q_INVOKABLE QPointF camPoint(QPointF mm) const;
+    Q_INVOKABLE QVariantMap camSnap(QPointF point, double zoom, int mask, double gridMm,
+                                    QPointF origin, int angleStep) const;
+    Q_INVOKABLE QVariantMap camCenterArc(QPointF center, QPointF start, QPointF end, bool clockwise) const;
+    Q_INVOKABLE void camPick(QPointF point, double zoom, bool mirrored, int mode);
+    Q_INVOKABLE void camBox(QPointF first, QPointF last, int mode, bool crossing = false);
+    Q_INVOKABLE void camSelectAll();
+    Q_INVOKABLE QString camTransform(const QString& action, QPointF base, QPointF target, double degrees);
+    int pickedPolarity() const { return picked_ && !pickedNet_.valid() ? pickedPolarity_ : -1; }
+    Q_INVOKABLE void affectAllLayers(bool enabled);
+    Q_INVOKABLE void isolateLayer(int row);
+    Q_INVOKABLE void affectLayer(int row, bool affected) { layers_.setAffected(row, affected); }
+    int pickedCount() const;
     bool canvasAttached() const { return canvas_ != nullptr; }
 
     LayerListModel* layers() { return &layers_; }
@@ -197,12 +229,15 @@ Q_SIGNALS:
     void projectChanged();
     void stepChanged();
     void revisionChanged();
+    void activeLayerChanged();
+    void boundsChanged();
     void statusChanged();
     void unitChanged();
     void cameraChanged();
     void linkedChanged();
     void selectionChanged();
     void pickedChanged();
+    void camPreviewChanged();
     void objectPropertiesChanged();
     void pickMaskChanged();
     void ruleChanged();
@@ -217,9 +252,14 @@ Q_SIGNALS:
     void board3DLog(const QString& level, const QString& message);
 
   private:
+    // QML bindings can still refer to this session while the workspace switches tabs.
+    bool documentOpen() const {
+        return document_ && document_->state() == db::DocumentAccess::State::Open;
+    }
     void setProject(std::shared_ptr<db::PcbDocument> document, db::EntityId step,
                     QString displayName, QString sourcePath, const QString& preferredLayer);
-    void rebuildLayers(const QString& preferred = QString());
+    void rebuildLayers(const QString& preferred = QString(), bool countsOnly = false);
+    void refreshRevision(db::RevisionId revision, std::set<db::EntityRef> selection = {});
     void rebuildTree();
     void computeStatus();
     void computeBounds();
@@ -229,6 +269,17 @@ Q_SIGNALS:
     void focusSelection();
     void refreshMarkerDisplay();
     void refreshPickedNet(const db::ReadView& snapshot);
+    void pickImpl(QPointF point, double zoom, bool mirrored, bool editing, int mode);
+    void selectCamRefs(const db::ReadView& snapshot, std::set<db::EntityRef> refs, int mode);
+    QString camEditError() const;
+    QString commitCamChanges(std::vector<db::ChangeEntry> changes, bool selectResult);
+    QString finishCamEdit(const db::CommitResult& result, std::set<db::EntityRef> selection = {});
+    QString prepareCamChanges(const QString& action, const QVariantMap& fields,
+                              std::vector<db::ChangeEntry>& changes) const;
+    struct SnapCache;
+    mutable std::shared_ptr<SnapCache> snapCache_;
+    static bool editableLayer(const db::LayerDefinition* layer);
+    quint64 selectionEpoch_ = 0;
     db::ReadView view() const;
 
     std::shared_ptr<db::PcbDocument> document_;
@@ -244,12 +295,13 @@ Q_SIGNALS:
     QString unit_ = QStringLiteral("mm");
     bool linked_ = true;
     int pickMask_ = 15;
-    bool pickedNegative_ = false;
+    int pickedPolarity_ = -1; // 0 positive, 1 negative, -1 mixed or not applicable
     int pickedKind_ = 0;
     QString pickedLayer_;
     db::EntityId pickedNet_;
     QVariantList pickedNetProperties_;
     std::shared_ptr<view::LayerInput> picked_;
+    std::shared_ptr<view::LayerInput> camPreview_;
     QString selectionKey_;
     db::EntityId selectionStep_;
     QVariantList selectionPoints_;

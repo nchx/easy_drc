@@ -8,9 +8,14 @@ Item {
     property string layerName
     property bool layerVisible: true
     property bool active: false
+    property bool affected: false
+    property bool artwork: false
+    signal affectedToggled(bool enabled)
     property color chipColor: "#7a8ee0"
     signal visibilityToggled(bool visible)
     signal activated()
+    signal isolated()
+    signal menuRequested()
 
     implicitHeight: Theme.layerRowHeight
     height: Theme.layerRowHeight
@@ -35,7 +40,9 @@ Item {
         id: pointer
         anchors.fill: parent
         hoverEnabled: true
-        onClicked: root.activated()
+        acceptedButtons: Qt.LeftButton | Qt.RightButton
+        onClicked: mouse => mouse.button === Qt.RightButton ? root.menuRequested() : root.activated()
+        onDoubleClicked: mouse => { if (mouse.button === Qt.LeftButton) root.isolated(); }
     }
 
     AppCheckBox {
@@ -46,15 +53,26 @@ Item {
         onToggled: function(value) { root.visibilityToggled(value); }
     }
 
+    AppCheckBox {
+        id: participant
+        x: 49
+        anchors.verticalCenter: parent.verticalCenter
+        enabled: root.artwork && !root.active
+        opacity: root.artwork ? 1 : 0.2
+        checked: root.artwork && (root.active || root.affected)
+        onToggled: value => root.affectedToggled(value)
+    }
+
     Text {
         id: nameLabel
-        anchors.left: check.right
+        anchors.left: participant.right
         anchors.leftMargin: 9
         anchors.right: chip.left
         anchors.rightMargin: 8
         anchors.verticalCenter: parent.verticalCenter
         text: root.layerName
-        color: Theme.textPrimary
+        color: root.active ? Theme.accent : (root.layerVisible ? Theme.textPrimary : Theme.textMuted)
+        font.bold: root.active
         font.family: Theme.fontFamily
         font.pixelSize: Theme.fontBody
         elide: Text.ElideRight
@@ -85,7 +103,7 @@ Item {
         anchors.right: parent.right
         anchors.rightMargin: 12
         anchors.verticalCenter: parent.verticalCenter
-        text: "▸"
+        text: root.active ? "工作" : (root.artwork && root.affected ? "参与" : "")
         color: arrowPointer.containsMouse ? Theme.textPrimary : Theme.textMuted
         font.family: Theme.fontFamily
         font.pixelSize: 11
@@ -97,5 +115,6 @@ Item {
         hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
         onClicked: root.activated()
+        onDoubleClicked: root.isolated()
     }
 }
