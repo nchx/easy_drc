@@ -395,6 +395,17 @@ int ProjectSession::pickedCount() const {
     return !picked_ ? 0 : pickedNet_.valid() ? 1 : int(picked_->objects.size() + picked_->components.size());
 }
 
+std::optional<std::vector<db::EntityRef>> ProjectSession::selectedObjects() const {
+    std::vector<db::EntityRef> refs;
+    if (!picked_) return refs;
+    if (!picked_->selectedPath.empty()) return std::nullopt;
+    if (pickedNet_.valid()) return std::vector<db::EntityRef>{{EntityType::NetIntent, pickedNet_}};
+    refs.reserve(pickedCount());
+    for (const auto& item : picked_->objects) refs.push_back(item.first);
+    for (const auto& c : picked_->components) refs.push_back({EntityType::Component, c.id});
+    return refs;
+}
+
 namespace {
 bool drawable(const db::ReadView& v, db::EntityRef ref) {
     if (ref.type == EntityType::Surface) {

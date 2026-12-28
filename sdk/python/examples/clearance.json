@@ -1,0 +1,11 @@
+{
+  "schema": "easydrc.rule-group/3.0",
+  "length_unit": "dbu",
+  "dbu_nm": 2,
+  "name": "Minimum copper spacing 0.10 mm",
+  "entries": [{
+    "id": "R2D-002", "version": "3.0.0", "step": "*", "layer": "TOP", "key": "top-clearance",
+    "parameter_unit": "dbu",
+    "parameters": {"unit": "dbu", "red_dbu": 50000, "yellow_dbu": 55000, "green_dbu": 60000}
+  }]
+}

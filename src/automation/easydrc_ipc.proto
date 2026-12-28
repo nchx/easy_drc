@@ -1,0 +1,108 @@
+syntax = "proto3";
+package easydrc.ipc;
+
+// Little-endian uint32 length + one message. One ordered stream per client.
+message Empty {}
+message Hello { uint32 major = 1; string token = 2; }
+message Welcome { uint32 major = 1; bool desktop = 2; uint32 dbu_nm = 3; }
+message Open { string path = 1; }
+message Project {
+  string id = 1; string name = 2; uint64 revision = 3; string step = 4;
+  bool active = 5; bool dirty = 6; repeated string steps = 7; uint64 unknown_records = 8;
+}
+message Projects { repeated Project items = 1; }
+message Bind {
+  string project_id = 1; // Empty explicitly selects the active project.
+  string step = 2;       // Empty uses the current or root step.
+  bool capture_selection = 3;
+}
+message Context {
+  string id = 1; string project_id = 2; uint64 revision = 3;
+  string step = 4; bool has_instances = 5;
+}
+message Query {
+  enum Kind {
+    UNKNOWN = 0; LAYERS = 1; STACKUP = 2; NETS = 3; MEMBERS = 4;
+    COMPONENTS = 5; DRILLS = 6; SELECTION = 7; PINS = 8;
+  }
+  string context_id = 1; Kind kind = 2; string parent_id = 3;
+  string prefix = 4; uint64 offset = 5; uint32 limit = 6;
+}
+message Layer { string id = 1; string name = 2; string type = 3; int32 row = 4; bool negative = 5; }
+message Slice {
+  string name = 1; string type = 2; int32 row = 3;
+  optional double thickness_mm = 4; optional double top_z_mm = 5; optional double bottom_z_mm = 6;
+}
+message Net { string id = 1; string name = 2; bool complete = 3; uint64 member_count = 4; }
+message Point { sint32 x = 1; sint32 y = 2; } // DBU in Step coordinates
+message Object {
+  string id = 1; string type = 2; string layer = 3;
+  string name = 4; optional string net = 5;
+  Point position = 6; Point end = 7; Point center = 8;
+  optional double width_mm = 9; optional bool clockwise = 10;
+  optional double diameter_mm = 11; string start_layer = 12; string end_layer = 13;
+  bool conflict = 14; bool via = 15; optional bool negative = 16;
+  string component_id = 17; string plating = 18; bool span_confirmed = 19;
+}
+message Page {
+  repeated Layer layers = 1; repeated Slice stackup = 2; repeated Net nets = 3;
+  repeated Object objects = 4; optional uint64 next_offset = 5;
+}
+message Check { string project_id = 1; bytes group_json = 2; }
+message Measure { string context_id = 1; string a = 2; string b = 3; }
+message Distance {
+  double value_mm = 1;
+  double ax_mm = 2; double ay_mm = 3; double bx_mm = 4; double by_mm = 5;
+}
+message Report { bytes json = 1; string notice = 2; }
+message Error { string code = 1; string message = 2; }
+message Geometry {
+  enum Op {
+    UNKNOWN = 0; COPPER = 1; BOX = 2; UNION = 3; INTERSECTION = 4;
+    DIFFERENCE = 5; XOR = 6; OFFSET = 7; DISTANCE = 8; POLYGONS = 9; RELEASE = 10;
+  }
+  string context_id = 1; Op op = 2; string a = 3; string b = 4;
+  string layer = 5; string net = 6; bool subtract_drills = 7;
+  repeated double box_mm = 8; double delta_mm = 9; uint32 offset = 10;
+  repeated string object_ids = 11;
+}
+message Ring { repeated sint32 xy_dbu = 1; }
+message Polygon { Ring hull = 1; repeated Ring holes = 2; }
+message GeometryResult {
+  string handle = 1; double area_mm2 = 2; uint32 count = 3; string layer = 4;
+  repeated Polygon polygons = 5; optional uint32 next_offset = 6; Distance distance = 7;
+}
+message JobRequest {
+  enum Op { UNKNOWN = 0; START = 1; STATUS = 2; CANCEL = 3; RESULT = 4; }
+  Op op = 1; string id = 2; Check check = 3;
+}
+message JobState {
+  string id = 1; string state = 2; string stage = 3; uint64 done = 4;
+  uint64 total = 5; string error = 6; Report report = 7;
+}
+message Finding { string target_id = 1; string metric = 2; optional double value = 3; string unit = 4; }
+message Action {
+  enum Op {
+    UNKNOWN = 0; LOCATE = 1; HIGHLIGHT = 2; CLEAR = 3; PUBLISH = 4;
+    PREVIEW_WIDTH = 5; COMMIT = 6; UNDO = 7; REDO = 8;
+  }
+  string context_id = 1; Op op = 2; string object_id = 3; string title = 4;
+  repeated Finding findings = 5; double width_mm = 6; string preview_id = 7;
+}
+message Receipt { string id = 1; uint64 revision = 2; double previous_width_mm = 3; }
+message Request {
+  oneof action {
+    Hello hello = 1; Open open = 2; Empty close = 3; Empty projects = 4;
+    Bind bind = 5; Query query = 6; Check check = 7;
+    Measure measure = 8;
+    Geometry geometry = 9; JobRequest job = 10; Action desktop = 11;
+  }
+}
+message Response {
+  oneof result {
+    Error error = 1; Welcome welcome = 2; Projects projects = 3; Context context = 4;
+    Page page = 5; Report report = 6; Empty closed = 7;
+    Distance distance = 8;
+    GeometryResult geometry = 9; JobState job = 10; Receipt receipt = 11;
+  }
+}

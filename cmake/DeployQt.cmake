@@ -9,8 +9,11 @@ endif()
 if(NOT DEFINED WINDEPLOYQT OR NOT EXISTS "${WINDEPLOYQT}")
     message(FATAL_ERROR "DeployQt.cmake: windeployqt does not exist: ${WINDEPLOYQT}")
 endif()
-if(NOT DEFINED QML_DIR OR NOT IS_DIRECTORY "${QML_DIR}")
+if(QML_DIR AND NOT IS_DIRECTORY "${QML_DIR}")
     message(FATAL_ERROR "DeployQt.cmake: QML_DIR does not exist: ${QML_DIR}")
+endif()
+if(QML_DIR)
+    set(_qml_args --qmldir "${QML_DIR}")
 endif()
 
 if(CONFIG STREQUAL "Debug")
@@ -27,7 +30,7 @@ execute_process(
         --no-translations
         --no-system-d3d-compiler
         --no-opengl-sw
-        --qmldir "${QML_DIR}"
+        ${_qml_args}
         "${EXE}"
     RESULT_VARIABLE _result
     OUTPUT_VARIABLE _stdout

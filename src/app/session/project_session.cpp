@@ -287,6 +287,7 @@ void ProjectSession::refreshRevision(db::RevisionId revision, std::set<db::Entit
     if (revision <= revision_ || !documentOpen())
         return;
     revision_ = revision;
+    publishExternal({}, {});
     clearMarker();
     // Keep the film loaders and camera alive for incremental canvas updates.
     rebuildLayers({}, true);
@@ -863,6 +864,7 @@ void ProjectSession::setStep(db::EntityId step) {
         return;
     clearMarker();
     step_ = step;
+    publishExternal({}, {});
     if (boardModels_)
         boardModels_->setCurrentStep(step_);
     rebuildLayers();
@@ -879,6 +881,51 @@ void ProjectSession::setStep(db::EntityId step) {
     Q_EMIT stepChanged();
     Q_EMIT board3DChanged();
     fitView();
+}
+
+void ProjectSession::publishExternal(QVariantList rows, std::vector<db::EntityRef> targets) {
+    externalResults_ = std::move(rows);
+    externalTargets_ = std::move(targets);
+    externalBounds_.clear();
+    Q_EMIT externalChanged();
+}
+
+void ProjectSession::locateExternal(int row) {
+    if (row >= 0 && size_t(row) < externalTargets_.size()) showExternal(externalTargets_[row], true);
+}
+
+bool ProjectSession::showExternal(db::EntityRef ref, bool locate) {
+    db::Box bounds;
+    if (ref.id.valid()) {
+        auto snapshot = view();
+        auto include = [&](db::EntityRef r) {
+            if (auto payload = snapshot.store().copy_payload(r.id, r.type)) {
+                if (auto pin = std::get_if<db::Pin>(&*payload)) bounds += db::Box(pin->location, pin->location);
+                else if (auto part = std::get_if<db::Component>(&*payload)) bounds += db::entity_bounds(*part, snapshot.store());
+                else bounds += db::payload_bbox(*payload, snapshot.store());
+            }
+        };
+        if (ref.type == EntityType::NetIntent) {
+            for (auto member : snapshot.objects_for_net(ref.id)) include(member);
+            if (auto net = snapshot.find<db::NetIntent>(ref.id))
+                for (const auto& p : net->points) bounds += db::Box(p.location, p.location);
+        } else include(ref);
+        if (bounds.empty()) return false;
+    }
+    externalBounds_.clear();
+    if (!bounds.empty()) {
+        QPointF a(db::coord_to_mm(bounds.left()), db::coord_to_mm(bounds.bottom()));
+        QPointF b(db::coord_to_mm(bounds.right()), db::coord_to_mm(bounds.top()));
+        externalBounds_ = {a, b};
+        if (locate && canvas_) {
+            double zoom = canvas_->zoom();
+            if (b.x() > a.x()) zoom = std::min(zoom, canvas_->width() * .8 / (b.x() - a.x()));
+            if (b.y() > a.y()) zoom = std::min(zoom, canvas_->height() * .8 / (b.y() - a.y()));
+            canvas_->camera((a + b) / 2, zoom);
+        }
+    }
+    Q_EMIT externalChanged();
+    return true;
 }
 
 void ProjectSession::selectTreeObject(const QString& key) {

@@ -6,7 +6,7 @@
 # 本目标不链接 Qt Widgets / QuickWidgets。
 # ============================================================================
 find_package(Qt6 6.9 REQUIRED COMPONENTS
-    Quick Qml Quick3D QuickControls2 QuickLayouts QuickDialogs2 Concurrent)
+    Quick Qml Quick3D QuickControls2 QuickLayouts QuickDialogs2 Concurrent Network)
 
 add_library(pcb_app_session STATIC
     session/fabrication.cpp
@@ -18,7 +18,6 @@ add_library(pcb_app_session STATIC
     board3d/board_model_presentation.hpp
     dfm/controller.cpp
     dfm/controller.hpp
-    dfm/files.cpp
     dfm/files.hpp
     dfm/results_model.cpp
     dfm/results_model.hpp
@@ -49,14 +48,19 @@ target_link_libraries(pcb_app_session
         pcb_render
         easydrc_board3d
         easydrc_dfm
+        easydrc_formats
     PRIVATE
         Qt6::Concurrent
         LibArchive::LibArchive
 )
 set_target_properties(pcb_app_session PROPERTIES AUTOMOC ON)
 
-add_executable(easy_drc main.cpp)
+add_executable(easy_drc main.cpp ipc_server.cpp)
+add_dependencies(easy_drc easy_drc_cli)
 target_link_libraries(easy_drc PRIVATE
+    easydrc_ipc
+    Qt6::Network
+    Qt6::Concurrent
     pcb_app_session
     Qt6::Quick
     Qt6::Qml

@@ -36,6 +36,7 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/EasyDRCRuntime.cmake")
 
 add_subdirectory(3rdParty/odb_core)
 add_subdirectory(src)
+add_subdirectory(src/automation)
 if(EASYDRC_BUILD_VIEWER)
     add_subdirectory(src/view)
     add_subdirectory(src/app)

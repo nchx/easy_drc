@@ -1,0 +1,9 @@
+[
+  {"op":"members","net":"VCC_IO","layer":"TOP","kind":"line_stroke","as":"lines","limit":2},
+  {"op":"centerline-distance","a":"$lines.0","b":"$lines.1"},
+  {"op":"copper-distance","a":"$lines.0","b":"$lines.1"},
+  {"op":"copper","layer":"TOP","net":"DDR_D0","as":"trace"},
+  {"op":"offset","a":"$trace","delta_mm":0.1,"as":"outer"},
+  {"op":"difference","a":"$outer","b":"$trace","as":"keepout"},
+  {"op":"polygons","a":"$keepout","limit":1}
+]

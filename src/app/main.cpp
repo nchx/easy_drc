@@ -159,6 +159,9 @@ int main(int argc, char** argv) {
     QCommandLineParser parser;
     parser.setApplicationDescription(QStringLiteral("EasyDRC ODB++ 查看器"));
     parser.addHelpOption();
+    parser.addOption({QStringLiteral("ipc"), QStringLiteral("Enable read-only EasyDRC SDK access for this user")});
+    parser.addOption({QStringLiteral("ipc-control"), QStringLiteral("Enable SDK view control and external results")});
+    parser.addOption({QStringLiteral("ipc-edit"), QStringLiteral("Enable SDK view control, CAM edits and undo/redo")});
     parser.addPositionalArgument("job", QStringLiteral("ODB++ directories or archives"), QStringLiteral("[job...]"));
     parser.addOption({QStringLiteral("step"), QStringLiteral("Step name (defaults to the root step)"),
                       QStringLiteral("name")});
@@ -214,6 +217,12 @@ int main(int argc, char** argv) {
             qCritical().noquote() << error;
             return 1;
         }
+    }
+    bool edit = parser.isSet(QStringLiteral("ipc-edit"));
+    bool control = edit || parser.isSet(QStringLiteral("ipc-control"));
+    if ((control || parser.isSet(QStringLiteral("ipc"))) && !eapp::startIpcServer(workspace, control, edit)) {
+        qCritical("Cannot start EasyDRC IPC server");
+        return 1;
     }
     if (parser.isSet(QStringLiteral("panel")))
         workspace.setActivePanel(parser.value(QStringLiteral("panel")));

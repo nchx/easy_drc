@@ -65,6 +65,8 @@ class ProjectSession : public QObject {
     Q_PROPERTY(int pickedPolarity READ pickedPolarity NOTIFY pickedChanged)
     Q_PROPERTY(QVariantList objectProperties READ objectProperties NOTIFY objectPropertiesChanged)
     Q_PROPERTY(QVariantList selectionPoints READ selectionPoints NOTIFY selectionChanged)
+    Q_PROPERTY(QVariantList externalResults READ externalResults NOTIFY externalChanged)
+    Q_PROPERTY(QVariantList externalBounds READ externalBounds NOTIFY externalChanged)
     Q_PROPERTY(QVariantMap marker READ marker NOTIFY markerChanged)
     Q_PROPERTY(QString ruleGroupName READ ruleGroupName NOTIFY ruleChanged)
     Q_PROPERTY(QVariantList ruleGroupChoices READ ruleGroupChoices NOTIFY ruleChanged)
@@ -136,6 +138,7 @@ public:
     Q_INVOKABLE void isolateLayer(int row);
     Q_INVOKABLE void affectLayer(int row, bool affected) { layers_.setAffected(row, affected); }
     int pickedCount() const;
+    std::optional<std::vector<db::EntityRef>> selectedObjects() const;
     bool canvasAttached() const { return canvas_ != nullptr; }
 
     LayerListModel* layers() { return &layers_; }
@@ -153,6 +156,12 @@ public:
     bool linked() const { return linked_; }
     void setLinked(bool linked);
     QVariantList selectionPoints() const { return selectionPoints_; }
+    QVariantList externalResults() const { return externalResults_; }
+    QVariantList externalBounds() const { return externalBounds_; }
+    void publishExternal(QVariantList rows, std::vector<db::EntityRef> targets);
+    Q_INVOKABLE void locateExternal(int row);
+    bool showExternal(db::EntityRef ref, bool locate);
+    QString automationWidth(db::EntityRef ref, double width, bool commit, double& previous);
 
     QString ruleGroupName() const { return QString::fromStdString(controller_->group().name); }
     QVariantList ruleGroupChoices() const;
@@ -236,6 +245,7 @@ Q_SIGNALS:
     void cameraChanged();
     void linkedChanged();
     void selectionChanged();
+    void externalChanged();
     void pickedChanged();
     void camPreviewChanged();
     void objectPropertiesChanged();
@@ -305,6 +315,8 @@ Q_SIGNALS:
     QString selectionKey_;
     db::EntityId selectionStep_;
     QVariantList selectionPoints_;
+    QVariantList externalResults_, externalBounds_;
+    std::vector<db::EntityRef> externalTargets_;
     QRectF selectionBounds_;
     std::unique_ptr<DfmController> controller_;
     std::unique_ptr<DfmResultsModel> results_;

@@ -283,7 +283,8 @@ std::string net_of(const ReadView &v, EntityRef ref, const FeatureHeader &h) {
 } // namespace
 const FeatureHeader &featureHeader(const ReadView &v, EntityRef r) { return header(v, r); }
 kl::Region featureShape(const ReadView &v, EntityRef r, const Job &job) { return shape(v, r, job); }
-Material resolve(const ReadView &v, EntityId step, EntityId layer, const Job &job) {
+Material resolve(const ReadView &v, EntityId step, EntityId layer, const Job &job,
+                 const std::function<bool(EntityRef)> &include) {
     Material m;
     auto refs = v.by_layer(step, layer);
     if (!refs)
@@ -306,13 +307,15 @@ Material resolve(const ReadView &v, EntityId step, EntityId layer, const Job &jo
     for (auto r : ordered) {
         check(job);
         auto &h = header(v, r);
-        Object o;
-        o.evidence.ref = r;
-        o.evidence.source = h.source;
         try {
             if (negatives && (h.draw_order < 0 || h.draw_order == previous))
                 throw std::runtime_error("负曝光顺序不明确");
             previous = h.draw_order;
+            if (include && h.polarity == Polarity::Positive && !include(r))
+                continue;
+            Object o;
+            o.evidence.ref = r;
+            o.evidence.source = h.source;
             if (silk && r.type == EntityType::TextGraphic && h.polarity == Polarity::Positive) {
                 if (!m.unresolvedText++)
                     m.source = o.evidence;
@@ -343,7 +346,8 @@ Material resolve(const ReadView &v, EntityId step, EntityId layer, const Job &jo
             m.objects.push_back(std::move(o));
         } catch (const std::exception &ex) {
             m.issue = ex.what();
-            m.source = o.evidence;
+            m.source.ref = r;
+            m.source.source = h.source;
             break;
         }
     }

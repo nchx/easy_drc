@@ -26,7 +26,9 @@ struct Material {
 };
 const FeatureHeader &featureHeader(const ReadView &, EntityRef);
 kl::Region featureShape(const ReadView &, EntityRef, const Job &);
-Material resolve(const ReadView &, EntityId, EntityId, const Job &);
+// Filter only positive exposures. All erasures and ordering checks still apply.
+Material resolve(const ReadView &, EntityId, EntityId, const Job &,
+                 const std::function<bool(EntityRef)> &include = {});
 kl::Region profile(const ReadView &, EntityId, const Job &);
 kl::Region hole(const Drill &);
 struct DrillShape {

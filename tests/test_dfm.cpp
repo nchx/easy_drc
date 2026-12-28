@@ -250,6 +250,40 @@ TEST(Dfm, CopperMergeKissingCorners) {
     ASSERT_TRUE(l.lower);
     EXPECT_EQ(*l.lower, 2500);
 }
+TEST(Dfm, ConvexGapMatchesGlobalDistanceAndEvidence) {
+    auto compare = [](const kl::Region &a, const kl::Region &b, bool convex) {
+        auto material = width_material({a, b});
+        auto copper = merged({a, b});
+        auto entry = makeEntry(*lookup("R2D-002"), "gap");
+        entry.bands = {1500, 2000, 2500};
+        Job job;
+        Scheduler scheduler(1);
+        SourceEdges sources(material, job);
+        auto measure = [&](GapMerge mode, Stat &stat) {
+            job.gap.merge = mode;
+            std::vector<Finding> found;
+            gaps({copper, material, sources, scheduler}, entry, GapScope::BetweenIslands, job, stat,
+                 [&](Finding f) { found.push_back(std::move(f)); });
+            return found;
+        };
+        Stat normal, reference;
+        auto result = measure(GapMerge::Auto, normal);
+        auto expected = measure(GapMerge::Global, reference);
+        EXPECT_EQ(normal.gap->fallback == "convex-pair", convex);
+        ASSERT_FALSE(expected.empty());
+        ASSERT_EQ(result.size(), expected.size());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_DOUBLE_EQ(result[i].value, expected[i].value);
+            EXPECT_TRUE(result[i].a.point == expected[i].a.point && result[i].b.point == expected[i].b.point);
+            EXPECT_TRUE(result[i].a.ref == expected[i].a.ref && result[i].b.ref == expected[i].b.ref);
+        }
+    };
+    auto a = rect(0, 0, 10000, 10000);
+    compare(a, rect(11000, 0, 18000, 10000), true);
+    compare(a, polygon({{11000, 5000}, {12000, 8000}, {15000, 5000}, {12000, 2000}}), true);
+    compare(a - rect(8000, 3000, 11000, 7000), rect(11000, 0, 18000, 10000), false);
+    compare(a - rect(2000, 3000, 7000, 7000), rect(11000, 0, 18000, 10000), false);
+}
 TEST(Dfm, SameNetNotCopperSpacing) {
     Board b;
     auto a = b.layer("top");

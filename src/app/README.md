@@ -25,6 +25,7 @@ src/view（Canvas / BoardGeometry）+ src/board3d / src/db / src/io / DFM 核心
 | 路径 | 职责 |
 | --- | --- |
 | `main.cpp` | `QGuiApplication` 入口、命令行、QML 类型注册、打开工程、窗口截图 |
+| `ipc_server.cpp` | 本机管道、桌面工程枚举、选区捕获、外部结果和 CAM 操作授权 |
 | `qml_types.*` | 应用与测试共用的 QML 类型注册入口 |
 | `session/project_workspace.*` | 多工程集合、活动工程、面板显隐和日志 |
 | `session/workspace_tree_model.*` | 聚合所有工程根节点，并展开活动工程的树内容 |
@@ -194,17 +195,14 @@ QML 只做展示和用户交互；规则校验、阈值换算、结果过滤和�
    `DfmResultsModel` 提供历史、范围、过滤、排序、定位和导出接口。
 5. 结果面板中的定位操作通过会话画布绑定和标记层完成，不依赖任何 Widgets 控件。
 
-## 与旧版 Widgets 壳层的差异
+## 外部脚本与桌面会话
 
-- 旧版 `QMainWindow + QQuickWidget` 改为纯 QML `ApplicationWindow + CanvasView`。
-- 旧版 `QMdiArea` 的多文档平铺改为纯 QML `GridLayout` 平铺；每个工程保留独立
-  画布、Step、图层显隐和相机状态，活动工程由标签页、画布和左侧面板共同切换。
-- 旧版 `QDockWidget` 的浮动、拖拽和停靠改为 `SplitView + DockPanel` 可调整大小、
-  通过菜单显隐的面板；当前版本没有实现浮动 dock 或拖拽停靠。如果产品需要完整的
-  停靠/浮动能力，应新增 QML docking 子系统，而不是重新引入 Qt Widgets。
-- 旧版通过 `QWidget::grab()` 截图改为 `QQuickWindow::grabWindow()`；测试使用
-  `QQuickRenderControl` 或 `QQuickWindow`，不再使用 `QQuickWidget`。
-- 菜单、状态栏、文件对话框和关于对话框全部由 Qt Quick Controls/Dialogs 提供。
+每个工程有独立的画布、Step、图层显隐和相机状态。脚本可以绑定指定工程读取数据。
+定位、回传结果和编辑要求目标仍是活动工程、Step 与版本。桌面几何计算由后台线程执行。
+连接和权限详见 [IPC 实现](../automation/README.md)。
+
+“外部仿真”页显示本工程最近一次回传的数据，点击条目定位目标。编辑或切换 Step 后清空结果。
+CAM 提交、撤销和重做使用工程共享历史。每次变更后脚本需要重新绑定。
 
 ## 构建与运行
 
@@ -247,6 +245,9 @@ Codex 默认沙箱会阻止 vcpkg 配置写入和 KLayout/ODB DLL 初始化；`B
 --layer top           指定启动时显示的图层
 --hide-dock           启动时隐藏左侧面板
 --show-log            启动时打开日志面板
+--ipc                 开启本机只读访问，默认关闭
+--ipc-control         增加定位、高亮、清除高亮和回传结果
+--ipc-edit            增加线宽预览、提交、撤销和重做
 --run-dfm             启动后执行一次 DFM 检查并显示结果面板
 --open-menu file      启动后展开文件/视图/工具/帮助菜单
 --create-3d           通过真实 QML Action 触发“创建3D模型”

@@ -1,0 +1,11 @@
+{
+  "schema": "easydrc.rule-group/3.0",
+  "length_unit": "dbu",
+  "dbu_nm": 2,
+  "name": "Minimum finished drill 0.20 mm",
+  "entries": [{
+    "id": "R2D-012", "version": "1.0.0", "step": "*", "key": "min-drill",
+    "parameter_unit": "dbu",
+    "parameters": {"unit": "dbu", "red_dbu": 100000, "yellow_dbu": 110000, "green_dbu": 125000}
+  }]
+}

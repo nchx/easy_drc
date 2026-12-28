@@ -241,6 +241,21 @@ Item {
         antialiasing: true
     }
 
+    Rectangle {
+        readonly property var bounds: view.session.externalBounds
+        visible: bounds.length === 2
+        readonly property point a: visible ? view.screenAt(bounds[0]) : Qt.point(0, 0)
+        readonly property point b: visible ? view.screenAt(bounds[1]) : Qt.point(0, 0)
+        x: Math.min(a.x, b.x) - 5
+        y: Math.min(a.y, b.y) - 5
+        width: Math.abs(b.x - a.x) + 10
+        height: Math.abs(b.y - a.y) + 10
+        color: "transparent"
+        border.color: Theme.accent
+        border.width: 2
+        radius: 4
+    }
+
     Repeater {
         model: view.session.linked ? view.session.selectionPoints : []
         delegate: Rectangle {

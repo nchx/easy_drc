@@ -137,6 +137,28 @@ QVariantMap ProjectSession::camSelection() const {
     return fields;
 }
 
+QString ProjectSession::automationWidth(db::EntityRef ref, double width, bool commit, double& previous) {
+    if (const auto error = camEditError(); !error.isEmpty()) return error;
+    std::vector<db::ChangeEntry> changes;
+    {
+        auto snapshot = view();
+        auto value = snapshot.store().copy_payload(ref.id, ref.type);
+        auto line = value ? std::get_if<db::LineStroke>(&*value) : nullptr;
+        if (!line || line->header.definition_id != step_ ||
+            !layers_.editable(layers_.rowOf(QString::fromStdString(line->header.layer)))) return "请先激活可编辑走线层。";
+        auto symbol = snapshot.find<db::SymbolDefinition>(line->symbol_id);
+        if (line->symbol_id.valid() && (!symbol || !symbol->decode_ok || symbol->shape != Shape::Circle))
+            return "仅支持圆形光圈走线。";
+        previous = db::circular_width(line->width_mm, symbol);
+        line->width_mm = width;
+        line->symbol_id = {};
+        if (!cam::validBounds(db::payload_bbox(*value, snapshot.store()))) return "走线超出范围。";
+        changes.push_back({db::ChangeEntry::Op::Modify, ref.id, ref.type, {}, std::move(value)});
+    }
+    if (!commit) return {};
+    return commitCamChanges(std::move(changes), true);
+}
+
 QString ProjectSession::camEditError() const {
     if (!documentOpen()) return "请先打开工程。";
     if (dfmBusy() || board3DBusy()) return "请等待检查或建模完成后再编辑。";

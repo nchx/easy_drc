@@ -11,6 +11,9 @@
 
 namespace easydrc::app {
 
+class ProjectWorkspace;
+bool startIpcServer(ProjectWorkspace& workspace, bool control, bool edit);
+
 class ProjectWorkspace : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool odbExportBusy READ odbExportBusy NOTIFY odbExportBusyChanged)
@@ -32,7 +35,7 @@ class ProjectWorkspace : public QObject {
     Q_PROPERTY(QString logText READ logText NOTIFY logTextChanged)
 
 public:
-    enum OutputTab { LogTab = 0, ResultsTab = 1 };
+    enum OutputTab { LogTab = 0, ResultsTab = 1, ExternalTab = 2 };
     Q_ENUM(OutputTab)
 
     explicit ProjectWorkspace(QObject* parent = nullptr);

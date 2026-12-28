@@ -4,16 +4,14 @@
 
 当前版本：**V0.1.0-beta**（Windows x64）
 
-EasyDRC 是一款本地运行的 PCB 设计检查工具，具备电气和DFM相关的检查能力。它直接读取 ODB++ 工程资料，提供 2D / 3D 板图查看、对象拾取与网络高亮、基于规则组的几何检查，以及 JSON / HTML / CSV 检查报告导出。解析、渲染和检查全部在本机完成，不依赖云端服务。主要目标时帮助工程师在设计完成之后，即时发现问题，帮助板厂实现全自动的CAM处理，降低工程费用。
+EasyDRC 在本机读取 ODB++ 工程，支持 2D / 3D 查看、网络高亮、CAM 编辑、DFM 规则检查以及 JSON / HTML / CSV 报告导出。
 
-后续计划：
-
-* 与Agent的交互
-* 基于仿真(SIPI、热 )的checklist检查
-* 更加丰富的DFM规则
-* 3D装配检查
-* 一键比价功能与订单管理功能
-* 支持带弧多边形的2D几何引擎，替代klayout
+| 使用场景 | 入口 |
+| --- | --- |
+| 查看板图、编辑和检查 | [桌面应用](#下载与运行) |
+| 通过命令查询、批量测距或执行检查 | [CLI 命令与会话](sdk/python/README.md#命令行) |
+| 在脚本中处理工程数据或回传结果 | [Python SDK](sdk/python/README.md) |
+| 维护服务与验证接口 | [IPC 实现](src/automation/README.md) · [性能记录](sdk/python/PERFORMANCE.md) |
 
 > V0.1.0-beta 为公开测试版本：功能可用，但界面、规则算法、规则文件和命令行选项仍可能变化。用于正式投产前，请用实际板厂的工艺能力复核规则阈值和临界结果。
 
@@ -113,9 +111,11 @@ EasyDRC 是一款本地运行的 PCB 设计检查工具，具备电气和DFM相�
 - R2D-001 按正极性直线和圆弧的光圈标称宽度检查（圆形取直径，矩形取短边，铺铜绘制线一并检查），不再做铜区合并后的颈缩/尖刺检查；旧版 `1.0.0` 规则组在加载时会自动迁移。
 - 各规则的判定边界、覆盖范围和配置建议见 [docs/dfm_rules.md](docs/dfm_rules.md)。
 
-### 命令行选项
+### 桌面启动与自动化
 
-`easy_drc.exe` 支持位置参数（ODB++ 目录或归档路径）以及用于自动化验收的选项，例如 `--screenshot`、`--create-3d`、`--3d-view`、`--run-dfm`、`--open-dfm`、`--dfm-rule`、`--size`。完整列表见 `easy_drc.exe --help`，开发说明见仓库中的 `src/app/README.md`。
+`easy_drc.exe` 接受 ODB++ 目录或归档路径。[桌面参数](src/app/README.md#命令行验收选项)包含截图、3D、DFM 和可选的本机 IPC。默认关闭 IPC，按需选择只读、控制或编辑权限。
+
+从源码构建后，`easy_drc_cli.exe` 提供 JSON 命令，Python SDK 0.2 支持连接桌面或启动独立的离线引擎。两者均需 Python 和 protobuf，详见[安装步骤](sdk/python/README.md#快速开始)。当前可由外部脚本调用求解器并回传结果。仓库尚未提供内置阻抗求解器、MCP Server 或 Agent 对话面板。
 
 ## 下载与运行
 
@@ -133,7 +133,7 @@ EasyDRC 是一款本地运行的 PCB 设计检查工具，具备电气和DFM相�
 - Visual Studio 2022（MSVC v143，含 Windows SDK）
 - CMake 3.25 及以上
 - vcpkg（manifest 模式）
-- Qt 6.9.3 MSVC 2022 x64，至少包含 Quick、Qml、Quick3D、QuickControls2、QuickLayouts、QuickDialogs2、Concurrent、Test 模块
+- Qt 6.9.3 MSVC 2022 x64，至少包含 Quick、Qml、Quick3D、QuickControls2、QuickLayouts、QuickDialogs2、Concurrent、Network、Test 模块
 - PowerShell 7（推荐）或 Windows PowerShell 5.1
 - 仓库子模块 `3rdParty/klayout`（KLayout 0.30.12 源码）
 
@@ -187,6 +187,8 @@ cmake --build --preset msvc-release --target easy_drc
 ```text
 build/msvc-release/src/app/Release/easy_drc.exe
 build/msvc-debug/src/app/Debug/easy_drc.exe
+build/msvc-release/src/automation/Release/easy_drc_cli.exe
+build/msvc-debug/src/automation/Debug/easy_drc_cli.exe
 ```
 
 - `easy_drc` 的 POST_BUILD 会自动把 KLayout、ODB++ 核心和 vcpkg 运行时 DLL 复制到 exe 同目录，并调用 `windeployqt` 部署 Qt DLL、平台插件和 QML 模块；不要手动复制 Qt DLL，也不要在启动器里拼接 Qt `PATH`。
@@ -196,36 +198,18 @@ build/msvc-debug/src/app/Debug/easy_drc.exe
 
 > 如果构建环境是受限沙箱，配置阶段的 vcpkg 写入和运行库加载可能被拒绝（测试进程以 `0xC0000142` 退出），需要在具备正常写权限和图形会话的终端中执行 `Configure` / `Build` / `Test` / `Run` / `Smoke`。
 
-### 打包
+### 部署与验证
 
-```powershell
-.\scripts\package.ps1 -Version 0.1.0-beta
-```
+桌面端和原生 CLI 分别部署在各自的构建目录中。移动程序时保留同目录的运行库和子目录，CLI 还需要随附的 `python/easydrc` 和安装了 protobuf 的 Python 解释器。使用自动化功能时请构建同一份源码中的桌面和 CLI 目标。
 
-打包脚本会：
-
-1. 构建 Release `easy_drc`，并默认运行完整测试（`-SkipTests` 可跳过；`-SkipBuild` 可直接使用已有产物）。
-2. 在 `build/package/EasyDRC-V0.1.0-beta-win64/` 组装绿色发行目录：复制 exe 及其全部运行时 DLL、Qt 插件和 QML 模块，并附带 `README.md` 与 `docs/dfm_rules.md`；默认排除 `.lib`、`.exp`、`.pdb`、`.ilk` 和 `qmltooling`。
-3. 校验关键文件（exe、Qt 核心 DLL、KLayout / ODB++ DLL、`platforms/qwindows.dll`、QML 模块）是否齐全。
-4. 压缩为 `dist/EasyDRC-V0.1.0-beta-win64.zip`，并生成同名 `.sha256` 校验文件。
-
-常用参数：
-
-| 参数                       | 说明                                          |
-| -------------------------- | --------------------------------------------- |
-| `-Version 0.1.0-beta`    | 版本号，写入目录和压缩包名（生成 `V` 前缀） |
-| `-Configuration Release` | 构建配置，默认 `Release`                    |
-| `-OutputDir <路径>`      | 压缩包输出目录，默认仓库下 `dist/`          |
-| `-SkipBuild`             | 跳过构建，直接使用已有产物                    |
-| `-SkipTests`             | 跳过测试                                      |
-| `-IncludePdb`            | 打包时保留 PDB 调试符号                       |
-
-打包完成后将 `dist/EasyDRC-V0.1.0-beta-win64.zip` 与 `.sha256` 一并上传即可；用户解压后直接运行，不需要安装。
+运行 `dev.ps1 -Task Test` 检查原生程序。验证 SDK 和命令行时，继续按 [集成测试与性能采样](sdk/python/README.md#开发与测试) 执行。
 
 ## 目录结构
 
 ```text
 src/app/         Qt Quick 桌面应用：会话、面板、DFM 视图模型
+src/automation/  IPC 协议、几何与任务服务、原生 CLI
+sdk/python/      Python SDK、JSON 命令、样例、集成测试与基准
 src/dfm/         DFM 规则定义、任务规划与检查运行时
 src/db/          文档、实体与几何数据模型
 src/io/          ODB++ 导入、导出与归档处理
@@ -233,7 +217,7 @@ src/view/        2D 图层渲染与画布
 src/board3d/     OCCT 板体建模、网格与 STEP 导出
 tests/           单元测试与渲染测试
 tools/           诊断与基准工具
-scripts/         构建、测试、启动与打包脚本
+scripts/         构建、测试、启动和 ODB++ 批量验证脚本
 docs/            规则与实现说明
 ```
 
@@ -244,7 +228,7 @@ docs/            规则与实现说明
 - 仅提供 Windows x64（MSVC）构建和发行包，暂不支持其他平台。
 - 3D 建模需要可靠的板厚信息，并依赖 ODB++ 中完整的层叠、钻孔/铣削数据；部分工程只能生成预览模型，无法导出闭合实体。
 - 当前规则覆盖固定组合的铜、孔、阻焊和丝印检查；锡膏、负片平面、装配、软硬结合等检查尚未实现，详见 [docs/dfm_rules.md](docs/dfm_rules.md)。
-- 无安装程序，仅提供解压即用的绿色包；检查结果与规则组不会自动写入工程文件，请通过导出功能保存。
+- 检查结果与规则组不会自动写入工程文件，请通过导出功能保存。
 - Beta 阶段规则算法、结果字段和规则文件版本可能继续调整，升级后旧规则组可能需要迁移。
 
 ## 第三方组件

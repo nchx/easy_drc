@@ -12,6 +12,32 @@ using P = kl::DPoint;
 bool inside(Point p, const Polygon &poly) {
     return poly.box().contains(p) && kl::inside_poly_test<Polygon>(poly)(p) >= 0;
 }
+
+// Two disjoint convex sets have just one clearance minimum (possibly
+// attained along a whole parallel segment). A third obstacle, a cutout,
+// or different net ownership within either island invalidates this shortcut.
+bool singleConvexGap(const CopperInput &input) {
+    if (input.material.objects.size() != 2 || input.copper.count() != 2)
+        return false;
+    for (const auto &o : input.material.objects) {
+        if (o.shape.count() != 1)
+            return false;
+        auto p = o.shape.begin();
+        if (p->holes())
+            return false;
+        auto first = p->begin_hull(), end = p->end_hull();
+        auto prev = end;
+        --prev;
+        // KLayout outer contours are clockwise, with material on the right.
+        for (auto it = first; it != end; ++it) {
+            auto next = it;
+            if (++next == end) next = first;
+            if (Edge(*prev, *it).side_of(*next) > 0) return false;
+            prev = it;
+        }
+    }
+    return true;
+}
 } // namespace
 BoundaryIndex::BoundaryIndex(const Polygon &poly) : tree([&] {
     Items boxes;
@@ -226,6 +252,20 @@ void gaps(const CopperInput &input, const Entry &entry, GapScope scope, const Jo
     stats.prepareMs = tick();
     if (candidates.empty())
         return;
+    // Preserve the same sorted edge pairs, net exclusions and tie breaking.
+    // Avoid a quadratic union of thousands of crossing markers at round pads.
+    if (scope == GapScope::BetweenIslands && job.gap.merge == GapMerge::Auto && !job.gap.verify &&
+        singleConvexGap(input)) {
+        auto best = std::min_element(candidates.begin(), candidates.end(),
+                                     [](const auto &a, const auto &b) { return a.value < b.value; });
+        auto finding = best->result();
+        input.sources.bind(finding, material, SourceMatch::Point);
+        stats.fallback = "convex-pair";
+        ++stat.output;
+        emitFinding(std::move(finding));
+        stats.emitMs = tick();
+        return;
+    }
     ordered.clear();
     ordered.shrink_to_fit();
     check(job);

@@ -336,7 +336,7 @@ void ProjectWorkspace::setOutputVisible(bool visible) {
 }
 
 void ProjectWorkspace::setOutputTab(int tab) {
-    tab = tab == ResultsTab ? ResultsTab : LogTab;
+    if (tab != ResultsTab && tab != ExternalTab) tab = LogTab;
     if (outputTab_ == tab)
         return;
     outputTab_ = tab;

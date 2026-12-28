@@ -892,7 +892,7 @@ ApplicationWindow {
                             objectName: "outputTabs"
                             Layout.fillWidth: true
                             Layout.preferredHeight: Theme.dockTabHeight
-                            tabTitles: ["日志", "检查结果"]
+                            tabTitles: ["日志", "检查结果", "外部仿真"]
                             currentIndex: root.workspace.outputTab
                             onTabRequested: function(index) {
                                 root.workspace.showOutput(index);
@@ -917,6 +917,29 @@ ApplicationWindow {
                                     objectName: "dfmResults"
                                     anchors.fill: parent
                                     session: root.workspace.currentSession
+                                }
+                            }
+
+                            ListView {
+                                id: externalList
+                                clip: true
+                                model: root.workspace.currentSession.externalResults
+                                ScrollBar.vertical: ScrollBar {}
+                                Label {
+                                    anchors.centerIn: parent
+                                    visible: !externalList.count
+                                    text: "当前工程版本暂无外部仿真结果"
+                                }
+                                delegate: ItemDelegate {
+                                    required property int index
+                                    required property string modelData
+                                    width: externalList.width
+                                    contentItem: Label {
+                                        text: parent.modelData
+                                        textFormat: Text.PlainText
+                                        elide: Text.ElideRight
+                                    }
+                                    onClicked: root.workspace.currentSession.locateExternal(index)
                                 }
                             }
                         }
